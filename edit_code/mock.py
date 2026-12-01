@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import re
+import threading
 from pathlib import Path
 
 from .common import write_json, read_json
@@ -106,10 +107,15 @@ def activation_table(spec: ModelSpec) -> list[dict]:
 
 
 # ------------------------------------------------------------------------------ registry
+_REGISTER_LOCK = threading.Lock()
+
+
 def register(registry: Path, name: str, quality: float) -> None:
-    reg = read_json(registry, {}) or {}
-    reg[name] = round(float(quality), 6)
-    write_json(registry, reg)
+    # (2026-12-01) locked: candidates evaluated in parallel threads lost each other's entries (read-modify-write)
+    with _REGISTER_LOCK:
+        reg = read_json(registry, {}) or {}
+        reg[name] = round(float(quality), 6)
+        write_json(registry, reg)
 
 
 # ------------------------------------------------------------------------------ editor policy

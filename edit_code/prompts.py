@@ -150,6 +150,51 @@ def packed_prompt(text: str, space: dict) -> str:
     return text.replace(anchor, anchor + PACKED_RULE + "\n", 1)
 
 
+NEUTRAL_LINES = (   # (2026-11-29) prompts.neutral: the schema / note examples carry no strategy and no numbers
+    (r'^  "default": \{.*# required$',
+     '  "default": {"bits": B, "group_size": G, "quantizer": Q},   # required: the setting of every group not set below'),
+    (r'^  "rules": \[.*# optional, applied in order$',
+     '  "rules": [{"layers": "a-b", "groups": [<group names>], "bits": B}],   # optional, applied in order'),
+    (r'^  "groups": \{.*# optional, applied last$',
+     '  "groups": {"<layer>.<group>": {"bits": B}},   # optional, applied last'),
+)
+NEUTRAL_NOTE = ('(e.g. "<groups changed>: <the number that picked them>; paid for with <groups lowered>; rejected: '
+                '<idea>, <the number that decided it>")')
+ADDITIVE = ("Sensitivities are roughly additive at >= 3.5 average bits and underestimate damage at 2-3 bits; only the "
+            "KL evaluation measures the real thing.")
+
+
+def neutral_prompt(text: str) -> str:
+    """prompts.neutral (2026-11-29, the prompt-hygiene rerun): placeholders instead of the example settings in the
+    config schema (whose default was uniform W4 g128 GPTQ, the budget's reference), a note example without a concrete
+    allocation, and no stated additivity prior. Everything else (rules, tools, acceptance) is unchanged."""
+    import re
+    for pat, rep in NEUTRAL_LINES:
+        text, n = re.subn(pat, lambda _m, r=rep: r, text, count=1, flags=re.M)
+        if n != 1:
+            raise RuntimeError(f"prompts.neutral: schema line not found: {pat}")
+    text, n = re.subn(r'\(e\.g\. "8 bit for down.*?"\)', lambda _m: NEUTRAL_NOTE, text, count=1)
+    if n != 1:
+        raise RuntimeError("prompts.neutral: note example not found")
+    if ADDITIVE not in text:
+        raise RuntimeError("prompts.neutral: additivity sentence not found")
+    return text.replace(ADDITIVE, "Only the KL evaluation measures the real thing.")
+
+
+def without_tools(text: str, tcfg: dict) -> str:
+    """(2026-11-29) The tools ablation (tools.* false): drop the prompt lines about removed measurement tools."""
+    import re
+    if not tcfg.get("profile_table", True) and not tcfg.get("hessian_table", True):
+        text = re.sub(r"^- profile_table\(\) gives.*\n", "", text, count=1, flags=re.M)
+        text = text.replace("(the evidence that picked them: a profile_table / hessian_table / group_error number, "
+                            "the KL of earlier candidates)", "(the evidence that picked them, e.g. the KL of earlier "
+                            "candidates)")
+        text = re.sub(r'\(e\.g\. "8 bit for down.*?"\)', lambda _m: NEUTRAL_NOTE, text, count=1)   # cites hessian_table
+    if not tcfg.get("group_error", True):
+        text = re.sub(r"^- Analysis \(free\): group_error.*\n", "", text, count=1, flags=re.M)
+    return text
+
+
 def system_prompt(problem, tool_doc: str, cfg: dict, history: bool = False) -> str:
     sp = problem.space
     first = bool(getattr(problem, "incumbent_is_original", False))
@@ -157,6 +202,9 @@ def system_prompt(problem, tool_doc: str, cfg: dict, history: bool = False) -> s
                               quantizers=sp["quantizers"], timeout_s=int((cfg.get("sandbox") or {}).get("timeout_s", 1800)),
                               kl_desc=_kl_desc(problem, cfg), acceptance=acceptance_text(cfg, first=first))
     text = precision_lines(text, sp)
+    if (cfg.get("prompts") or {}).get("neutral"):
+        text = neutral_prompt(text)
+    text = without_tools(text, cfg.get("tools") or {})
     if 16 not in sp["bits"]:                 # every group must be quantized: no BF16 example / wording
         text = text.replace(' (16 = keep BF16)', ' (no BF16 groups: every linear module is quantized)')
         text = text.replace('"gdn_ba": {{"bits": 16}}'.replace("{{", "{").replace("}}", "}"), '"gdn_ba": {"bits": 8}')

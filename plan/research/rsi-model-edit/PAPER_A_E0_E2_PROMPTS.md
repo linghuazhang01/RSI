@@ -1,0 +1,125 @@
+# Paper A：E0–E2 执行 prompt（2026-12-01 定稿）
+
+每段 prompt 都可以直接粘给服务器上的 agent（Claude Code / Codex）。按顺序一次一段：E0 → E1 → 停下来看结果 → E2。
+每段只调用一个执行脚本：`edit_code/extra/run_e0.sh`、`run_e1.sh`、`run_e2.sh`。不用 agent 的话，手动执行同一条命令也一样。
+完整说明、5 个 baseline 和公平性的说明，见 `PAPER_A_EXPERIMENT_RUNBOOK.md`。
+
+**前提**：服务器仓库已同步到包含 `edit_code/extra/run_e*.sh` 的版本。
+**脚本默认值**：
+- `PY=~/venvs/rsi-gpu/bin/python`
+- `R=experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed`
+- `GPUS=0,1,2,3,4,5,6,7`
+
+不对的话，用环境变量覆盖。
+
+---
+
+## Prompt E0：现有运行的分析（只用 CPU，几分钟）
+
+````text
+你在 SelfQuant（Paper A）项目的服务器仓库根目录工作。任务：运行一个纯 CPU 的分析脚本，并回报结果。
+规则：不改任何代码和配置，不删除文件，不提交 git，不占用 GPU。
+
+背景：主运行 experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed 做了 5 代、每代 8 个会话。冻结的 BF16 模型 M_0 写量化程序，在 256 条 M_0 自己的参考文本上，按 KL(M_0 || 量化模型) 选最优。Q_0（均匀 W4 g128 GPTQ）的 KL 是 0.003263，最终是 0.002908。这一步检查：提升是不是噪声、是不是在同一组文本上挑出来的，以及模型是不是照抄了 prompt 示例或 llama.cpp 的经验规则。
+
+1. 确认脚本存在：ls edit_code/extra/run_e0.sh。如果 ~/venvs/rsi-gpu/bin/python 不存在，找到 launch.sh 用的 vLLM 环境的 python，用 PY=<路径> 传给脚本。
+2. 找已有 AIME 结果的逐题输出：eval/results/ 或其他位置，目录名含 aime；目录里有 aime24.jsonl / aime25.jsonl，每行有 id 和 sample_scores。要找 SelfQuant 第 5 代、均匀 GPTQ、BF16，以及 RTN、AWQ-lite（如果有）。
+   - 找到了，执行：AIME_REFS="selfquant=<目录> gptq=<目录> bf16=<目录> [rtn=<目录>] [awq=<目录>]" edit_code/extra/run_e0.sh
+   - 找不到，执行：edit_code/extra/run_e0.sh，并告诉我你找过哪些目录。
+3. 读 experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed/extra/analysis/report.md，用中文回报下面几项，直接摘数字，不要改写结论：
+   a. 每代 incumbent 的 KL、相对 Q_0 的变化（%）和 95% 区间；第 5 代的区间是否完全在 0 以下。
+   b. split-half：在没参与选择的那一半文本上，最终配置相对 Q_0 的变化（均值和区间），以及 Spearman 排序一致性。
+   c. 最终配置和 solver 默认解 bit 相同的比例；和 prompt 示例的重合度；和 k-quant 规则的重合度（kq 列对比表头的 chance）。
+   d. 每代成本，以及实际 KL 评测次数。
+   e. 报告里的 NaN、缺失或异常。
+4. 贴回 report.md 全文，以及 extra/analysis/aime_ci.txt（如果有）。
+````
+
+---
+
+## Prompt E1：两个一次性 baseline 和参考行（占满 8 卡，一批 packed + 一批 dequant）
+
+````text
+你在 SelfQuant（Paper A）项目的服务器仓库根目录工作。任务：运行一个 KL 打分脚本，并回报结果。
+规则：不改任何代码和配置，不删除已有文件，不提交 git，不杀任何进程。
+下文的 $R 指 experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed（先 export R=这个路径）。
+
+背景：主运行 experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed 里，冻结的 M_0 写量化程序，按 KL(M_0 || 量化模型) 选最优：Q_0 = 0.003263，最终 = 0.002908。这一步在完全相同的设置下给下面这些配置打 KL：同一个 M_0 和层缓存、同一批 M_0 自生成文本的校准、同一字节预算、同一 packed 格式、同一批 256 条参考文本。
+- solver_default：编辑器自己的求解器 solve_allocation 用默认参数，代表"只有工具、没有模型"。
+- solver_hessian：同一个背包，代价换成 Hessian 误差，类似 HAWQ。
+- 参考行：均匀 RTN；AWQ-lite / GPTQ / RTN 的 fake-quant 版本。
+- 自检：Q_0 和最终配置各重打一次。
+- prompt_example：prompt 卫生检查。
+
+1. 前置：
+   - nvidia-smi 应显示 8 张卡空闲。有别的进程就停下来告诉我，脚本本身也会拒绝运行。
+   - 如果 ~/venvs/rsi-gpu/bin/python 不存在，用 PY=<vLLM 环境的 python> 传给脚本。
+2. 后台运行，并定期查看日志直到结束：
+   nohup edit_code/extra/run_e1.sh > experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed/extra_e1.out 2>&1 &
+   - 先记下 $R/logs/edit_run.log 里一次 KL 评测大概多久，用来估计总耗时。
+   - 中途失败：贴回报错，以及 $R/extra/e1_main/log.txt 或 $R/extra/e1_dequant/log.txt 的最后 50 行。偶发错误（端口占用、server 启动超时）可以重跑同一条命令，已经打过分的配置会读缓存。不要改代码。
+3. 跑完后贴回 $R/extra/e1_summary.md 全文，并用中文单独说明：
+   - 复现检查：Q_0 和 run_final 重打的相对差，是否都在 0.1% 以内。有 "NOT REPRODUCED" 就醒目标出。
+   - solver_default 和 solver_hessian 的 KL，以及它们和 SelfQuant 最终 0.002908 谁低、差多少。
+   - 总耗时。
+4. 做完就停。不要接着跑 E2 或其他任何实验：下一步取决于 solver_default 的结果，由我决定。
+````
+
+---
+
+## Prompt E2：两个搜索 baseline，同样 41 次评测（占满 8 卡，每种约 6 批）
+
+只在看过 E1 结果、决定继续之后再用。
+
+````text
+你在 SelfQuant（Paper A）项目的服务器仓库根目录工作。任务：运行两个非 LLM 搜索 baseline，并回报结果。
+规则：不改任何代码和配置，不删除已有文件，不提交 git，不杀任何进程。
+下文的 $R 指 experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed（先 export R=这个路径）。
+
+背景：主运行 experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed 中，冻结的 M_0 在 5 代 × 8 个程序里，把 KL 从 Q_0 的 0.003263 降到 0.002908，共 Q_0 加 40 次 KL 评测。这一步在同一个循环里，用同样的选择规则、同样 41 次评测、同样的 256 条文本、同样的预算和格式，把提议者换成两种不用 LLM 的方法：
+- evo：EvoPress 式进化搜索。从 solver_default 出发，每代 8 个孩子。每个孩子把 1–4 个随机单元升一档，再随机降其他单元，直到放回预算。档位是编辑器能选的 (bit, group size) 组合，量化器是 GPTQ。
+- tool_random：编辑器的同一个 solve_allocation，参数随机取。
+
+1. 前置：
+   - nvidia-smi 应显示 8 张卡空闲，否则停下来告诉我。
+   - $R/extra/e1_summary.md 应该存在，也就是 E1 已经做完。
+   - python 路径同 E1。
+2. 后台运行（两种搜索顺序执行），并定期查看日志直到结束：
+   nohup edit_code/extra/run_e2.sh > experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed/extra_e2.out 2>&1 &
+   - 日志开头的 "evo levels per unit" 应列出 group sizes [32, 64, 128]，把这一行贴回来。
+   - evo 第 0 代（起点）的 KL 应等于 E1 里 solver_default 的 KL，不相等就标出来。
+   - 中途失败：贴回报错和 $R/extra/<e2_evo_s0 或 e2_toolrand_s0>/log.txt 的最后 50 行。偶发错误可以重跑：已经做过的评测读缓存，提议由种子决定，所以结果不变。只想补跑其中一种时，执行 edit_code/extra/run_e2.sh evo 或 edit_code/extra/run_e2.sh tool_random。不要改代码。
+3. 跑完后贴回 $R/extra/e2_summary.md 全文，以及两个 search.json 的原文，并用中文说明：
+   - 41 次评测后，两种搜索的最优 KL（best_gen05）和 SelfQuant 0.002908、Q_0 0.003263 的比较。
+   - 两种搜索各自的总耗时。
+4. 做完就停，不要跑别的实验。
+````
+
+---
+
+## 一段式 prompt：拉取代码，依次跑 E0 → E1 → E2
+
+````text
+你在 SelfQuant（Paper A）项目的服务器上工作。规则：不改代码和配置，不删除文件，不提交或推送 git，不杀任何进程。
+
+1. 进入仓库根目录，执行 git pull --ff-only origin main。确认 edit_code/extra/run_e0.sh、run_e1.sh、run_e2.sh 都存在。
+   pull 失败（有本地改动或分叉）就停下来，把 git status 贴给我。
+2. export R=experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed
+   如果 ~/venvs/rsi-gpu/bin/python 不存在，找到 launch.sh 用的 vLLM 环境的 python，再 export PY=<路径>。
+   nvidia-smi 应显示 8 张卡空闲，否则停下来告诉我。
+3. 依次执行，前一个成功才跑下一个。用 nohup 放到后台，定期看日志：
+   nohup bash -c 'edit_code/extra/run_e0.sh && edit_code/extra/run_e1.sh && edit_code/extra/run_e2.sh' > $R/extra_e0_e2.out 2>&1 &
+   - 任一步失败：贴回报错，以及对应 $R/extra/<e1_main|e1_dequant|e2_evo_s0|e2_toolrand_s0>/log.txt 的最后 50 行。
+   - 偶发错误（端口占用、server 启动超时）可以重跑同一条命令，已完成的评测会读缓存。
+   - E1 结束后，如果 $R/extra/e1_summary.md 里出现 "NOT REPRODUCED"，就停掉后台任务，先把 e1_summary.md 贴给我。
+4. 全部跑完后，贴回这几份文件的全文：
+   - $R/extra/analysis/report.md
+   - $R/extra/e1_summary.md
+   - $R/extra/e2_summary.md
+   再用中文写几行要点：
+   - 第 5 代 KL 相对 Q_0 的 95% 区间；
+   - split-half 留出那一半上的提升；
+   - 两个复现检查的结果；
+   - solver_default、solver_hessian、evo、tool_random（best_gen05）各自的 KL 和 SelfQuant 0.002908 的比较；
+   - 各步耗时。
+````

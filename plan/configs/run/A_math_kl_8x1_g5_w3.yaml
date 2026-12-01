@@ -1,0 +1,15 @@
+# Paper A follow-up E4d (2026-11-29, optional): a TIGHTER BUDGET, uniform W3 g128 GPTQ (+ BF16 embed / head), where
+# uniform quantization loses more and the allocation matters more. Otherwise the main run (5 generations x 8).
+# Same draw, traces, calibration and layer cache as the main run (clone_gen0.py --new-budget): the new run computes the
+# W3 budget and its own Q_0 (uniform W3 GPTQ, export + KL) in generation 0.
+#   python -I edit_code/extra/clone_gen0.py --src experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed \
+#       --dst experiment_records/A_math_s42_single_simple_kl_8x1_g5_w3 --new-budget
+#   ./launch.sh --hw h20 --paper A --domains math --gens 5 --gpus 0,1,2,3,4,5,6,7 \
+#       --config plan/configs/run/A_math_kl_8x1_g5_frozen_packed.yaml --config plan/configs/run/A_math_kl_8x1_g5_w3.yaml \
+#       --tag kl_8x1_g5_w3
+# The packed format has no 3-bit in_proj_b (48 rows): the tiny gdn_ba gates stay at 4 bit in the reference
+# (uniform W3 otherwise; 14.52 GiB with BF16 embed / head).
+budget:
+  reference:
+    default: {bits: 3, group_size: 128, quantizer: gptq}
+    groups: {gdn_ba: {bits: 4, group_size: 128, quantizer: gptq}}

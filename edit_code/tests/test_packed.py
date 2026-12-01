@@ -275,6 +275,41 @@ class TestPackedExport(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_packed(bad, n, self.spec)
 
+    def test_editor_copy(self):
+        """A packed incumbent is served to the editor from a dequant copy with the same weights."""
+        import threading
+        from types import SimpleNamespace
+        from safetensors import safe_open
+        from edit_code.problem import QuantProblem
+        from edit_code.quant.cache import QuantCache
+        from edit_code.quant.export import export_checkpoint, read_marker, server_args
+        from edit_code.quant.spec import checkpoint_tensors
+        cache = QuantCache(self.root / "cache_ed", self.spec, self.src, scale_dtype=torch.bfloat16,
+                           log=lambda *a: None)
+        n = schema.normalize({"default": {"bits": 3, "group_size": 64, "quantizer": "rtn"},
+                              "groups": {"gdn_ba": {"bits": 8}}}, self.spec, PACKED_SPACE)
+        inc = self.root / "gen_01" / "model"
+        export_checkpoint("packed", self.src, inc, n, self.spec, cache, log=lambda *a: None)
+        p = QuantProblem.__new__(QuantProblem)
+        p.mock, p.source_dir, p.spec, p.tag, p.gen, p.log = False, self.src, self.spec, "t", 2, (lambda *a: None)
+        p.prepare = lambda: p
+        lock = threading.Lock()
+        p._slot_cache = lambda slot: (cache, lock)
+        cp = p.editor_copy(inc)
+        self.assertEqual(cp, inc.with_name("model_editor_bf16"))
+        self.assertEqual(read_marker(cp)["format"], "dequant")
+        self.assertEqual(server_args(cp), [])                      # served as plain BF16 (no humming)
+        self.assertEqual(read_marker(cp)["config"], n)
+        m = next(x for x in self.spec.modules if x.proj == "down_proj")
+        with safe_open(str(cp / checkpoint_tensors(cp)[m.name]["file"]), framework="pt") as f:
+            w = f.get_tensor(m.name)
+        self.assertTrue(torch.equal(w, cache.dequant(m.name, n["groups"][f"{m.layer}.{m.group}"])))
+        t0 = (cp / "fake_quant.json").stat().st_mtime_ns
+        self.assertEqual(p.editor_copy(inc), cp)                   # reused, not rewritten
+        self.assertEqual((cp / "fake_quant.json").stat().st_mtime_ns, t0)
+        self.assertEqual(p.editor_copy(cp), cp)                    # a dequant export / M_0: unchanged
+        self.assertEqual(p.editor_copy(self.src), self.src)
+
     def test_packed_refuses_bad_inputs(self):
         from edit_code.quant.cache import QuantCache
         from edit_code.quant.export import export_packed
@@ -335,8 +370,8 @@ class TestRunIntegration(unittest.TestCase):
             check_packed_run(dict(packed, gpu_layout={"candidate_group_size": 2}), mock=True)
         with self.assertRaises(ValueError):            # a lent 2-GPU editor slot
             check_packed_run(packed, mock=True, candidate_slots=[[1], [2, 3]])
-        with self.assertRaises(ValueError):
-            check_packed_run(dict(packed, loop={"editor": "current"}), mock=True)
+        # loop.editor current is allowed (the editor is served from a dequant copy, QuantProblem.editor_copy)
+        self.assertEqual(check_packed_run(dict(packed, loop={"editor": "current"}), mock=True), "packed")
         with self.assertRaises(ValueError):            # profile half applied
             check_packed_run({"candidates": {"format": "packed"}}, mock=True)
         self.assertEqual(check_packed_run({"candidates": {"format": "dequant"}, "action_space": PACKED_SPACE,

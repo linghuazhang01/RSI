@@ -1,0 +1,16 @@
+# Paper A follow-up E4b (2026-11-29): NO ITERATION at the same budget of programs: ONE generation of 40 independent
+# editor sessions (no archive, no incumbent but BF16, no feedback between them) instead of 5 generations x 8.
+# Best-of-40 here vs the 5-generation run's final KL = what feedback across generations adds.
+# Same generation 0 as the main run (clone_gen0.py first). Editor sessions run concurrently on the TP-8 editor
+# (40 x up to 131k tokens of context: vLLM queues what does not fit); the 40 KL evaluations run 8 at a time.
+#   python -I edit_code/extra/clone_gen0.py --src experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed \
+#       --dst experiment_records/A_math_s42_single_simple_kl_40x1_g1_noiter
+#   ./launch.sh --hw h20 --paper A --domains math --gens 1 --gpus 0,1,2,3,4,5,6,7 \
+#       --config plan/configs/run/A_math_kl_8x1_g5_frozen_packed.yaml --config plan/configs/run/A_math_kl_40x1_g1_noiter.yaml \
+#       --tag kl_40x1_g1_noiter
+search:
+  threads: 40
+  steps: 1
+  max_candidates: 40
+editor:
+  seed_offset: 200000

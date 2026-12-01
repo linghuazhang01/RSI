@@ -494,10 +494,14 @@ class Runner:
         if rc.mock:                          # the mock editor explores only when the editor has tools
             policy = with_mock_exploration(M.mock_policy, es["mock_tool_rounds"] if tools else 0, MOCK_EXPLORE_CODE)
 
+        # (2026-11-29) editor.seed_offset: an independent second search with the same generation 0 (clone_gen0.py)
+        seed_offset = int((cfg.get("editor") or {}).get("seed_offset") or 0)
+
         def editor_factory(th):
             srv = None if rc.mock else ed.get()
             return Editor(srv.endpoint if srv else "http://mock.invalid/v1", ed.name, system_prompt=sys_prompt,
-                          seed=rc.seed + 1000 * prob.gen + th, transcript=gdir / "editor" / f"thread_{th}.jsonl",
+                          seed=rc.seed + seed_offset + 1000 * prob.gen + th,
+                          transcript=gdir / "editor" / f"thread_{th}.jsonl",
                           mock_policy=policy, tools=tools, **ekw)
 
         def build_fn(program, cid):
@@ -658,16 +662,25 @@ class Runner:
         return out
 
     # ------------------------------------------------------------------ editor
-    def editor_server(self, g: int, m0: LazyServer) -> LazyServer:
+    def editor_server(self, g: int, m0: LazyServer, prob: QuantProblem | None = None) -> LazyServer:
         """frozen: M_0; current: the incumbent Q_{g-1}. Both on editor_gpus (tensor parallel, 2026-11-26) and with
         sleep mode when the editor lends its GPU during the evaluations (before 2026-11-26 the current-mode editor had
-        no sleep mode, so its GPU was lent while it still held its weights)."""
+        no sleep mode, so its GPU was lent while it still held its weights). A packed incumbent (inference packed,
+        2026-11-27) is served from its dequant copy (QuantProblem.editor_copy: the same weights; the candidates' KL is
+        measured on packed checkpoints); copies of earlier incumbents are removed (~52 GB each)."""
         if self.editor_gpus == list(self.gpu_editor) and self.editor_mode == "frozen":
             return m0
         inc = None if self.editor_mode == "frozen" else self.incumbent(g - 1)
         if inc is None or inc.get("original"):   # frozen, or loop.start bf16 with nothing accepted yet: M_0 itself
             return m0 if self.editor_gpus == list(self.gpu_editor) else self.editor_m0()
-        return self.model_server(Path(inc["model_dir"]), f"{self.rc.run_id}-q{inc['gen']:02d}-editor",
+        mdir = Path(inc["model_dir"])
+        if prob is not None and not self.rc.mock:
+            mdir = prob.editor_copy(mdir)
+            for old in list(self.run_dir.glob("gen_*/model_editor_bf16")) + \
+                    list(self.run_dir.glob("baseline/*/model_editor_bf16")):
+                if old != mdir:
+                    shutil.rmtree(old, ignore_errors=True)
+        return self.model_server(mdir, f"{self.rc.run_id}-q{inc['gen']:02d}-editor",
                                  self.editor_gpus, "editor_args", sleep_mode=self.editor_sleep)
 
     # ------------------------------------------------------------------ generation g
@@ -755,7 +768,7 @@ class Runner:
             prob.prepare()
             prob.tool_gpus = list(self.tool_gpus)   # exploration GPU tools (editor.explore.gpu_tools)
             free_cuda()                       # (2026-11-26) before the editor (TP over every GPU) starts
-            ed = self.editor_server(g, m0)
+            ed = self.editor_server(g, m0, prob)
             if ed is not m0:
                 m0.close()
             if st.done(f"{p}/search"):

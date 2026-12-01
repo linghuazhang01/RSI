@@ -76,8 +76,9 @@ PACKED_TP1 = ("inference=packed serves every candidate with tensor parallel 1: u
 
 def check_packed_run(cfg: dict, *, mock: bool, candidate_slots=None) -> str:
     """Before any server starts (run.Runner.__init__): the inference profile is consistent, packed candidates are
-    served with TP 1, the current-mode editor ablation is not combined with packed checkpoints (a TP editor would
-    serve the packed incumbent), and the vLLM environment has the humming kernels. Returns the checkpoint format."""
+    served with TP 1 and the vLLM environment has the humming kernels. Returns the checkpoint format. (loop.editor
+    current is allowed since 2026-11-27: the editor serves a dequant copy of the packed incumbent, see
+    QuantProblem.editor_copy, so the tensor-parallel editor never loads a packed checkpoint.)"""
     space = dict(schema.DEFAULT_ACTION_SPACE, **(cfg.get("action_space") or {}))
     fmt = checkpoint_format(cfg)
     check_packed_space(space, fmt)
@@ -85,9 +86,6 @@ def check_packed_run(cfg: dict, *, mock: bool, candidate_slots=None) -> str:
         if int((cfg.get("gpu_layout") or {}).get("candidate_group_size", 1) or 1) > 1 or \
                 any(len(s) > 1 for s in (candidate_slots or [])):
             raise ValueError(PACKED_TP1 + "; set gpu_layout.candidate_group_size: 1 (or use inference=packed_dequant)")
-        if (cfg.get("loop") or {}).get("editor", "frozen") == "current":
-            raise ValueError("loop.editor=current would serve the packed incumbent as the (tensor-parallel) editor; "
-                             "use inference=packed_dequant for that ablation")
         if not mock:
             _humming_ok()
     return fmt
@@ -663,6 +661,30 @@ class QuantProblem:
             free_cuda()   # the candidate vLLM server starts on this GPU next (80 GB cards: every GB counts)
         return dst
 
+    def editor_copy(self, model_dir) -> Path:
+        """(2026-11-27, inference packed + loop.editor current) The checkpoint the editor is served from when the
+        incumbent is a packed export: its dequant copy <model_dir>_editor_bf16, written once from the same layer-cache
+        entries (bf16 scales under action_space.packed, so the weights are the packed model's, bit for bit; only the
+        matmul kernels differ). The editor runs tensor parallel over every GPU, where vLLM 0.24 would misload a packed
+        in_proj_ba (PACKED_TP1); the candidates' KL is still measured on the packed checkpoints. Any other model_dir
+        (dequant export, M_0, mock) is returned unchanged."""
+        from .quant.export import export_checkpoint, read_marker
+        model_dir = Path(model_dir)
+        info = read_marker(model_dir)
+        if self.mock or not info or info.get("format") != "packed":
+            return model_dir
+        dst = model_dir.with_name(model_dir.name + "_editor_bf16")
+        got = read_marker(dst)
+        if got and got.get("format") == "dequant" and got.get("config") == info["config"]:
+            return dst
+        self.prepare()
+        cache, lock = self._slot_cache(0)
+        with lock:
+            export_checkpoint("dequant", self.source_dir, dst, info["config"], self.spec, cache,
+                              meta={"editor_copy_of": str(model_dir), "tag": self.tag, "gen": self.gen}, log=self.log)
+            free_cuda()
+        return dst
+
     def _slot_cache(self, slot: int):
         """(QuantCache, lock) of candidate slot `slot`: the layer cache on the slot's first GPU (cache.device cuda),
         else on cache.device. Every slot cache reads the same on-disk entries; a missing entry is computed once
@@ -785,11 +807,17 @@ class QuantProblem:
                 shutil.rmtree(tmp.with_name(tmp.name + ".partial"), ignore_errors=True)
 
     # ------------------------------------------------------------------ evaluation (KL only, 2026-11-25)
+    @property
+    def kl_set_dir(self) -> Path:
+        """Directory of the KL set (traces.json + ref.jsonl): run_dir/baseline/kl_gate, or the `kl_dir` attribute
+        when set (2026-11-29: edit_code/extra/score_configs.py --kl-dir scores configs on a held-out trace set)."""
+        return Path(getattr(self, "kl_dir", None) or Path(self.rc.run_dir) / "baseline" / "kl_gate")
+
     def kl_items(self) -> list[dict]:
         """The fixed KL set [{ds, id, prompt, text}]: M_0's own answers to the kl_eval.n items of generation 0's
         draw (run_dir/baseline/kl_gate/traces.json, written once in generation 0)."""
         if self._kl_items is None:
-            tr = read_json(self.rc.run_dir / "baseline" / "kl_gate" / "traces.json", None)
+            tr = read_json(self.kl_set_dir / "traces.json", None)
             if not tr:
                 raise RuntimeError("no KL reference traces (baseline/kl_gate/traces.json); generation 0 writes them")
             self._kl_items = list(tr["items"])
@@ -834,7 +862,7 @@ class QuantProblem:
         items = self.kl_items()
         with ctx as srv:
             srvs = srv if isinstance(srv, list) else [srv]
-            r = token_kl(self.rc.run_dir / "baseline" / "kl_gate" / "ref.jsonl", [s.endpoint for s in srvs], name,
+            r = token_kl(self.kl_set_dir / "ref.jsonl", [s.endpoint for s in srvs], name,
                          [it["text"] for it in items], top_k=int(self.kl_cfg.get("top_k", 20)))
         recs = [{"id": it["id"], "ds": it["ds"], "kl": round(k, 6), "n_positions": n}
                 for it, k, n in zip(items, r["per_text"], r["n_positions"])]
