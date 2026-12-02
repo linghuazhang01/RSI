@@ -1,4 +1,42 @@
-# Paper A：E0–E2 执行 prompt（2026-12-01 定稿）
+# Paper A：E0–E2 执行 prompt（2026-12-01 定稿，2026-12-02 更新）
+
+**2026-12-02**：E0–E2 已跑完。下一步只需要最上面那段 prompt：重跑 E2（从 Q_0 出发、10 代），再跑 E2b（查复现原因 + 统一重打）。
+下面 E0–E2 的旧 prompt 留作参考；E2 的 prompt 已改成新版本。
+
+---
+
+## 下一步 prompt：拉取代码，重跑 E2（从 Q_0 出发），再跑 E2b
+
+````text
+你在 SelfQuant（Paper A）项目的服务器上工作。规则：不改代码和配置，不删除已有文件，不提交或推送 git，不杀任何进程。
+
+背景：E0、E1、E2 已经跑完。这一步做两件事：
+- E2 的两个搜索 baseline 改为从 Q_0（均匀 W4 g128 GPTQ）出发，跑和主运行一样的 10 代（81 次 KL 评测）。旧结果在 e2_evo_s0 / e2_toolrand_s0，不要动，它们是起点消融。
+- E2b：E1 里最终配置重打比记录值高 0.25%，先查原因，再把每种方法的最终配置用新的评测各重打 3 次。
+
+1. 进入仓库根目录，执行 git pull --ff-only origin main。确认 edit_code/extra/run_e2.sh、run_rescore.sh、repro_check.py、rescore.py、e2_summary.py 都存在。
+   pull 失败（有本地改动或分叉）就停下来，把 git status 贴给我。
+2. export R=experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed
+   如果 ~/venvs/rsi-gpu/bin/python 不存在，找到 launch.sh 用的 vLLM 环境的 python，再 export PY=<路径>。
+   nvidia-smi 应显示 8 张卡空闲，否则停下来告诉我。
+3. 依次执行，前一个成功才跑下一个。用 nohup 放到后台，定期看日志：
+   nohup bash -c 'edit_code/extra/run_e2.sh && edit_code/extra/run_rescore.sh' > $R/extra_e2q0_rescore.out 2>&1 &
+   - 日志开头应有 "evo (EvoPress-style), start uniform, 10 generations x 8"。如果写的不是 10 代，停下来告诉我主运行有几个 gen_* 目录。
+   - evo 和 tool_random 的第 0 代（start）KL 应等于 Q_0 的 0.003263，不相等就标出来。
+   - 任一步失败：贴回报错，以及对应 $R/extra/<e2_evo_q0_s0|e2_toolrand_q0_s0|repro|rescore_r1|rescore_r2|rescore_r3>/log.txt 的最后 50 行。
+   - 偶发错误（端口占用、server 启动超时）可以重跑同一条命令，已完成的评测会读缓存。不要改代码。
+4. 全部跑完后，贴回这几份文件的全文：
+   - $R/extra/e2_summary.md
+   - $R/extra/repro/report.md
+   - $R/extra/rescore_summary.md
+   再用中文写几行要点：
+   - repro/report.md 的结论（Verdict）是哪一种：配置变了、权重变了，还是两者都一样；
+   - Q_0、最终配置、solver_default 多次打分的波动有多大；
+   - rescore_summary.md 里 41 次和 81 次评测下，SelfQuant 和 evo、tool_random 的配对比较（数字和区间）；
+   - 各步耗时。
+5. 做完就停，不要跑别的实验。
+````
+
 
 每段 prompt 都可以直接粘给服务器上的 agent（Claude Code / Codex）。按顺序一次一段：E0 → E1 → 停下来看结果 → E2。
 每段只调用一个执行脚本：`edit_code/extra/run_e0.sh`、`run_e1.sh`、`run_e2.sh`。不用 agent 的话，手动执行同一条命令也一样。
@@ -59,45 +97,21 @@
    - 先记下 $R/logs/edit_run.log 里一次 KL 评测大概多久，用来估计总耗时。
    - 中途失败：贴回报错，以及 $R/extra/e1_main/log.txt 或 $R/extra/e1_dequant/log.txt 的最后 50 行。偶发错误（端口占用、server 启动超时）可以重跑同一条命令，已经打过分的配置会读缓存。不要改代码。
 3. 跑完后贴回 $R/extra/e1_summary.md 全文，并用中文单独说明：
-   - 复现检查：Q_0 和 run_final 重打的相对差，是否都在 0.1% 以内。有 "NOT REPRODUCED" 就醒目标出。
-   - solver_default 和 solver_hessian 的 KL，以及它们和 SelfQuant 最终 0.002908 谁低、差多少。
+   - 复现检查：Q_0 和 run_final 重打的相对差。Q_0 标了 "DIFFERS" 就醒目标出；只有 run_final 标 DIFFERS 是预期内的。
+   - solver_default 和 solver_hessian 的 KL，以及它们和 SelfQuant 最终配置谁低、差多少。
    - 总耗时。
 4. 做完就停。不要接着跑 E2 或其他任何实验：下一步取决于 solver_default 的结果，由我决定。
 ````
 
 ---
 
-## Prompt E2：两个搜索 baseline，同样 41 次评测（占满 8 卡，每种约 6 批）
+## Prompt E2：两个搜索 baseline
 
-只在看过 E1 结果、决定继续之后再用。
-
-````text
-你在 SelfQuant（Paper A）项目的服务器仓库根目录工作。任务：运行两个非 LLM 搜索 baseline，并回报结果。
-规则：不改任何代码和配置，不删除已有文件，不提交 git，不杀任何进程。
-下文的 $R 指 experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed（先 export R=这个路径）。
-
-背景：主运行 experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed 中，冻结的 M_0 在 5 代 × 8 个程序里，把 KL 从 Q_0 的 0.003263 降到 0.002908，共 Q_0 加 40 次 KL 评测。这一步在同一个循环里，用同样的选择规则、同样 41 次评测、同样的 256 条文本、同样的预算和格式，把提议者换成两种不用 LLM 的方法：
-- evo：EvoPress 式进化搜索。从 solver_default 出发，每代 8 个孩子。每个孩子把 1–4 个随机单元升一档，再随机降其他单元，直到放回预算。档位是编辑器能选的 (bit, group size) 组合，量化器是 GPTQ。
-- tool_random：编辑器的同一个 solve_allocation，参数随机取。
-
-1. 前置：
-   - nvidia-smi 应显示 8 张卡空闲，否则停下来告诉我。
-   - $R/extra/e1_summary.md 应该存在，也就是 E1 已经做完。
-   - python 路径同 E1。
-2. 后台运行（两种搜索顺序执行），并定期查看日志直到结束：
-   nohup edit_code/extra/run_e2.sh > experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed/extra_e2.out 2>&1 &
-   - 日志开头的 "evo levels per unit" 应列出 group sizes [32, 64, 128]，把这一行贴回来。
-   - evo 第 0 代（起点）的 KL 应等于 E1 里 solver_default 的 KL，不相等就标出来。
-   - 中途失败：贴回报错和 $R/extra/<e2_evo_s0 或 e2_toolrand_s0>/log.txt 的最后 50 行。偶发错误可以重跑：已经做过的评测读缓存，提议由种子决定，所以结果不变。只想补跑其中一种时，执行 edit_code/extra/run_e2.sh evo 或 edit_code/extra/run_e2.sh tool_random。不要改代码。
-3. 跑完后贴回 $R/extra/e2_summary.md 全文，以及两个 search.json 的原文，并用中文说明：
-   - 41 次评测后，两种搜索的最优 KL（best_gen05）和 SelfQuant 0.002908、Q_0 0.003263 的比较。
-   - 两种搜索各自的总耗时。
-4. 做完就停，不要跑别的实验。
-````
+已被最上面的"下一步 prompt"取代：现在 E2 从 Q_0 出发、跑和主运行一样的代数，并接着跑 E2b。只想单独跑 E2 时，执行 `edit_code/extra/run_e2.sh`（从 Q_0 出发）；复现第一版用 `START=solver_default GENS=5 edit_code/extra/run_e2.sh`。
 
 ---
 
-## 一段式 prompt：拉取代码，依次跑 E0 → E1 → E2
+## 一段式 prompt：拉取代码，依次跑 E0 → E1 → E2 → E2b（新服务器或新运行从头做时用）
 
 ````text
 你在 SelfQuant（Paper A）项目的服务器上工作。规则：不改代码和配置，不删除文件，不提交或推送 git，不杀任何进程。
@@ -108,18 +122,21 @@
    如果 ~/venvs/rsi-gpu/bin/python 不存在，找到 launch.sh 用的 vLLM 环境的 python，再 export PY=<路径>。
    nvidia-smi 应显示 8 张卡空闲，否则停下来告诉我。
 3. 依次执行，前一个成功才跑下一个。用 nohup 放到后台，定期看日志：
-   nohup bash -c 'edit_code/extra/run_e0.sh && edit_code/extra/run_e1.sh && edit_code/extra/run_e2.sh' > $R/extra_e0_e2.out 2>&1 &
-   - 任一步失败：贴回报错，以及对应 $R/extra/<e1_main|e1_dequant|e2_evo_s0|e2_toolrand_s0>/log.txt 的最后 50 行。
+   nohup bash -c 'edit_code/extra/run_e0.sh && edit_code/extra/run_e1.sh && edit_code/extra/run_e2.sh && edit_code/extra/run_rescore.sh' > $R/extra_e0_e2.out 2>&1 &
+   - 任一步失败：贴回报错，以及对应 $R/extra/<e1_main|e1_dequant|e2_evo_q0_s0|e2_toolrand_q0_s0|repro|rescore_rN>/log.txt 的最后 50 行。
    - 偶发错误（端口占用、server 启动超时）可以重跑同一条命令，已完成的评测会读缓存。
-   - E1 结束后，如果 $R/extra/e1_summary.md 里出现 "NOT REPRODUCED"，就停掉后台任务，先把 e1_summary.md 贴给我。
+   - E1 结束后，如果 $R/extra/e1_summary.md 里 Q_0（uniform_gptq_w4g128）那一行标了 "DIFFERS"，就停掉后台任务，先把 e1_summary.md 贴给我。只有 run_final 标 DIFFERS 不用停，E2b 会处理。
 4. 全部跑完后，贴回这几份文件的全文：
    - $R/extra/analysis/report.md
    - $R/extra/e1_summary.md
    - $R/extra/e2_summary.md
+   - $R/extra/repro/report.md
+   - $R/extra/rescore_summary.md
    再用中文写几行要点：
    - 第 5 代 KL 相对 Q_0 的 95% 区间；
    - split-half 留出那一半上的提升；
    - 两个复现检查的结果；
-   - solver_default、solver_hessian、evo、tool_random（best_gen05）各自的 KL 和 SelfQuant 0.002908 的比较；
+   - rescore_summary.md 里 SelfQuant 和 solver_default、evo、tool_random 的重打值比较（41 次和最后一代两个评测次数）；
+   - repro/report.md 的结论；
    - 各步耗时。
 ````

@@ -3,8 +3,8 @@ candidates (default 5 x 8 = 40 KL evaluations, like the editor's 40 programs), e
 score_configs' machinery; the lowest KL of a generation is accepted when it is below the incumbent's.
 
     python -I edit_code/extra/search_baseline.py --run-dir experiment_records/<run> --gpus 0,1,2,3,4,5,6,7 \
-        --proposer evo --start solver_default --name e2_evo_s0
-    python -I edit_code/extra/search_baseline.py ... --proposer tool_random --name e2_toolrand_s0
+        --proposer evo --start uniform --name e2_evo_q0_s0
+    python -I edit_code/extra/search_baseline.py ... --proposer tool_random --name e2_toolrand_q0_s0
 
 Proposers
   evo          EvoPress-style (Sieberling et al., ICML'25) level-switch mutations of the incumbent at a fixed budget:
@@ -73,7 +73,7 @@ def main(argv=None):
     ap.add_argument("--gpus", required=True)
     ap.add_argument("--name", required=True)
     ap.add_argument("--proposer", choices=["evo", "tool_random"], required=True)
-    ap.add_argument("--start", default="solver_default", help="solver_default | uniform | <config.json>")
+    ap.add_argument("--start", default="uniform", help="uniform (Q_0, the default) | solver_default | <config.json>")
     ap.add_argument("--gens", type=int, default=5)
     ap.add_argument("--per-gen", type=int, default=8)
     ap.add_argument("--max-moves", type=int, default=4, help="evo: level switches per child, 1..max")

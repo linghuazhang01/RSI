@@ -44,10 +44,15 @@ f = lambda x: "n/a" if x is None else f"{x:.6f}"
 rel = lambda x, ref: "n/a" if x is None or not ref else f"{100 * (x - ref) / ref:+.2f}%"
 print("# E1 summary\n")
 print(f"Run: Q_0 KL {f(q0)}, final incumbent KL {f(fin)}\n")
-print("## Reproducibility (re-scored vs recorded; should be within 0.1%)\n")
+print("## Reproducibility (re-scored vs recorded)\n")
+print("Q_0 should match exactly. The final incumbent may come out somewhat higher: it is the lowest of many near-tied, "
+      "noisily measured candidates (winner's curse). run_rescore.sh checks the cause and re-scores every method's "
+      "final pick.\n")
 for cid, ref in (("uniform_gptq_w4g128", q0), ("run_final", fin)):
     k = main.get(cid, {}).get("kl")
-    flag = "" if k is not None and ref and abs(k - ref) / ref <= 1e-3 else "   <-- NOT REPRODUCED"
+    flag = "" if k is not None and ref and abs(k - ref) / ref <= 1e-3 else "   <-- DIFFERS by more than 0.1%"
+    if cid == "uniform_gptq_w4g128" and flag:
+        flag += " (Q_0: check the setup before anything else)"
     print(f"- {cid}: {f(k)} vs {f(ref)} ({rel(k, ref)}){flag}")
 print("\n## Packed (same format as the run)\n")
 print("| config | KL | vs Q_0 | vs SelfQuant final | GiB | avg bits |\n|---|---|---|---|---|---|")

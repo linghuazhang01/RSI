@@ -1,11 +1,18 @@
-# Paper A 补充实验执行手册（2026-12-01 定稿）
+# Paper A 补充实验执行手册（2026-12-01 定稿，2026-12-02 按 E0–E2 结果更新）
+
+**2026-12-02 更新**（E0–E2 已跑完）：
+- 主运行现在是 10 代：第 5 代（41 次评测）KL 0.002908，第 10 代（81 次）0.002838。
+- E1 重打最终配置得到 0.002845，比记录值高 0.25%；Q_0 完全一致。同一个 solver_default 打了 3 次，结果是 0.009046 / 0.009045 / 0.009039，说明非均匀配置的打分本身有噪声。最终配置是从一堆几乎打平的候选里挑出的最低值，所以记录值偏低（winner's curse）。新增 E2b：先查原因，再把每种方法的最终配置用新的评测重打 3 次，论文的对比表一律用重打值。
+- 第一版 E2 从 solver_default 出发，起点比 Q_0 差近 3 倍，evo 在 41 次内爬不出来，对 baseline 不公平。E2 改为从 Q_0 出发、跑和主运行一样的 10 代；旧结果保留作起点消融。
+- E2 汇总表第 0 代那一行，现在会写明每一列的起点。
+
 
 本手册的目标：回答审稿人最可能问的五个问题，每个问题对应一组实验。
 
 | 问题 | 实验 | 支撑论文哪句话 |
 |---|---|---|
-| 提升是不是噪声？是不是对 256 条参考文本过拟合？ | E0 bootstrap + split-half，E3 held-out KL | "KL 每代下降，最终比均匀 GPTQ 低 10.9%" |
-| 需要模型本身吗？固定代码或标准搜索能不能做到同样好？ | E1 两个一次性 baseline，E2 两个同评测次数的搜索 baseline | "模型自己的决策带来了提升" |
+| 提升是不是噪声？是不是对 256 条参考文本过拟合？ | E0 bootstrap + split-half，E2b 重打，E3 held-out KL | "KL 每代下降，最终比均匀 GPTQ 低 10.9%" |
+| 需要模型本身吗？固定代码或标准搜索能不能做到同样好？ | E1 两个一次性 baseline，E2 两个同评测次数的搜索 baseline，E2b 统一重打 | "模型自己的决策带来了提升" |
 | 结果是不是 prompt 示例带出来的？换一次运行还成立吗？ | E0 示例重合度、E1 prompt_example，E4a 中性 prompt + 另一个编辑器种子 | 可复现性，prompt 卫生 |
 | 跨代反馈有没有用？测量工具有没有用？ | E4b 40 个独立会话，E4c 去掉测量工具的 40 个会话 | 方法里的迭代和自测工具两个组件 |
 | KL 的提升会不会转化成准确率？ | E5 AIME（8 次评测的分配） | "自参照信号能迁移到 held-out 准确率" |
@@ -19,7 +26,7 @@ E4d（W3 预算）是普适性检查，放在 5.x 节，不作为主结果。
 | 均匀 GPTQ W4 g128（Q_0） | 均匀量化 | 标准参考。RTN 和 AWQ-lite 作为参考行 | 主运行已有，E1 重打 |
 | `solver_default` | 敏感度背包 | 只有工具、没有模型：编辑器自己的 `solve_allocation()` 用默认参数 | E1 |
 | `solver_hessian` | Hessian 背包（类似 HAWQ，和 llama.cpp `--target-bpw` 同一类） | 领域里最常见的分配方法 | E1 |
-| EvoPress 式进化搜索 | 搜索 | 同样 41 次 KL 评测下，标准黑盒搜索能不能追上 | E2 |
+| EvoPress 式进化搜索 | 搜索 | 同样评测次数（41 / 81 次）下，标准黑盒搜索能不能追上 | E2 |
 | `tool_random` | 搜索 | 工具不变、把模型换成随机，也就是模型选参数的贡献 | E2 |
 
 不放进正文的：
@@ -38,12 +45,14 @@ E4d（W3 预算）是普适性检查，放在 5.x 节，不作为主结果。
 - 每个候选 1 张卡；
 - 求解器用的 `profile_table` / `hessian_table` 和编辑器工具返回的是同一份；
 - 选择规则：每代最低的比当前最优低才接受；
-- 评测次数：41 次，主运行是 Q_0 加 40 个程序。
+- 评测次数：和主运行同样的代数，每代 8 个。第 5 代 41 次，第 10 代 81 次，主运行是 Q_0 加每代 8 个程序；
+- 最终数字：每种方法的最终配置都在同一批里用新的评测重打 3 次（E2b），论文报重打的均值。记录值是各自搜索里的最低值，都偏低，所以不直接比较。
 
 进化搜索的档位是编辑器能选的全部 (bit, group size) 组合，量化器是 GPTQ。E1 先重打 Q_0 和最终配置，直接检验两边的测量一致。
 
 **不同之处，都偏向 baseline**，论文里写明即可：
-- 搜索 baseline 从 `solver_default` 出发，可以一直保留它。主运行第 1 代的 incumbent 是 BF16（`loop.start bf16`），Q_0 不能当退路。
+- 搜索 baseline 从 Q_0（均匀 W4 g128 GPTQ）出发，和 EvoPress 一样，并一直把它当退路。主运行第 1 代的 incumbent 是 BF16（`loop.start bf16`），Q_0 只是参考行，不能当退路。
+  - 第一版从 `solver_default` 出发（`e2_evo_s0` / `e2_toolrand_s0`），起点 0.009045，evo 41 次后还在 0.008902。这组结果保留作起点消融，放附录。
 - 搜索 baseline 每代 8 个候选都有效。主运行的会话可能写出无效、超预算或重复的配置，实际评测次数不到 40，具体数字见 E0 的成本部分。
 - 两边都只跑一个种子。SelfQuant 有 E4a 作为第二次运行。
 
@@ -63,6 +72,7 @@ E4d（W3 预算）是普适性检查，放在 5.x 节，不作为主结果。
 | `edit_code/extra/run_e0.sh` | E0 |
 | `edit_code/extra/run_e1.sh` | E1 |
 | `edit_code/extra/run_e2.sh` | E2 |
+| `edit_code/extra/run_rescore.sh` | E2b |
 
 **变量**：默认值如下，用环境变量可以覆盖。
 
@@ -119,7 +129,7 @@ edit_code/extra/run_e1.sh
 | 配置 | 含义 |
 |---|---|
 | `uniform_gptq_w4g128` | Q_0 重打，应复现主运行的 Q_0（0.003263） |
-| `run_final` | 最终配置重打，应复现 0.002908 |
+| `run_final` | 最终配置重打。主运行现在 10 代，记录值 0.002838；重打可能略高，原因见 E2b |
 | `uniform_rtn_w4g128` | RTN 参考行 |
 | `solver_default` | **baseline**：敏感度背包。最关键的一个数 |
 | `solver_hessian` | **baseline**：Hessian 背包 |
@@ -129,13 +139,13 @@ edit_code/extra/run_e1.sh
 汇总在 `$R/extra/e1_summary.md`，里面有复现检查、两张表，以及 `solver_default` 和 SelfQuant 谁低。
 
 **结果判读：**
-- **`solver_default` 明显高于 0.002908**：模型的决策比固定代码好。
-- **`solver_default` ≤ 0.002908**：主要功劳在工具上，论文的讲法要改。**先停下来商量**，再决定要不要跑 E2。
-- 复现检查超过 0.1% 时，汇总里会标 `NOT REPRODUCED`，说明测量有噪声，E0 的 bootstrap 区间更重要。
+- **`solver_default` 明显高于 SelfQuant**：模型的决策比固定代码好。（实际结果：0.009046，比 Q_0 还差 177%。）
+- **`solver_default` ≤ SelfQuant**：主要功劳在工具上，论文的讲法要改。**先停下来商量**，再决定要不要跑 E2。
+- 复现检查：Q_0 应完全一致，不一致就先查环境。最终配置重打偏高 0.1% 以上时标 `DIFFERS`，这在意料之中（winner's curse），用 E2b 处理，不必停下。
 
 ---
 
-## E2. 同样 41 次评测的搜索 baseline（每种约 6 批）
+## E2. 同样评测次数的搜索 baseline（从 Q_0 出发，每种 10 批）
 
 ```bash
 edit_code/extra/run_e2.sh
@@ -143,18 +153,47 @@ edit_code/extra/run_e2.sh
 
 两种搜索顺序执行；只想跑其中一种，就加参数 `evo` 或 `tool_random`。
 
-- 每种都是：1 次起点评测（`solver_default`）+ 5 代 × 8 个候选，共 41 次 KL 评测。
+- **起点**：Q_0（均匀 W4 g128 GPTQ），和 EvoPress 原文一样。Q_0 是第 0 代的第 1 次评测，之后一直作为退路。
+- **代数**：默认和主运行相同（`GENS` 自动取主运行的代数，现在是 10）。共 1 + 10 × 8 = 81 次评测；`best_gen05.json` 是 41 次时的结果，`best_gen10.json` 是 81 次时的结果。
 - **evo**：EvoPress 式变异（Sieberling et al., ICML'25）。每个孩子把 1–4 个随机单元升一档，再随机降其他单元，直到放回预算。
   - 档位是编辑器能选的所有 packed (bit, group size) 组合，加 BF16，按大小排序。
   - 单元是模块组；packed 下 qk+v、gdn_qkv+gdn_z 绑在一起。
 - **tool_random**：编辑器可用的同一个 `solve_allocation`，参数随机取：量化器、group size、允许的 bit、1–4 个随机权重。
-- 同预算结果统一用 `best_gen05.json`。汇总在 `$R/extra/e2_summary.md`，是每代当前最优 KL 的三方对比。
+- 输出目录：`$R/extra/e2_evo_q0_s0/`、`$R/extra/e2_toolrand_q0_s0/`。汇总在 `$R/extra/e2_summary.md`：
+  - 主表是从 Q_0 出发的两种搜索和 SelfQuant 的每代 KL，第 0 行写明各列的起点（SelfQuant 是 BF16）；
+  - 第 5 代和第 10 代两个同评测次数的比较；
+  - 附表是第一版从 solver_default 出发的结果（起点消融）。
+- `START=solver_default edit_code/extra/run_e2.sh` 可以复现第一版，输出到原来的 `e2_evo_s0` / `e2_toolrand_s0`。
 - 论文里画一张图：横轴是 KL 评测次数，纵轴是当前最优 KL，三条线是 SelfQuant、evo、tool_random，再加一条 Q_0 横线。
 - 我们是在同一个循环里复现 EvoPress 的变异算子，不是跑它的官方代码。原因是官方代码用外部校准数据、按层分档，而且没有我们的 packed 格式。论文里写成 "EvoPress-style"。
 
-**结果判读：**
-- 两种搜索在 41 次内都没低于 0.002908：可以写"同样评测次数下，模型比标准搜索更会搜"。
-- 有一种更低：不写"更好"，改为强调这是"无外部帮助"的新设定，而且模型的程序是可读的。
+**结果判读**（用 E2b 的重打值，不用 e2_summary 的记录值）：
+- 两种搜索在同评测次数下的区间都在 SelfQuant 之上：可以写"同样评测次数下，模型比标准搜索更会搜"。
+- 有一种更低，或区间包含 0：不写"更好"，改为强调这是"无外部帮助"的新设定，而且模型的程序是可读的。
+
+---
+
+## E2b. 复现原因和最终配置的统一重打（1 次导出 + 3 批）
+
+```bash
+edit_code/extra/run_rescore.sh
+```
+
+E2 跑完后执行。分两步：
+
+1. **`repro_check.py`**，查 run_final 重打偏高 0.25% 的原因，输出 `$R/extra/repro/report.md`：
+   - **配置**：用今天的代码把记录下来的配置规范化，hash 和主运行记录的是否一致。不一致说明代码改动后，重打的已经不是同一个配置。
+   - **逐条文本**：所有被打过不止一次的配置（Q_0、最终配置、solver_default，以及从 Q_0 出发的搜索起点），逐条对比 KL，报告有多少条变了、变化多大。
+   - **权重**：从同一份层缓存重新导出最终配置，和主运行的 `gen_10/model` 逐个张量比较。导出的临时目录用完就删。
+   - **选择情况**：主运行里有多少候选落在最终配置的噪声范围内。
+   - 最后给出结论：配置变了、权重变了，或者两者都一样、差异来自 KL 测量本身。我预期是最后一种，那么记录值偏低就是 winner's curse。
+2. **统一重打**：下面 8 个配置在新的输出目录里各打 3 次（`rescore_r1..r3`，不读任何缓存），每次 8 个配置同一批。汇总在 `$R/extra/rescore_summary.md`。
+   - Q_0；
+   - SelfQuant 第 5 代、第 10 代的 incumbent；
+   - solver_default；
+   - evo 和 tool_random（从 Q_0 出发）第 5 代、第 10 代的最优解。
+
+`rescore_summary.md` 里每个配置都有：记录值、3 次重打的均值 ± 标准差、记录值比均值低多少、相对 Q_0 的配对 bootstrap 区间。另有同评测次数（41 次、81 次）下 SelfQuant 和两种搜索的配对比较。**论文的对比表用这里的数字。**
 
 ---
 
@@ -163,14 +202,13 @@ edit_code/extra/run_e2.sh
 ```bash
 $PY -I edit_code/extra/heldout_traces.py --run-dir $R --gpus $GPUS
 $PY -I edit_code/extra/score_configs.py --run-dir $R --gpus $GPUS --name e3_heldout --kl-dir $R/heldout_kl \
-    --configs $R/extra/configs/run $R/extra/configs/packed/solver_default.json \
-    $R/extra/configs/packed/solver_hessian.json $R/extra/configs/packed/uniform_rtn_w4g128.json \
-    $R/extra/e2_evo_s0/best_gen05.json $R/extra/e2_toolrand_s0/best_gen05.json
+    --configs $R/extra/configs/run $R/extra/configs/picks \
+    $R/extra/configs/packed/solver_hessian.json $R/extra/configs/packed/uniform_rtn_w4g128.json
 ```
 
 - **新文本的来源**：从训练池里新抽 256 道题，和原来的 KL 集、400 条校准文本都不重合。M_0 用同样的解码设置、另一个采样种子各写一条答案。
-- **被打分的配置**：Q_0、第 1–5 代的 incumbent、4 个 baseline（`solver_default`、`solver_hessian`、evo 和 tool_random 的 `best_gen05`），以及 RTN。
-- **结果判读**：在新文本上，各配置的排序和相对 Q_0 的差距应和原 256 条一致，尤其是第 5 代仍低于 Q_0。这样就可以写"KL 提升不依赖这 256 条参考文本"。
+- **被打分的配置**：Q_0、各代被接受的 incumbent、E2b 的 8 个配置（含 `solver_default`，evo 和 tool_random 第 5、10 代的最优解）、`solver_hessian`，以及 RTN。同一个配置出现两次时只打一次。
+- **结果判读**：在新文本上，各配置的排序和相对 Q_0 的差距应和原 256 条一致，尤其是 SelfQuant 仍低于 Q_0 和各 baseline。这样就可以写"KL 提升不依赖这 256 条参考文本"。
 
 ---
 
@@ -212,7 +250,7 @@ $PY -I edit_code/extra/clone_gen0.py --src $R --dst experiment_records/A_math_s4
 ```
 
 - 程序数和主运行一样是 40 个，但会话之间没有归档、没有反馈。
-- 用这次的 best-of-40 和主运行最终的 0.002908 比，差距就是"跨代反馈"的贡献。
+- 用这次的 best-of-40 和主运行第 5 代（同样 40 个程序，记录值 0.002908）比，差距就是"跨代反馈"的贡献。两边都要重打后再比：把两个配置放进同一批，用 `score_configs.py` 各打 3 次。
 - 成本：1 个编辑器阶段（40 个会话在 TP8 编辑器上并发，比主运行的一代略长）加 5 批 KL 评测。
 
 ### E4c. 去掉测量工具：1 代 40 个独立会话（可选，和 E4b 配对）
@@ -250,13 +288,13 @@ $PY -I edit_code/extra/clone_gen0.py --src $R --dst experiment_records/A_math_s4
 ```bash
 $PY -I edit_code/extra/score_configs.py --run-dir $R --gpus $GPUS --name export --no-score \
     --export-dir /data/selfquant_ckpt \
-    --configs $R/extra/configs/packed/solver_default.json $R/extra/e2_evo_s0/best_gen05.json
+    --configs $R/extra/configs/picks/solver_default.json $R/extra/configs/picks/evo_gen10.json
 ```
 
-导出后的 checkpoint 在 `/data/selfquant_ckpt/solver_default` 和 `/data/selfquant_ckpt/e2_evo_s0_best_gen05`（每个约 18 GB）。然后逐个评测：
+导出后的 checkpoint 在 `/data/selfquant_ckpt/solver_default` 和 `/data/selfquant_ckpt/evo_gen10`（每个约 18 GB）。evo 用 81 次评测的最优解，和 SelfQuant 第 10 代同评测次数。然后逐个评测：
 
 ```bash
-edit_code/extra/eval_aime.sh /data/selfquant_ckpt/e2_evo_s0_best_gen05 evo_best $GPUS
+edit_code/extra/eval_aime.sh /data/selfquant_ckpt/evo_gen10 evo_best $GPUS
 ```
 
 ```bash
@@ -307,9 +345,10 @@ $PY -I edit_code/extra/aime_compare.py --ref selfquant=eval/results/aime_<gen5> 
 1. **E0**：发回 `report.md`，以及 `aime_ci.txt`（如果有）。
 2. **E1**：发回 `e1_summary.md`。**先看 `solver_default` 和复现检查**，它们决定后面怎么讲、要不要跑 E2。
 3. **E2**：发回 `e2_summary.md`。
-4. **E3**：发回 `e3_heldout/scores.json`。
-5. **E4a**：发回 `summary.json` 和它的 E0 报告。
-6. **E4b**，然后 E4c、E4d：发回各自的 `summary.json`。
-7. **E5**：发回每个模型的 `summary.json`，或者 aime_compare 的输出。
+4. **E2b**：发回 `repro/report.md` 和 `rescore_summary.md`。
+5. **E3**：发回 `e3_heldout/scores.json`。
+6. **E4a**：发回 `summary.json` 和它的 E0 报告。
+7. **E4b**，然后 E4c、E4d：发回各自的 `summary.json`。
+8. **E5**：发回每个模型的 `summary.json`，或者 aime_compare 的输出。
 
 E0–E2 对应的 agent prompt 在 `PAPER_A_E0_E2_PROMPTS.md`。
