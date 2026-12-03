@@ -14,6 +14,11 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT / "eval")]
 from rsicore.config import build_arg_parser, load_run_config  # noqa: E402
 
+# 2026-12-03 split: branch quota has only Paper A (edit_code/), branch edit only Paper B (lora_code/); cases that
+# load the other paper's configs skip there
+needs_a = pytest.mark.skipif(not (ROOT / "edit_code").is_dir(), reason="Paper A (edit_code/) is not on this branch")
+needs_b = pytest.mark.skipif(not (ROOT / "lora_code").is_dir(), reason="Paper B (lora_code/) is not on this branch")
+
 
 def _cfg(paper, *extra):
     ap = build_arg_parser(paper)
@@ -56,7 +61,7 @@ def test_refusals(tmp_path):
             _cfg("A", "--config", str(bad))
 
 
-@pytest.mark.parametrize("paper", ["A", "B"])
+@pytest.mark.parametrize("paper", [pytest.param("A", marks=needs_a), pytest.param("B", marks=needs_b)])
 def test_shipped_run_configs_equal_the_set_command(paper):
     sets = ["--set", "search.threads=8", "--set", "search.steps=1", "--set", "editor.tool_rounds=30",
             "--set", "editor.turn_max_tokens=16384",           # 49a5fe4: the run configs cap every round at 16k
@@ -106,7 +111,6 @@ def _load_b(runs, run_id, *extra, paper="B"):
 def test_removed_knobs_set_and_config(tmp_path, capsys):
     """(2026-11-23) the search / gate / noise / KL knobs of the removed flows: --set / --config with the hard-wired
     value is a no-op (dropped, noted), any other value is refused, also under mock_overrides. and inside a block."""
-    import yaml
     base = _cfg("A").paper_cfg
     for kv in ("search.top_full=0", "search.screen_candidates=false", "search.gate_every_candidate=true",
                "search.program_evaluate_calls=0", "search.kl_weight=0.0", "noise.temperature=0", "noise=null",
@@ -120,6 +124,12 @@ def test_removed_knobs_set_and_config(tmp_path, capsys):
                "search={threads: 2, top_full: 1}", "search.top_full=false"):
         with pytest.raises(SystemExit, match="removed"):
             _cfg("A", "--set", kv)
+
+
+@needs_b
+def test_removed_knobs_set_and_config_paper_b(tmp_path):
+    """The Paper B half of test_removed_knobs_set_and_config (split off 2026-12-03: it needs lora_code/configs)."""
+    import yaml
     for kv in ("baseline.noise_temperature=0.6", "baseline.noise_fixed=0.05", "gate.use_noise_band=true",
                "gate.epsilon=0.01", "gate.reference=raw"):
         with pytest.raises(SystemExit, match="removed"):

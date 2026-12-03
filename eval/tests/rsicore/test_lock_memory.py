@@ -18,6 +18,11 @@ sys.path[:0] = [str(ROOT), str(ROOT / "eval")]
 from rsicore import config as C  # noqa: E402
 from rsicore.config import build_arg_parser, load_run_config, lock_vllm_args  # noqa: E402
 
+# 2026-12-03 split: branch quota has only Paper A (edit_code/), branch edit only Paper B (lora_code/); cases that
+# load the other paper's configs skip there
+needs_a = pytest.mark.skipif(not (ROOT / "edit_code").is_dir(), reason="Paper A (edit_code/) is not on this branch")
+needs_b = pytest.mark.skipif(not (ROOT / "lora_code").is_dir(), reason="Paper B (lora_code/) is not on this branch")
+
 # the commit whose edit_code/configs/base.yaml still planned the h20 profile at 110 GiB per card (no calibration /
 # kl_eval block under h20): the locks of the OOMed runs were written from it (HEAD when the plan changed)
 OLD_PLAN_COMMIT = "aff3dde"
@@ -105,6 +110,7 @@ def test_memory_knobs_ignored_empty_blocks_absent():
     assert C.lock_view(ch, "A") != C.lock_view(new, "A")
 
 
+@needs_a
 @pytest.mark.parametrize("hw", ["h20", "b300"])
 def test_previous_plan_lock_resumes_with_the_new_base_yaml(tmp_path, hw):
     """A lock written by the previous code (h20 at 110 GiB, no calibration / kl_eval block under h20) compares equal to
@@ -145,6 +151,7 @@ def test_previous_plan_lock_resumes_with_the_new_base_yaml(tmp_path, hw):
                 "--set", "calibration.max_len=2048", *[x for s in OLD_EMBED for x in ("--set", s)])
 
 
+@needs_a
 def test_memory_knob_sets_resume(tmp_path):
     """--set of the memory / batching knobs on a resume is accepted (an OOMed run can be given a smaller plan)."""
     runs = tmp_path / "runs"
@@ -160,6 +167,7 @@ def test_memory_knob_sets_resume(tmp_path):
                          '"--max-num-seqs","64","--max-logprobs","20"]')
 
 
+@needs_a
 def test_editor_settings_free_until_first_session(tmp_path, capsys):
     """(2026-11-26) editor.* is read only by editor sessions: before the first one has written its transcript a
     changed value resumes (and is reported); afterwards it is locked. editor.context_tokens stays locked throughout
@@ -192,6 +200,7 @@ OLD_CAPS = ["editor.tool_rounds=20", "editor.turn_max_tokens=8192", "editor.max_
             "editor.proposal_tokens=160000", "editor.proposal_wall_s=2400"]
 
 
+@needs_a
 def test_previous_run_with_editor_sessions_resumes_with_its_caps(tmp_path):
     """A run locked by the previous code that already ran editor sessions resumes on the new code when its old editor
     caps are passed with --set (editor.tensor_parallel, absent from its lock, is placement and lock-ignored)."""
