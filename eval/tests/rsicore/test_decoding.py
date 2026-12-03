@@ -46,6 +46,7 @@ class DecodingUnitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             config.stage_decoding(cfg, "heldout", 42)
 
+    @unittest.skipUnless((ROOT / "lora_code").is_dir(), "Paper B (lora_code/) is not on this branch (2026-12-03 split)")
     def test_run_config(self):
         """decoding blocks are validated at load time and a null seed becomes the run's --seed (locked paper_cfg)."""
         tmp = tempfile.mkdtemp()
