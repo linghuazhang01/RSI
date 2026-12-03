@@ -167,14 +167,13 @@ def test_h20_profiles(tmp_path):
         a = build_arg_parser(paper).parse_args(["--domain", "math", "--mock", "--runs-dir", str(tmp_path / hw / paper),
                                                 "--set", f"hardware={hw}"])
         return load_run_config(paper, a).paper_cfg
-    a, b = load("A", "h20"), load("B", "h20")
+    a = load("A", "h20")
     # Paper A's h20 plan: 100 GiB per card in all (2026-11-25): editor 90, candidates / M_0 replicas 84, prefill
-    # chunk 2048, 12 calibration layers per pass; Paper B's h20 profile is unchanged (110)
-    for args, gib in ((a["vllm"]["editor_args"], "90"), (a["vllm"]["candidate_args"], "82"),
-                      (b["server"]["main_args"], "110")):
+    # chunk 2048, 12 calibration layers per pass (the Paper B half of this test went with lora_code/, 2026-12-03 split)
+    for args, gib in ((a["vllm"]["editor_args"], "90"), (a["vllm"]["candidate_args"], "82")):
         assert args[args.index("--rsi-gpu-memory-gib") + 1] == gib and "128" in args
     assert a["kl_eval"]["max_num_batched_tokens"] == 2048
-    assert a["calibration"]["layers_per_pass"] == 12 and b["train"]["micro_batch"] == 2 and b["server"]["max_loras"] == 8
-    a80, b80 = load("A", "h20_80"), load("B", "h20_80")
-    assert a80["calibration"]["layers_per_pass"] == 4 and b80["train"]["micro_batch"] == 1
+    assert a["calibration"]["layers_per_pass"] == 12
+    a80 = load("A", "h20_80")
+    assert a80["calibration"]["layers_per_pass"] == 4
     assert "--rsi-gpu-memory-gib" not in a80["vllm"]["editor_args"]
