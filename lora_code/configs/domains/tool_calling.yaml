@@ -1,2 +1,0 @@
-# Domain tool_calling: train pool simple_tool_calling_pool (from Seal-Tools train); the fixed
-# 500-item training set is drawn from it. Override here only what differs from base.yaml.

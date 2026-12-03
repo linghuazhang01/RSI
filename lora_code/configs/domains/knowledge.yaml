@@ -1,2 +1,0 @@
-# Domain knowledge: train pool simple_knowledge_pool (from TriviaQA train); the fixed 500-item training set is
-# drawn from it. Override here only what differs from base.yaml.
