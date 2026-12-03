@@ -30,3 +30,43 @@ need_idle_gpus() {
   busy=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader | grep -c . || true)
   [ "$busy" -eq 0 ] || { nvidia-smi; die "$busy process(es) on the GPUs: stop them first (this script needs all of $GPUS)"; }
 }
+
+# ---- 2026-12-03: Paper A submission experiments (run_report_sets / run_blind / run_method / run_w3 / run_ablation /
+# run_search / run_final / run_accuracy). RUNS = where run directories live; MOCK=1 = laptop test (launch.sh --mock).
+RUNS="${RSI_RUNS_DIR:-experiment_records}"
+HW="${HW:-h20}"
+MAIN_CFG="${MAIN_CFG:-plan/configs/run/A_math_kl_8x1_g5_frozen_packed.yaml}"
+REPORT_CFG="plan/configs/run/A_report_sets.yaml"
+RID_PREFIX="A_math_s42_single_simple"
+N_CFG=(plan/configs/run/A_math_kl_8x1_g5_neutral.yaml plan/configs/run/A_math_kl_8x1_g5_neutral_s2.yaml
+       plan/configs/run/A_math_kl_8x1_g5_neutral_s3.yaml)
+N_TAG=(kl_8x1_g5_neutral kl_8x1_g5_neutral_s2 kl_8x1_g5_neutral_s3)
+method_run() { echo "$RUNS/${RID_PREFIX}_${N_TAG[$(($1 - 1))]}"; }   # method run k (1..3) directory
+
+need_report_sets() {
+  local d="${1:-$R}"
+  for s in heldout_math ood_code ood_instruction_following; do
+    [ -f "$d/report_sets/$s/traces.json" ] && [ -f "$d/report_sets/$s/ref.jsonl" ] || \
+      die "missing $d/report_sets/$s (run edit_code/extra/run_report_sets.sh first)"
+  done
+}
+
+# launch_and_wait <tag> <gens> <config...>: one Paper A run via launch.sh (its usual background process), then wait
+# for it to exit; fails if the run did not finish its generations.
+launch_and_wait() {
+  local tag="$1" gens="$2"; shift 2
+  local rid="${RID_PREFIX}_${tag}" cfgs=() extra=()
+  for c in "$@"; do cfgs+=(--config "$c"); done
+  [ "${MOCK:-0}" = 1 ] && extra+=(--mock --skip-checks)
+  ./launch.sh --hw "$HW" --paper A --domains math --gens "$gens" --gpus "$GPUS" "${cfgs[@]}" --tag "$tag" \
+    ${extra[@]+"${extra[@]}"}
+  local pidf
+  pidf="$(ls -t experiment_records/_launch/*/"$rid".pid 2>/dev/null | head -1 || true)"
+  [ -n "$pidf" ] || die "no pid file for $rid"
+  say "waiting for $rid (pid $(cat "$pidf"); log ${pidf%.pid}.log)"
+  while kill -0 "$(cat "$pidf")" 2>/dev/null; do sleep "${POLL:-30}"; done
+  "$PY" -I -c "import json,sys; st=json.load(open('$RUNS/$rid/state.json'))
+sys.exit(0 if 'gen%02d/done' % $gens in st or 'stopped' in st else 1)" || \
+    die "$rid did not finish (see ${pidf%.pid}.log)"
+  say "$rid finished"
+}

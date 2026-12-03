@@ -4,6 +4,7 @@ proposers."""
 from __future__ import annotations
 
 import json
+import os
 import random
 import sys
 from pathlib import Path
@@ -63,7 +64,26 @@ def budget_gib(run_dir) -> float:
     return float(b["gib"])
 
 
-def make_problem(rc, cfg: dict, name: str, *, kl_dir=None, log=print, lend_editor: bool = True):
+def alt_prep(run_dir, damp: float) -> Path:
+    """(2026-12-03, Q_0* tuning) A prep dir for another GPTQ damping: the run's spec, diagnostics tables and calibration
+    Hessians (symlinked / copied), and its OWN empty layer cache and herr cache -- the layer cache paths do not encode
+    the damping, so the run's cache must not be shared. run_dir/extra/prep_damp<d>/."""
+    import shutil
+    src = Path(run_dir) / "prep"
+    dst = Path(run_dir) / "extra" / f"prep_damp{damp:g}"
+    (dst / "diagnostics").mkdir(parents=True, exist_ok=True)
+    (dst / "cache").mkdir(parents=True, exist_ok=True)
+    if (src / "spec.json").exists() and not (dst / "spec.json").exists():
+        shutil.copy2(src / "spec.json", dst / "spec.json")
+    for f in ("profile_table.json", "activation_table.json", "bytes_table.json", "meta.json", "hessian_table.json"):
+        if (src / "diagnostics" / f).exists() and not (dst / "diagnostics" / f).exists():
+            shutil.copy2(src / "diagnostics" / f, dst / "diagnostics" / f)
+    if (src / "hessians").exists() and not (dst / "hessians").exists():
+        os.symlink((src / "hessians").resolve(), dst / "hessians", target_is_directory=True)
+    return dst
+
+
+def make_problem(rc, cfg: dict, name: str, *, kl_dir=None, log=print, lend_editor: bool = True, prep_dir=None):
     """A QuantProblem on the run's layer cache (run_dir/prep) and budget, writing to run_dir/extra/<name>/.
     kl_dir: another KL set (traces.json + ref.jsonl, e.g. from heldout_traces.py); default the run's own.
     lend_editor: the editor role's GPU(s) also serve candidates (no editor runs here)."""
@@ -72,7 +92,8 @@ def make_problem(rc, cfg: dict, name: str, *, kl_dir=None, log=print, lend_edito
     from edit_code.problem import QuantProblem
     from rsicore import draws as D
     out = Path(rc.run_dir) / "extra" / name
-    prob = QuantProblem(rc, cfg, tag=f"x_{name}", gen=0, out_dir=out, prep_dir=Path(rc.run_dir) / "prep",
+    prob = QuantProblem(rc, cfg, tag=f"x_{name}", gen=0, out_dir=out,
+                        prep_dir=Path(prep_dir) if prep_dir else Path(rc.run_dir) / "prep",
                         source_dir=None if rc.mock else Path(rc.model_path),
                         source_state=M.fresh_state(cfg["mock"]["base_quality"]) if rc.mock else None,
                         budget_gib=budget_gib(rc.run_dir), datasets=[D.train_dataset(rc)], log=log)

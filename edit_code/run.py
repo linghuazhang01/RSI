@@ -58,6 +58,7 @@ from edit_code.common import (candidate_args, candidate_groups, deep_merge, erro
 from edit_code.problem import QuantProblem, add_self_generated, check_packed_run, kl_texts_for  # noqa: E402
 from edit_code.prompts import archive_row, archive_text, history_row, make_render_context, system_prompt  # noqa: E402
 from edit_code.quant import schema, sizes  # noqa: E402
+from edit_code import report_kl as RK  # noqa: E402
 from edit_code.tools import make_tool_api  # noqa: E402
 
 MOCK_EXPLORE_CODE = "result = api.profile_summary()"     # the mock editor's run_python call (editor.mock_tool_rounds)
@@ -761,6 +762,8 @@ class Runner:
         gd = R.gen_dir(rc, g)
         p = f"gen{g:02d}"
         inc = self.incumbent(g - 1)
+        rsets = RK.report_sets(self.run_dir, cfg)
+        RK.check_sets(rsets)        # (2026-12-03) report sets must exist before a generation's editor time is spent
         m0 = self.m0_server()
         ed = None
         try:
@@ -797,6 +800,10 @@ class Runner:
             shutil.rmtree(gd / "ckpt", ignore_errors=True)   # up to one 52 GB checkpoint per slot
             self.log(f"[gen {g}] incumbent stays ({inc['cid']} from gen {inc['gen']}): "
                      f"{(st.get(f'{p}/accepted') or {}).get('reason')}")
+        if rsets:
+            with st.step(f"{p}/report") as todo:
+                if todo:
+                    self.report_incumbent(prob, g, new, rsets)
         R.update_summary(rc, g, self.gen_summary(g))
         st.mark(f"{p}/done", {"accepted": accepted})
         stall = 0
@@ -810,6 +817,39 @@ class Runner:
             self.log(f"[gen {g}] stop: no new incumbent for {stall} generation(s)")
             return False
         return True
+
+    # ------------------------------------------------------------------ report sets (2026-12-03)
+    def report_incumbent(self, prob: QuantProblem, g: int, inc: dict, sets: list) -> None:
+        """Score generation g's incumbent (and Q_0, once) on the report sets (report_kl.py): KL to M_0 on traces that
+        are never used for selection, written to run_dir/report_kl/ only (not gen_XX/, the archive or any tool), so
+        the editor never sees them. An incumbent kept from an earlier generation reuses that generation's scores."""
+        top_k = int(prob.kl_cfg.get("top_k", 20))
+        if RK.read_record(self.run_dir, "q0") is None:
+            q0 = read_json(self.run_dir / "baseline" / "q0" / "record.json") or {}
+            if q0.get("config"):
+                art = prob.build(q0["config"], "q0")
+                if q0.get("model_dir"):
+                    prob.exported[art["config_hash"]] = Path(q0["model_dir"])
+                res = RK.score_sets(prob, art, f"{self.rc.run_id}-report-q0", sets,
+                                    self.run_dir / RK.OUT_DIR / "q0", top_k)
+                RK.write_record(self.run_dir, "q0", {"cid": "q0", "gen": 0, "config_hash": art["config_hash"],
+                                                     "selection_kl": q0.get("kl"), "sets": res})
+                self.log(f"[report] Q_0: " + ", ".join(f"{s} {v['kl']}" for s, v in res.items()))
+        if inc.get("original"):          # loop.start bf16 and nothing accepted yet: no quantization to report
+            return
+        key = f"gen_{g:02d}"
+        prev = RK.read_record(self.run_dir, f"gen_{inc['gen']:02d}") if inc.get("gen") != g else None
+        if prev is not None and prev.get("config_hash") == inc.get("config_hash"):
+            RK.write_record(self.run_dir, key, dict(prev, gen=g, same_as=f"gen_{inc['gen']:02d}"))
+            return
+        art = prob.build(inc["config"], inc["cid"])
+        if inc.get("model_dir"):
+            prob.exported[art["config_hash"]] = Path(inc["model_dir"])
+        res = RK.score_sets(prob, art, f"{self.rc.run_id}-report-g{g:02d}", sets, self.run_dir / RK.OUT_DIR / key, top_k)
+        RK.write_record(self.run_dir, key, {"cid": inc["cid"], "gen": g, "incumbent_gen": inc.get("gen"),
+                                            "config_hash": art["config_hash"], "selection_kl": inc.get("kl"),
+                                            "sets": res})
+        self.log(f"[report] gen {g} incumbent {inc['cid']}: " + ", ".join(f"{s} {v['kl']}" for s, v in res.items()))
 
     # ------------------------------------------------------------------ summary
     def gen_summary(self, g: int) -> dict:

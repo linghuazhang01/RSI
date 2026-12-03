@@ -7,8 +7,8 @@ token_kl), and optionally export their checkpoints for accuracy evaluation.
     # AWQ-lite: fake-quant BF16 checkpoint, no budget check
     python -I edit_code/extra/score_configs.py ... --name e1_awq --format dequant --no-budget-check \
         --configs experiment_records/<run>/extra/configs/dequant
-    # held-out traces (heldout_traces.py)
-    python -I edit_code/extra/score_configs.py ... --name e3_heldout --kl-dir experiment_records/<run>/heldout_kl \
+    # a report set (heldout_traces.py): report_sets/heldout_math, ood_code, ood_instruction_following
+    python -I edit_code/extra/score_configs.py ... --name e3_heldout --kl-dir experiment_records/<run>/report_sets/heldout_math \
         --configs <dir> ...
     # export checkpoints only (for AIME), no scoring
     python -I edit_code/extra/score_configs.py ... --name export --no-score --export-dir /data/selfquant_ckpt \
@@ -43,11 +43,17 @@ def main(argv=None):
     ap.add_argument("--no-budget-check", action="store_true")
     ap.add_argument("--no-score", action="store_true", help="only export (with --export-dir)")
     ap.add_argument("--export-dir", default=None, help="write each config's checkpoint to <dir>/<config name>")
+    ap.add_argument("--gptq-damp", type=float, default=None,
+                    help="(Q_0* tuning) quantize with this GPTQ damping instead of the run's, in a separate layer cache "
+                         "<run>/extra/prep_damp<d>/ (built on first use: every module is re-quantized)")
     a = ap.parse_args(argv)
 
     from rsicore.servers import install_exit_handlers
     install_exit_handlers()
-    rc, cfg = open_run(a.run_dir, a.gpus, overrides=DEQUANT_OVERRIDES if a.format == "dequant" else None)
+    ov = dict(DEQUANT_OVERRIDES) if a.format == "dequant" else {}
+    if a.gptq_damp is not None:
+        ov["cache"] = {"gptq_damp": float(a.gptq_damp)}
+    rc, cfg = open_run(a.run_dir, a.gpus, overrides=ov or None)
     logf = Path(rc.run_dir) / "extra" / a.name / "log.txt"
     logf.parent.mkdir(parents=True, exist_ok=True)
 
@@ -57,7 +63,11 @@ def main(argv=None):
         with open(logf, "a") as f:
             f.write(msg + "\n")
 
-    prob = make_problem(rc, cfg, a.name, kl_dir=a.kl_dir, log=log)
+    from edit_code.extra._ctx import alt_prep
+    prep = alt_prep(rc.run_dir, a.gptq_damp) if a.gptq_damp is not None else None
+    if prep is not None:
+        log(f"[score] GPTQ damping {a.gptq_damp} (run: {cfg['cache'].get('gptq_damp')}): layer cache {prep}/cache")
+    prob = make_problem(rc, cfg, a.name, kl_dir=a.kl_dir, log=log, prep_dir=prep)
     files = config_files(a.configs)
     arts = {}
     stems = [p.stem for p in files]

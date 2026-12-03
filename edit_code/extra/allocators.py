@@ -1,0 +1,193 @@
+"""Blind fixed-code allocators for Paper A's baselines (2026-12-03): a damage proxy per (group, bits, group size) and
+an exact multiple-choice knapsack over the packed units, both written without reading the run's notes.
+
+Proxies (damage of quantizing ONE group alone; GPTQ):
+  hessian       measured Hessian-weighted output error at that exact (bits, group size) (extra/tables/hessian_full.json;
+                g128-only rows of prep/diagnostics/hessian_table.json scaled by group-size factors when gs_factor given)
+  profile       profile table's whole-model DeltaKL (RTN, g128), times the measured Hessian ratio
+                herr(key, bits, gs) / herr(key, bits, 128) for the other group sizes
+  hessian_norm  hessian, rescaled per group to the profile's whole-model KL units: herr * dkl(key, 4) / herr(key, 4, 128)
+Knapsack: exact dynamic program over units (a group key, or the tied pair of the packed format) at byte resolution
+--res MiB, sizes rounded UP per unit, so the result always fits; then checked with sizes.config_bytes.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from edit_code.allocation import _units
+from edit_code.quant import schema, sizes
+
+PILOT_GS_FACTOR = {128: 1.0, 64: 0.8, 32: 0.65}       # configs/base.yaml solver.group_size_factor ("[pilot]", human)
+
+
+def herr_lookup(rows: list[dict], quantizer: str = "gptq") -> dict:
+    """(key, bits, gs) -> herr_per_token for the rows of one quantizer."""
+    return {(r["key"], int(r["bits"]), int(r.get("group_size") or 128)): float(r["herr_per_token"])
+            for r in rows if r.get("quantizer", quantizer) == quantizer}
+
+
+def profile_lookup(rows: list[dict]) -> dict:
+    """(key, bits) -> profile dkl_mean."""
+    return {(r["key"], int(r["bits"])): float(r["dkl_mean"]) for r in rows}
+
+
+def make_damage(proxy: str, herr: dict, prof: dict | None = None, gs_factor: dict | None = None):
+    """damage(key, bits, gs) -> float or None (unknown). bits 16 -> 0. gs_factor: scale g128 values by
+    factor[gs] / factor[128] instead of using measured values for other group sizes (the human-factor variants)."""
+    def h(key, b, g):
+        if gs_factor is not None:
+            v = herr.get((key, b, 128))
+            return None if v is None else v * gs_factor.get(g, 1.0) / gs_factor.get(128, 1.0)
+        return herr.get((key, b, g))
+
+    def dmg(key, b, g):
+        if b >= 16:
+            return 0.0
+        if proxy == "hessian":
+            return h(key, b, g)
+        if proxy == "profile":
+            p = (prof or {}).get((key, b))
+            if p is None:
+                return None
+            if g == 128:
+                return p
+            num, den = h(key, b, g), h(key, b, 128)
+            return None if (num is None or not den) else p * num / den
+        if proxy == "hessian_norm":
+            v, p4, h4 = h(key, b, g), (prof or {}).get((key, 4)), h(key, 4, 128)
+            return None if (v is None or p4 is None or not h4) else v * p4 / h4
+        raise ValueError(f"unknown proxy {proxy!r}")
+    return dmg
+
+
+def allocate(spec, space: dict, budget_gib: float, damage, *, bits: list[int], group_sizes: list[int],
+             quantizer: str = "gptq", fixed: dict | None = None, res_mib: float = 1.0, note: str = "") -> dict:
+    """Exact multiple-choice knapsack: minimise sum of unit damages s.t. packed bytes <= budget. fixed: {key: setting}
+    kept as given (its tied partner gets the same). Returns an editor-style config."""
+    packed = bool(space.get("packed"))
+    groups = spec.groups()
+    units = _units(spec, packed)
+    fixed = dict(fixed or {})
+    for u in units:                                  # a fixed key fixes its tied partner too
+        hit = [k for k in u if k in fixed]
+        for k in u:
+            if hit and k not in fixed:
+                fixed[k] = dict(fixed[hit[0]])
+    base = sizes.precision_bytes(spec.embed, "bf16") + \
+        (sizes.precision_bytes(spec.lm_head, "bf16") if spec.lm_head is not None else 0) + spec.other_bytes
+    res = res_mib * 2 ** 20
+    opts = [(16, 0)] if 16 in bits else []
+    opts += [(b, g) for b in bits if b < 16 for g in group_sizes]
+    used_fixed = 0.0
+    cand_units, unit_opts = [], []
+    for u in units:
+        mods = [m for k in u for m in groups[k]]
+        if u[0] in fixed:
+            used_fixed += sum(sizes.modules_bytes(groups[k], fixed[k], spec.weight_dtype_bytes) for k in u)
+            continue
+        pts = []
+        for b, g in opts:
+            s = {"bits": 16} if b >= 16 else {"bits": b, "group_size": g, "quantizer": quantizer}
+            if b < 16 and packed and schema.setting_packable(mods, s):
+                continue
+            ds = [damage(k, b, g) for k in u]
+            if any(d is None for d in ds):
+                continue
+            nbytes = sizes.modules_bytes(mods, s if b < 16 else {"bits": 16}, spec.weight_dtype_bytes)
+            pts.append((nbytes, float(sum(ds)), s))
+        if not pts:
+            raise ValueError(f"allocate: no measured, allowed setting for {', '.join(u)}")
+        # weights = bytes ABOVE the unit's cheapest option, rounded up: the all-cheapest config is exact (it fits a
+        # budget it meets exactly, e.g. W3 = uniform 3 bit), only the upgrades carry the rounding
+        wmin = min(p[0] for p in pts)
+        used_fixed += wmin
+        pts = [(int(math.ceil((nb - wmin) / res - 1e-9)), d, s) for nb, d, s in pts]
+        cand_units.append(u)
+        unit_opts.append(pts)
+    cap = int(math.floor((budget_gib * 2 ** 30 - base - used_fixed) / res + 1e-6))
+    if cap < 0:
+        raise ValueError("allocate: infeasible (the fixed groups and the cheapest options exceed the budget)")
+    INF = float("inf")
+    dp = np.full(cap + 1, INF)
+    dp[0] = 0.0
+    picks = []
+    for pts in unit_opts:                           # dp over capacity: min damage with exactly c bins used
+        new = np.full(cap + 1, INF)
+        arg = np.full(cap + 1, -1, dtype=np.int16)
+        for j, (w, d, _) in enumerate(pts):
+            if w > cap:
+                continue
+            cand = np.full(cap + 1, INF)
+            cand[w:] = dp[:cap + 1 - w] + d
+            better = cand < new
+            new[better] = cand[better]
+            arg[better] = j
+        dp = new
+        picks.append(arg)
+    c = int(np.argmin(dp))
+    if not math.isfinite(dp[c]):
+        raise ValueError("allocate: infeasible (cheapest options exceed the budget)")
+    best = float(dp[c])
+    choice = {}
+    for i in range(len(cand_units) - 1, -1, -1):
+        j = int(picks[i][c])
+        w, _, s = unit_opts[i][j]
+        choice[cand_units[i]] = s
+        c -= w
+    groups_cfg = {k: dict(v) for k, v in fixed.items()}
+    for u, s in choice.items():
+        for k in u:
+            groups_cfg[k] = dict(s)
+    from collections import Counter
+    common = Counter(tuple(sorted(s.items())) for s in groups_cfg.values() if s.get("bits", 16) < 16)
+    default = dict(common.most_common(1)[0][0]) if common else {"bits": 16}
+    cfg = {"default": default, "groups": {k: s for k, s in groups_cfg.items() if s != default},
+           "embed": "bf16", "lm_head": "bf16"}
+    norm = schema.normalize(cfg, spec, space)
+    gib = sizes.config_bytes(norm, spec)["gib"]
+    if gib > budget_gib + 1e-9:
+        raise ValueError(f"allocate: {gib:.4f} GiB > budget {budget_gib:.4f} (rounding bug)")
+    cfg["note"] = f"{note} exact knapsack: {gib:.3f} GiB of {budget_gib:.3f}; predicted damage {best:.6g}".strip()
+    return cfg
+
+
+def depth_rule(spec, space: dict, budget_gib: float, sens: dict, k: int, quantizer: str = "gptq") -> dict:
+    """B3, a two-line human rule: MLP groups (gate_up, down) of the first k layers at 3 bit g128, everything else 4 bit
+    g128; then the remaining bytes move units to g64 and then g32 in decreasing profile sensitivity (dkl at 4 bit)."""
+    packed = bool(space.get("packed"))
+    groups = spec.groups()
+    units = _units(spec, packed)
+    st = {}
+    for u in units:
+        layer = int(u[0].split(".", 1)[0])
+        three = layer < k and all(x.split(".", 1)[1] in ("gate_up", "down") for x in u)
+        st[u] = {"bits": 3 if three else 4, "group_size": 128, "quantizer": quantizer}
+
+    def total():
+        base = sizes.precision_bytes(spec.embed, "bf16") + \
+            (sizes.precision_bytes(spec.lm_head, "bf16") if spec.lm_head is not None else 0) + spec.other_bytes
+        return base + sum(sizes.modules_bytes([m for x in u for m in groups[x]], s, spec.weight_dtype_bytes)
+                          for u, s in st.items())
+    budget = budget_gib * 2 ** 30
+    order = sorted((u for u in units if st[u]["bits"] == 4), key=lambda u: -sum(sens.get(x, 0.0) for x in u))
+    for g in (64, 32):
+        for u in order:
+            old = st[u]
+            s = dict(old, group_size=g)
+            mods = [m for x in u for m in groups[x]]
+            if packed and schema.setting_packable(mods, s):
+                continue
+            st[u] = s
+            if total() > budget:
+                st[u] = old
+    cfg = {"default": {"bits": 4, "group_size": 128, "quantizer": quantizer},
+           "groups": {x: dict(s) for u, s in st.items() for x in u
+                      if s != {"bits": 4, "group_size": 128, "quantizer": quantizer}},
+           "embed": "bf16", "lm_head": "bf16",
+           "note": f"depth rule k={k}: 3-bit MLP in layers < {k}, then g64 / g32 by profile sensitivity"}
+    norm = schema.normalize(cfg, spec, space)
+    if sizes.config_bytes(norm, spec)["gib"] > budget_gib + 1e-9:
+        raise ValueError(f"depth rule k={k} does not fit the budget")
+    return cfg

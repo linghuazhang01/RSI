@@ -19,3 +19,5 @@ tools:
   solve_allocation: false
   hessian_table: false
   group_error: false
+prompts:                          # 2026-12-03: the method is defined by the neutral prompt (N1-N3)
+  neutral: true

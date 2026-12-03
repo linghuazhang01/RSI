@@ -1,0 +1,12 @@
+# Paper A method run N3 (2026-12-03): the method is defined by the NEUTRAL prompt; N1 = A_math_kl_8x1_g5_neutral.yaml
+# (editor seed offset 100000), N2 / N3 = these files (other editor seeds), each 5 generations x 8 sessions.
+# Clone generation 0 from the main run (after its report_sets/ are written), then launch with the report overlay:
+#   python -I edit_code/extra/clone_gen0.py --src experiment_records/A_math_s42_single_simple_kl_8x1_g5_frozen_packed \
+#       --dst experiment_records/A_math_s42_single_simple_kl_8x1_g5_neutral_s3
+#   ./launch.sh --hw h20 --paper A --domains math --gens 5 --gpus 0,1,2,3,4,5,6,7 \
+#       --config plan/configs/run/A_math_kl_8x1_g5_frozen_packed.yaml --config plan/configs/run/A_math_kl_8x1_g5_neutral_s3.yaml \
+#       --config plan/configs/run/A_report_sets.yaml --tag kl_8x1_g5_neutral_s3
+prompts:
+  neutral: true
+editor:
+  seed_offset: 400000

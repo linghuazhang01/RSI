@@ -14,3 +14,5 @@ search:
   max_candidates: 40
 editor:
   seed_offset: 200000
+prompts:                          # 2026-12-03: the method is defined by the neutral prompt (N1-N3)
+  neutral: true

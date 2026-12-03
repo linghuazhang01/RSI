@@ -15,6 +15,12 @@ Proposers
                as generation 0, like the run's Q_0 / BF16 start.
   tool_random  the editor's tools without the editor: every candidate is solve_allocation() called with random
                arguments (quantizer, group sizes, allowed bits, 1-4 random selector weights in [1/4, 4]).
+  evopress     (2026-12-03, B5) EvoPress's multi-step selection on the same level switches: per generation --lam
+               children of the incumbent are scored on --coarse-traces random traces of the SELECTION set (one
+               served checkpoint each), the --keep best get the full KL evaluation, and the best of those is accepted
+               when below the incumbent. Budget: --full-evals full evaluations (default 40, plus the start = 41, like
+               the method's 40 sessions), or --gpu-hours (GPU time summed over evaluations, coarse ones included,
+               from the measured seconds), whichever comes first. search.json records n_full, n_coarse, gpu_hours.
 --start: solver_default | uniform | a config file. Resumable: rerunning the same command replays the same proposals
 (seeded by --seed and the generation) and every evaluation already done is read from evals.jsonl.
 Results: <run>/extra/<name>/search.json (trajectory: per generation the candidates' KL, the accepted one, the
@@ -72,7 +78,7 @@ def main(argv=None):
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--gpus", required=True)
     ap.add_argument("--name", required=True)
-    ap.add_argument("--proposer", choices=["evo", "tool_random"], required=True)
+    ap.add_argument("--proposer", choices=["evo", "tool_random", "evopress"], required=True)
     ap.add_argument("--start", default="uniform", help="uniform (Q_0, the default) | solver_default | <config.json>")
     ap.add_argument("--gens", type=int, default=5)
     ap.add_argument("--per-gen", type=int, default=8)
@@ -81,7 +87,16 @@ def main(argv=None):
     ap.add_argument("--evo-group-sizes", default="all",
                     help="evo: group sizes a unit may move through: 'all' (the action space's, like the editor) or "
                          "e.g. '128'")
+    ap.add_argument("--lam", type=int, default=16, help="evopress: children per generation (2026-12-03: 16, half of "
+                    "EvoPress's 32: a coarse evaluation costs a checkpoint export and a vLLM start)")
+    ap.add_argument("--keep", type=int, default=2, help="evopress: children per generation given the full evaluation")
+    ap.add_argument("--coarse-traces", type=int, default=16, help="evopress: selection-set traces in the coarse stage")
+    ap.add_argument("--full-evals", type=int, default=40, help="evopress: full evaluations after the start")
+    ap.add_argument("--gpu-hours", type=float, default=None,
+                    help="evopress: stop when the GPU time of all evaluations reaches this (equal-GPU-hour arm)")
     a = ap.parse_args(argv)
+    if a.proposer == "evopress":
+        return evopress(a)
 
     from edit_code.allocation import solve_allocation
     from edit_code.common import write_json
@@ -169,6 +184,122 @@ def main(argv=None):
         save_best(prob.out_dir / f"best_gen{g:02d}.json")
     save_best(prob.out_dir / "best.json")
     log(f"[{a.name}] done: {n_evals} KL evaluations, final KL {inc_kl}; config {prob.out_dir / 'best.json'}")
+
+
+def evopress(a) -> None:
+    """B5: EvoPress-style search with multi-step selection (see the module doc)."""
+    import json
+    from edit_code.common import read_json, write_json
+    from rsicore.kl import token_kl
+    from rsicore.servers import install_exit_handlers
+    install_exit_handlers()
+    rc, cfg = open_run(a.run_dir, a.gpus)
+    out = Path(rc.run_dir) / "extra" / a.name
+    out.mkdir(parents=True, exist_ok=True)
+    logf = out / "log.txt"
+
+    def log(*x):
+        msg = time.strftime("%H:%M:%S ") + " ".join(str(v) for v in x)
+        print(msg, flush=True)
+        with open(logf, "a") as f:
+            f.write(msg + "\n")
+
+    prob = make_problem(rc, cfg, a.name, log=log)
+    bs = BitSpace(prob.spec, prob.space, prob.budget_gib, group_sizes=list(prob.space["group_sizes"]))
+    start = bs.to_config(bs.uniform(4), note="uniform W4 g128 gptq") if a.start == "uniform" else read_config(a.start)
+    items = prob.kl_items()
+    top_k = int(prob.kl_cfg.get("top_k", 20))
+    coarse_f = out / "coarse.jsonl"
+    coarse_cache = {}
+    if coarse_f.exists():
+        for line in coarse_f.read_text().splitlines():
+            if line.strip():
+                r = json.loads(line)
+                coarse_cache[(r["hash"], r["gen"])] = r
+
+    def evals_seconds():
+        tot = 0.0
+        for line in (out / "evals.jsonl").read_text().splitlines() if (out / "evals.jsonl").exists() else []:
+            if line.strip():
+                tot += float(json.loads(line).get("seconds") or 0)
+        return tot
+
+    def gpu_hours():
+        return (evals_seconds() + sum(float(r.get("seconds") or 0) for r in coarse_cache.values())) / 3600
+
+    def coarse(g, cid, c, texts):
+        art = prob.build(c, cid)
+        key = (art["config_hash"], g)
+        if key in coarse_cache:
+            return cid, art, coarse_cache[key]["kl"]
+        t0 = time.time()
+        name = f"{rc.run_id}-{a.name}-{art['config_hash']}"
+        with prob.serve(art, name) as srv:
+            r = token_kl(prob.kl_set_dir / "ref.jsonl", [srv.endpoint], name, texts, top_k=top_k)
+        rec = {"hash": art["config_hash"], "gen": g, "cid": cid, "kl": round(float(r["mean"]), 6),
+               "n_traces": len(texts), "seconds": round(time.time() - t0, 1)}
+        coarse_cache[key] = rec
+        with open(coarse_f, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        return cid, art, rec["kl"]
+
+    def full(cid, art):
+        return prob.evaluate(art, cid, origin="evopress")["kl"]
+
+    inc_art = prob.build(start, "g00_start")
+    inc_kl, inc_cfg = full("g00_start", inc_art), start
+    n_full, traj = 1, [{"gen": 0, "accepted": "g00_start", "incumbent_kl": inc_kl, "n_full": 1, "n_coarse": 0,
+                        "gpu_hours": round(gpu_hours(), 3)}]
+
+    def save(path):
+        write_json(path, {"config": inc_cfg, "kl": inc_kl, "config_hash": inc_art["config_hash"], "n_full": n_full,
+                          "gpu_hours": round(gpu_hours(), 3)})
+    save(out / "best_gen00.json")
+    log(f"[{a.name}] evopress start ({a.start}) KL {inc_kl}; lam {a.lam}, keep {a.keep}, coarse {a.coarse_traces} "
+        f"traces, budget {a.full_evals} full evaluations" + (f" or {a.gpu_hours} GPU-h" if a.gpu_hours else ""))
+    g, n_coarse = 0, 0
+    while n_full - 1 < a.full_evals and (a.gpu_hours is None or gpu_hours() < a.gpu_hours):
+        g += 1
+        rng = random.Random(f"{a.seed}:evopress:{g}")
+        texts = [it["text"] for it in rng.sample(items, min(a.coarse_traces, len(items)))]
+        seen, kids, tries = {inc_art["config_hash"]}, [], 0
+        while len(kids) < a.lam and tries < 200 * a.lam:
+            tries += 1
+            st = bs.mutate(bs.from_config(inc_cfg), rng, rng.randint(1, a.max_moves))
+            if st is None:
+                continue
+            c = bs.to_config(st, note="evopress child")
+            try:
+                h = prob.build(c, "probe")["config_hash"]
+            except Exception:  # noqa: BLE001
+                continue
+            if h not in seen:
+                seen.add(h)
+                kids.append((f"g{g:02d}_c{len(kids):02d}", c))
+        with ThreadPoolExecutor(max_workers=max(1, prob.n_slots)) as ex:
+            cres = list(ex.map(lambda it: coarse(g, it[0], it[1], texts), kids))
+        n_coarse += len(cres)
+        left = a.full_evals - (n_full - 1)
+        top = sorted(cres, key=lambda r: (r[2], r[0]))[:max(1, min(a.keep, left))]
+        with ThreadPoolExecutor(max_workers=max(1, prob.n_slots)) as ex:
+            fres = list(ex.map(lambda r: (r[0], r[1], full(r[0], r[1])), top))
+        n_full += len(fres)
+        best = min(fres, key=lambda r: (r[2], r[0]))
+        acc = best[2] < inc_kl
+        if acc:
+            inc_cfg, inc_art, inc_kl = dict(kids)[best[0]], best[1], best[2]
+        traj.append({"gen": g, "coarse": {cid: kl for cid, _, kl in cres}, "full": {cid: kl for cid, _, kl in fres},
+                     "accepted": best[0] if acc else None, "incumbent_kl": inc_kl, "n_full": n_full,
+                     "n_coarse": n_coarse, "gpu_hours": round(gpu_hours(), 3)})
+        log(f"[{a.name}] gen {g}: coarse best {top[0][2]}, full best {best[0]} {best[2]} -> incumbent {inc_kl}"
+            + (" (new)" if acc else "") + f"; {n_full} full, {n_coarse} coarse, {gpu_hours():.2f} GPU-h")
+        write_json(out / "search.json", {"proposer": "evopress", "start": a.start, "seed": a.seed, "lam": a.lam,
+                                         "keep": a.keep, "coarse_traces": a.coarse_traces,
+                                         "budget_gib": prob.budget_gib, "trajectory": traj})
+        if n_full - 1 >= 40 and not (out / "best_full40.json").exists():
+            save(out / "best_full40.json")          # the incumbent after 41 full evaluations (the matched point)
+    save(out / "best.json")
+    log(f"[{a.name}] done: {n_full} full + {n_coarse} coarse evaluations, {gpu_hours():.2f} GPU-h, final KL {inc_kl}")
 
 
 if __name__ == "__main__":

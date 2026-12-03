@@ -197,18 +197,54 @@ E2 跑完后执行。分两步：
 
 ---
 
-## E3. Held-out KL（1 次 M_0 生成 + 约 2 批）
+## E3. 报告集：三份 KL 集，每代都打分（2026-12-03 更新）
+
+**三份报告集**（只用来报告，从不参与挑选，编辑器也看不到）：
+
+| 名字 | 题库 | 内容 |
+|---|---|---|
+| `heldout_math` | `simple_math_pool`，即 DAPO-Math | 256 道新题，和 KL 集、400 条校准文本都不重合 |
+| `ood_code` | `simple_code_pool`，即 TACO-verified | 256 道代码题 |
+| `ood_instruction_following` | `simple_instruction_following_pool`，即 RLVR-IFEval | 256 条带格式约束的指令 |
+
+- 每题由 M_0 用与 KL 集相同的设置写 1 条答案，换一个采样种子。
+- 打分指标与挑选用的一样：逐条轨迹在回答位置上取平均，再对轨迹取平均，即 top-20 KL。
+
+**1. 在主运行上生成三份集合**（3 次 M_0 生成，都写到 `$R/report_sets/`）
 
 ```bash
 $PY -I edit_code/extra/heldout_traces.py --run-dir $R --gpus $GPUS
-$PY -I edit_code/extra/score_configs.py --run-dir $R --gpus $GPUS --name e3_heldout --kl-dir $R/heldout_kl \
-    --configs $R/extra/configs/run $R/extra/configs/picks \
-    $R/extra/configs/packed/solver_hessian.json $R/extra/configs/packed/uniform_rtn_w4g128.json
 ```
 
-- **新文本的来源**：从训练池里新抽 256 道题，和原来的 KL 集、400 条校准文本都不重合。M_0 用同样的解码设置、另一个采样种子各写一条答案。
-- **被打分的配置**：Q_0、各代被接受的 incumbent、E2b 的 8 个配置（含 `solver_default`，evo 和 tool_random 第 5、10 代的最优解）、`solver_hessian`，以及 RTN。同一个配置出现两次时只打一次。
-- **结果判读**：在新文本上，各配置的排序和相对 Q_0 的差距应和原 256 条一致，尤其是 SelfQuant 仍低于 Q_0 和各 baseline。这样就可以写"KL 提升不依赖这 256 条参考文本"。
+```bash
+$PY -I edit_code/extra/heldout_traces.py --run-dir $R --gpus $GPUS --pool simple_code_pool
+```
+
+```bash
+$PY -I edit_code/extra/heldout_traces.py --run-dir $R --gpus $GPUS --pool simple_instruction_following_pool
+```
+
+**2. 已跑完的主运行**：给 Q_0 和每一代的 incumbent 补打分。每个配置只起一次服务，三份集合一起读。结果写到 `$R/report_kl/`，并在终端打印一张表。
+
+```bash
+$PY -I edit_code/extra/report_run.py --run-dir $R --gpus $GPUS
+```
+
+**3. 新运行**（N1–N3、W3、E4b 等）：启动时多加一个 `--config plan/configs/run/A_report_sets.yaml`。
+- 每代结束后自动给 incumbent 打分；Q_0 在第 1 代打一次。结果写到 `<run>/report_kl/{q0,gen_XX}.json` 和 `summary.json`。
+- 用 `clone_gen0.py` 克隆出来的运行会连同 `report_sets/` 一起链接过去，所以先做第 1 步，再克隆。
+- 缺少集合时，循环会在开始一代之前报错，不会白跑。
+
+**4. baseline 的最终配置**：用 `score_configs.py --kl-dir $R/report_sets/<name>` 在三份集合上各打一次。
+
+```bash
+for S in heldout_math ood_code ood_instruction_following; do
+  $PY -I edit_code/extra/score_configs.py --run-dir $R --gpus $GPUS --name e3_$S --kl-dir $R/report_sets/$S \
+      --configs $R/extra/configs/picks $R/extra/configs/packed/solver_hessian.json
+done
+```
+
+**结果判读**：在三份集合上，SelfQuant 都应低于 Q_0，各配置的排序应和挑选集一致。这样才能写"KL 的提升不依赖挑选用的 256 条，也不只在数学上成立"。
 
 ---
 

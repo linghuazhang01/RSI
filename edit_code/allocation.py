@@ -41,17 +41,36 @@ def match_keys(pattern: str, spec: ModelSpec) -> list[str]:
     return [k for k in keys if fnmatch.fnmatch(k, pattern)]
 
 
+class _Damage(dict):
+    """(key, bits) -> damage at the table's main group size, plus .exact: (key, bits, group_size) -> damage for every
+    row (2026-12-03: a table with several group sizes, e.g. extra/tables/hessian_full.json, is used as measured instead
+    of keeping whichever row came last)."""
+    exact: dict
+
+
 def damage_lookup(profile_rows: list[dict]) -> tuple[dict, int]:
-    d, gs = {}, 128
-    for r in profile_rows:
-        d[(r["key"], int(r["bits"]))] = float(r["dkl_mean"])
-        gs = int(r.get("group_size", gs))
+    """-> (damages, main group size). The main group size is 128 when the table has it, else the most common one;
+    (key, bits) entries come from rows at the main group size, .exact keeps every (key, bits, group_size)."""
+    from collections import Counter
+    rows = list(profile_rows)
+    gcount = Counter(int(r.get("group_size", 128)) for r in rows)
+    gs = 128 if (128 in gcount or not gcount) else gcount.most_common(1)[0][0]
+    d = _Damage()
+    d.exact = {}
+    for r in rows:
+        g = int(r.get("group_size", 128))
+        d.exact[(r["key"], int(r["bits"]), g)] = float(r["dkl_mean"])
+        if g == gs:
+            d[(r["key"], int(r["bits"]))] = float(r["dkl_mean"])
     return d, gs
 
 
 def _damage(dl: dict, key: str, bits: int, gs: int, prof_gs: int, gsf: dict) -> float:
     if bits >= 16:
         return 0.0
+    ex = getattr(dl, "exact", None)
+    if ex and (key, bits, gs) in ex:      # measured at this group size: no group-size factor
+        return ex[(key, bits, gs)]
     if (key, bits) in dl:
         base = dl[(key, bits)]
     else:  # bits not profiled: geometric interpolation / extrapolation between profiled widths

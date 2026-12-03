@@ -5,7 +5,7 @@ seed, no tools, 40 sessions, ...) differs from the first only in what it sets. R
     python -I edit_code/extra/clone_gen0.py --src experiment_records/<run> \
         --dst experiment_records/A_math_s42_single_simple_<tag> [--new-budget]
 
-Copied: draws/, kl_selfgen/, baseline/kl_gate/ (hard links when possible), and the step marks baseline/draw,
+Copied: draws/, kl_selfgen/, baseline/kl_gate/, report_sets/ (the report KL sets, when written; hard links when possible), and the step marks baseline/draw,
 baseline/kl_gate, baseline/prep. prep/ (the layer cache, hundreds of GB) is a symlink to the source's: the new run
 reads it and adds lazily computed entries to it, so do not run two runs on one prep/ at the same time.
 Without --new-budget also baseline/budget.json and baseline/q0/ (Q_0's record and KL; its model dir symlinked) and the
@@ -59,7 +59,7 @@ def main(argv=None):
         if (dst / "state.json").exists():
             raise SystemExit(f"{dst} already has a state.json: refusing to overwrite a started run")
     dst.mkdir(parents=True, exist_ok=True)
-    for sub in ("draws", "kl_selfgen", "baseline/kl_gate"):
+    for sub in ("draws", "kl_selfgen", "baseline/kl_gate", "report_sets"):   # report_sets: 2026-12-03
         if (src / sub).exists():
             link_tree(src / sub, dst / sub)
     if not (dst / "prep").exists():
