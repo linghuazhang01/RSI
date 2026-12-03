@@ -1,9 +1,0 @@
-# Paper A overlay (2026-12-03): score every generation's incumbent (and Q_0 once) on the three report KL sets, which
-# are never used for selection and never shown to the editor (edit_code/report_kl.py). Add as an extra --config to
-# any Paper A run. The sets must exist under <run>/report_sets/ before generation 1 (a cloned run links the source's):
-#   python -I edit_code/extra/heldout_traces.py --run-dir <run> --gpus <gpus>                                   # heldout_math
-#   python -I edit_code/extra/heldout_traces.py --run-dir <run> --gpus <gpus> --pool simple_code_pool           # ood_code
-#   python -I edit_code/extra/heldout_traces.py --run-dir <run> --gpus <gpus> --pool simple_instruction_following_pool
-# Scores: <run>/report_kl/{q0,gen_XX}.json and report_kl/summary.json.
-report:
-  kl_sets: [heldout_math, ood_code, ood_instruction_following]

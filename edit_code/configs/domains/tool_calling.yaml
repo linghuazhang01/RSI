@@ -1,2 +1,0 @@
-# Paper A, one domain: the KL set (kl_eval.n items) and the calibration texts from simple_tool_calling_pool (rsicore.draws).
-domain: tool_calling

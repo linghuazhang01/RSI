@@ -84,20 +84,6 @@ class GpuLayoutTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             lay(2, gpu_roles={"train": [5]})
 
-    def test_paper_a(self):
-        from edit_code.common import gpu_layout
-        h20 = {"gpu_layout": {"share_single_gpu": False}}
-
-        def lay(n, **extra):
-            return gpu_layout(SimpleNamespace(gpus=[10 + i for i in range(n)]), dict(h20, **extra))
-        self.assertEqual(lay(2)[0], {"editor": [10], "candidate": [11]})
-        self.assertEqual(lay(3)[0], {"editor": [10], "candidate": [11, 12]})        # editor 1, the rest candidates
-        self.assertEqual(lay(8)[0]["candidate"], list(range(11, 18)))
-        self.assertEqual(lay(5)[1], [])                                             # nothing idle
-        with self.assertRaises(ValueError):
-            lay(1)
-        self.assertEqual(gpu_layout(SimpleNamespace(gpus=[0]), {})[0], {"editor": [0], "candidate": [0]})  # B300/mock
-
 
 class ConfigTest(unittest.TestCase):
     """The folded base.yaml (2026-11-22): no objective / scope / data / retention / E_t keys; the former selectors
