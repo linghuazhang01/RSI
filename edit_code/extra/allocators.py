@@ -7,8 +7,17 @@ Proxies (damage of quantizing ONE group alone; GPTQ):
   profile       profile table's whole-model DeltaKL (RTN, g128), times the measured Hessian ratio
                 herr(key, bits, gs) / herr(key, bits, 128) for the other group sizes
   hessian_norm  hessian, rescaled per group to the profile's whole-model KL units: herr * dkl(key, 4) / herr(key, 4, 128)
-Knapsack: exact dynamic program over units (a group key, or the tied pair of the packed format) at byte resolution
---res MiB, sizes rounded UP per unit, so the result always fits; then checked with sizes.config_bytes.
+Knapsack: dynamic program over units (a group key, or the tied pair of the packed format) at byte resolution
+res_mib, upgrade sizes rounded UP per unit, so the DP's answer always fits; then a repair at exact bytes spends what
+the rounding left (2026-12-04, below); then checked with sizes.config_bytes.
+
+2026-12-04 fix: the rounding alone made the budget unreachable whenever it is met by upgrading every unit (W4: the
+budget is uniform W4 g128 = Q_0's bytes, and Q_0 is "every unit one level above 3 bit"): a few hundred units each
+charged up to one res_mib too much, so every allocator config came out 34-222 MiB under budget and even the {3,4}-bit
+g128 cell could not return Q_0 (experiment_method/paper-a__FW-01-selfquant/iterations/iter-01/run_report.md). Now the
+DP runs at 1/16 MiB and is followed by a greedy repair at exact bytes: while some single unit can move to a
+lower-damage option that fits in the exact remaining bytes, take the move with the largest damage drop per byte.
+The result is never worse in the proxy than the DP's answer and leaves no single affordable improving move.
 """
 from __future__ import annotations
 
@@ -62,10 +71,38 @@ def make_damage(proxy: str, herr: dict, prof: dict | None = None, gs_factor: dic
     return dmg
 
 
+BUDGET_TOL_GIB = 1e-9          # the same tolerance as the final check below and Problem.build's budget check
+
+
+def repair_exact(unit_exact: list[list[tuple]], chosen: list[int], slack_bytes: float) -> tuple[list[int], float]:
+    """Greedy repair at exact bytes (2026-12-04). unit_exact[i] = [(bytes, damage, setting), ...] of unit i,
+    chosen[i] = index of its current option, slack_bytes = exact bytes still free under the budget. Repeatedly moves
+    one unit to a lower-damage option that fits the slack, best damage drop per byte first (a move that also saves
+    bytes goes first), until no such move exists. Returns (chosen, slack left)."""
+    chosen = list(chosen)
+    while True:
+        best = None
+        for i, opts in enumerate(unit_exact):
+            nb0, d0, _ = opts[chosen[i]]
+            for j, (nb, d, _) in enumerate(opts):
+                gain, extra = d0 - d, nb - nb0
+                if gain <= 0 or extra > slack_bytes:
+                    continue
+                score = math.inf if extra <= 0 else gain / extra
+                if best is None or score > best[0]:
+                    best = (score, i, j, extra)
+        if best is None:
+            return chosen, slack_bytes
+        _, i, j, extra = best
+        chosen[i] = j
+        slack_bytes -= extra
+
+
 def allocate(spec, space: dict, budget_gib: float, damage, *, bits: list[int], group_sizes: list[int],
-             quantizer: str = "gptq", fixed: dict | None = None, res_mib: float = 1.0, note: str = "") -> dict:
-    """Exact multiple-choice knapsack: minimise sum of unit damages s.t. packed bytes <= budget. fixed: {key: setting}
-    kept as given (its tied partner gets the same). Returns an editor-style config."""
+             quantizer: str = "gptq", fixed: dict | None = None, res_mib: float = 1 / 16, note: str = "") -> dict:
+    """Multiple-choice knapsack: minimise sum of unit damages s.t. packed bytes <= budget (DP at res_mib, then the
+    exact-byte repair). fixed: {key: setting} kept as given (its tied partner gets the same). Returns an editor-style
+    config."""
     packed = bool(space.get("packed"))
     groups = spec.groups()
     units = _units(spec, packed)
@@ -80,12 +117,13 @@ def allocate(spec, space: dict, budget_gib: float, damage, *, bits: list[int], g
     res = res_mib * 2 ** 20
     opts = [(16, 0)] if 16 in bits else []
     opts += [(b, g) for b in bits if b < 16 for g in group_sizes]
+    fixed_bytes = 0.0
     used_fixed = 0.0
-    cand_units, unit_opts = [], []
+    cand_units, unit_opts, unit_exact = [], [], []
     for u in units:
         mods = [m for k in u for m in groups[k]]
         if u[0] in fixed:
-            used_fixed += sum(sizes.modules_bytes(groups[k], fixed[k], spec.weight_dtype_bytes) for k in u)
+            fixed_bytes += sum(sizes.modules_bytes(groups[k], fixed[k], spec.weight_dtype_bytes) for k in u)
             continue
         pts = []
         for b, g in opts:
@@ -103,9 +141,10 @@ def allocate(spec, space: dict, budget_gib: float, damage, *, bits: list[int], g
         # budget it meets exactly, e.g. W3 = uniform 3 bit), only the upgrades carry the rounding
         wmin = min(p[0] for p in pts)
         used_fixed += wmin
-        pts = [(int(math.ceil((nb - wmin) / res - 1e-9)), d, s) for nb, d, s in pts]
         cand_units.append(u)
-        unit_opts.append(pts)
+        unit_exact.append(pts)
+        unit_opts.append([(int(math.ceil((nb - wmin) / res - 1e-9)), d, s) for nb, d, s in pts])
+    used_fixed += fixed_bytes
     cap = int(math.floor((budget_gib * 2 ** 30 - base - used_fixed) / res + 1e-6))
     if cap < 0:
         raise ValueError("allocate: infeasible (the fixed groups and the cheapest options exceed the budget)")
@@ -115,7 +154,7 @@ def allocate(spec, space: dict, budget_gib: float, damage, *, bits: list[int], g
     picks = []
     for pts in unit_opts:                           # dp over capacity: min damage with exactly c bins used
         new = np.full(cap + 1, INF)
-        arg = np.full(cap + 1, -1, dtype=np.int16)
+        arg = np.full(cap + 1, -1, dtype=np.int8)       # at most 13 options per unit
         for j, (w, d, _) in enumerate(pts):
             if w > cap:
                 continue
@@ -129,17 +168,22 @@ def allocate(spec, space: dict, budget_gib: float, damage, *, bits: list[int], g
     c = int(np.argmin(dp))
     if not math.isfinite(dp[c]):
         raise ValueError("allocate: infeasible (cheapest options exceed the budget)")
-    best = float(dp[c])
-    choice = {}
+    dp_damage = float(dp[c])
+    chosen = [0] * len(cand_units)
     for i in range(len(cand_units) - 1, -1, -1):
         j = int(picks[i][c])
-        w, _, s = unit_opts[i][j]
-        choice[cand_units[i]] = s
-        c -= w
+        chosen[i] = j
+        c -= unit_opts[i][j][0]
+    # 2026-12-04: spend, at exact bytes, what the per-unit rounding left unused
+    used = base + fixed_bytes + sum(unit_exact[i][j][0] for i, j in enumerate(chosen))
+    dp_chosen = list(chosen)
+    chosen, _ = repair_exact(unit_exact, chosen, budget_gib * 2 ** 30 - used + 0.5)
+    moves = sum(a != b for a, b in zip(dp_chosen, chosen))
+    best = sum(unit_exact[i][j][1] for i, j in enumerate(chosen))
     groups_cfg = {k: dict(v) for k, v in fixed.items()}
-    for u, s in choice.items():
+    for i, u in enumerate(cand_units):
         for k in u:
-            groups_cfg[k] = dict(s)
+            groups_cfg[k] = dict(unit_exact[i][chosen[i]][2])
     from collections import Counter
     common = Counter(tuple(sorted(s.items())) for s in groups_cfg.values() if s.get("bits", 16) < 16)
     default = dict(common.most_common(1)[0][0]) if common else {"bits": 16}
@@ -147,9 +191,10 @@ def allocate(spec, space: dict, budget_gib: float, damage, *, bits: list[int], g
            "embed": "bf16", "lm_head": "bf16"}
     norm = schema.normalize(cfg, spec, space)
     gib = sizes.config_bytes(norm, spec)["gib"]
-    if gib > budget_gib + 1e-9:
+    if gib > budget_gib + BUDGET_TOL_GIB:
         raise ValueError(f"allocate: {gib:.4f} GiB > budget {budget_gib:.4f} (rounding bug)")
-    cfg["note"] = f"{note} exact knapsack: {gib:.3f} GiB of {budget_gib:.3f}; predicted damage {best:.6g}".strip()
+    cfg["note"] = (f"{note} knapsack (DP at {res_mib:g} MiB, damage {dp_damage:.6g}; exact-byte repair: {moves} "
+                   f"unit(s) moved): {gib:.4f} GiB of {budget_gib:.4f}; predicted damage {best:.6g}").strip()
     return cfg
 
 
