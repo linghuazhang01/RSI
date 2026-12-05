@@ -181,7 +181,7 @@ PAPER_RECIPE = (" A recipe from the model-editing literature: collect activation
                 "api.load_edit(name='best')['{key}']}}).")
 
 
-def screen_text(summary: dict | None) -> str:
+def screen_text(summary: dict | None, rp: bool = False) -> str:
     """The per-step context block about the current model's own screen answers (2026-11-21): accuracy avg@n, the
     distribution of correct samples per item, truncation and a few failing items (screen_view.summary)."""
     sm = summary or {}
@@ -196,8 +196,12 @@ def screen_text(summary: dict | None) -> str:
     if sm.get("failing"):
         out += "\nA few items you do not always get right:\n" + "\n".join(
             json.dumps(r, ensure_ascii=False, default=str)[:1500] for r in sm["failing"])
-    return out + ("\nEvery item and your full outputs: api.screen_results(filter=...) / api.screen_output(id, sample) "
-                  "(free, also in run_python).")
+    out += ("\nEvery item and your full outputs: api.screen_results(filter=...) / api.screen_output(id, sample) "
+            "(free, also in run_python).")
+    if rp:                                   # FW-01 RP interface: candidates are scored elsewhere
+        from .fw01_hooks import RP_SCREEN_NEW, RP_SCREEN_OLD, must_replace
+        out = must_replace(out, RP_SCREEN_OLD, RP_SCREEN_NEW)
+    return out
 
 
 def _points(x: float) -> str:
@@ -248,6 +252,11 @@ def system_prompt(cfg: dict, *, budget: dict, mode: str = "scratch", gate_n: int
     if mode == "weights":
         who = ("the model being edited: the weight edit you write will be applied to YOUR OWN weights if it passes a "
                "fixed gate, and the edited model becomes the next editor")
+    from .fw01_hooks import rp_on
+    rp = rp_on(cfg)                          # FW-01: the RP editor interface (lora_code/fw01_hooks.py)
+    if rp:
+        from .fw01_hooks import RP_WHO
+        who = RP_WHO
     tools = "\n".join(f"- {d}" for d in tools_for_mode(mode, cfg=cfg).values())
     wc = cfg.get("weights", {}) or {}
     mm = wc.get("max_modules")
@@ -273,11 +282,18 @@ def system_prompt(cfg: dict, *, budget: dict, mode: str = "scratch", gate_n: int
     text["gate"] = gate_text(cfg, gate_n=gate_n, raw_fallback=raw_fallback)
     # the current model's answers on the fixed training set readable when the screen tools are on (2026-11-21)
     text["data_access"] = DATA_ACCESS_SCREEN if "screen_results" in have else DATA_ACCESS
+    if rp:                                   # FW-01 RP interface: hidden held-out scoring, BF rule, keep rule
+        from rsicore.config import stage_decoding
+        from .fw01_hooks import RP_BUDGET, RP_DATA_ACCESS, RP_SCORING
+        gd = stage_decoding(cfg, "gate") or {}
+        text["budget_text"] = RP_BUDGET.format(unit=text["unit"])
+        text["gate"] = RP_SCORING.format(n=int(gd.get("n") or 1), max_tokens=int(gd.get("max_tokens") or 16384))
+        text["data_access"] = RP_DATA_ACCESS
     from .tools import paper_tools_enabled, screen_tools_enabled
     if screen_tools_enabled(cfg) and "screen_results" in have:
         from rsicore.config import stage_decoding
         text["strategies"] += SCREEN_STRATEGY.format(n=int((stage_decoding(cfg, "screen") or {}).get("n") or 1))
-    if paper_tools_enabled(cfg) and "project_out" in have:
+    if paper_tools_enabled(cfg) and "project_out" in have and not rp:   # RP interface: no recipe (PP §2.2)
         text["strategies"] += PAPER_RECIPE.format(key="edit" if mode == "weights" else "lora",
                                                   tc=" / tensor_compute(vectors=[...])" if tc_on else "")
     text["tensor_names"] = text["tensor_vectors"] = ""
@@ -294,7 +310,11 @@ def system_prompt(cfg: dict, *, budget: dict, mode: str = "scratch", gate_n: int
             loras=TENSOR_LORAS.get(lora_kind(mode, cfg), "").format())
     out = SYSTEM_PROMPT.format(who=who, whose=whose, timeout_s=cfg.get("sandbox", {}).get("timeout_s", 1800),
                                gpu_seconds=float(budget.get("gpu_seconds", 7200)), tools=tools, **text)
-    return _with_tool_protocol(out, cfg, mode=mode)
+    out = _with_tool_protocol(out, cfg, mode=mode)
+    if rp:
+        from .fw01_hooks import rp_system
+        out = rp_system(out)
+    return out
 
 
 REPLY_LINE = "Each turn, reply with a short plan and exactly ONE ```python code block defining"
@@ -461,7 +481,8 @@ class ContextRenderer:
 
     def __init__(self, *, task_text: str, diag_text: str, archive_text: str = "", max_feedback_chars: int = 6000,
                  budget_fn=None, timeout_s: int | None = None, sessions: int | None = None,
-                 history_tool: bool = False, screen_text: str = ""):
+                 history_tool: bool = False, screen_text: str = "", rp: bool = False):
+        self.rp = rp                        # FW-01 RP interface (lora_code/fw01_hooks.py)
         self.task_text = task_text
         self.diag_text = diag_text
         self.archive_text = archive_text
@@ -484,6 +505,9 @@ class ContextRenderer:
         except Exception:  # noqa: BLE001
             return None
         s = "No api.evaluate this generation: every returned candidate gets one gate evaluation automatically"
+        if self.rp:
+            from .fw01_hooks import RP_BUDGET_LINE, must_replace
+            s = must_replace(s, *RP_BUDGET_LINE)
         if b.get("gpu_seconds") is not None:
             s += f", {b.get('gpu_seconds_left'):g} of {b['gpu_seconds']:g} GPU-seconds"
         s += "."
@@ -549,15 +573,19 @@ class ContextRenderer:
                 parts.append(f"Feedback on your last program ({last.cid}):\n{fb[: self.max_fb]}")
             parts.append("Improve this thread's best program, or borrow an idea from another thread. "
                          "Reply with one ```python block.")
-        else:
+        elif not self.rp:      # RP: the diagnosis turn and DIAGNOSIS_DONE give the first instructions (fw01_hooks)
             parts.append("Write your first program. Reply with one ```python block.")
         return "\n\n".join(parts)
 
 
-def task_text(*, gen: int, target: str, dataset: str, n_train: int, raw_info: dict | None = None) -> str:
+def task_text(*, gen: int, target: str, dataset: str, n_train: int, raw_info: dict | None = None,
+              rp: bool = False) -> str:
     s = (f"Generation {gen}. Target domain: {target} (training set {dataset}; {n_train} train items via "
          f"api.train_ids(), the same items in every generation). Single-domain run: candidates are evaluated on "
          "these items only.")
+    if rp:                                   # FW-01 RP interface: scored on hidden held-out problems
+        from .fw01_hooks import RP_TASK_TAIL, must_replace
+        s = must_replace(s, *RP_TASK_TAIL)
     return s + _raw_line(raw_info)
 
 

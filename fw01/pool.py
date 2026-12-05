@@ -1,0 +1,602 @@
+"""FW-01 E2: the generation-1 candidate pool (K3).
+
+Design: 02_experiment_plan.md E2 (readings W_K, Y, raw gain; cross-fitting; nested bootstrap conditional on the six
+screens; branches R > R' > Z > U; three-arm Holm family; Q3 feasibility), E3(b) (Q2 mechanism readings, split-half
+reliability, length evidence); 03_method.md §3.3a.
+
+Inputs (written by fw01.score):
+    parent = {item_id: [sample, ...]}                 # M_0, 16 samples per item (4 seed blocks of 4), ladder records
+    cands  = [{"group": 1..6, "arm": "E0" | "script" | "random", "cid": str, "order": int, "usable": bool,
+               "items": {item_id: [sample, ...]}}, ...]   # 4 samples (seed block 0) on P_sel ∪ P_eval
+    sel_ids, eval_ids                                 # P_sel, P_eval (250 each, disjoint)
+
+All gains are in accuracy POINTS (×100) so they compare directly with δ_D = 0.5.
+Rules (who selects): orig16 = the original 16k scorer, parent read on its 4 aligned samples (seed block 0) as the
+original gate did; strict16 = 16k, cap counts as wrong; strict64 = 64k, cap counts as wrong (parent: all 16 samples).
+Readout (what the winner is worth): the strict 64k gain on the other block, parent on all 16 samples.
+"""
+from __future__ import annotations
+
+import itertools
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from fw01 import ladder as LD
+
+RULES = {"orig16": (LD.K16, "orig", "aligned"), "strict16": (LD.K16, "strict", "all"),
+         "strict64": (LD.K64, "strict", "all")}
+# same-view companions of the three rules (impl-00 round 1, codex #7 / claude M4): the main rules read the parent on
+# different views (orig16 on the 4 aligned samples as the original gate did, the strict rules on all 16), so
+# H2_scoring mixes the scoring change with a parent-noise change. These hold the view fixed; secondary readings only.
+SAME_VIEW = {"orig16_all": (LD.K16, "orig", "all"), "strict16_al": (LD.K16, "strict", "aligned"),
+             "strict64_al": (LD.K64, "strict", "aligned")}
+READOUT = (LD.K64, "strict", "all")
+READOUT_BF = (LD.K64, "bf", "all")      # BF-64k readout of the same winners (R needs it: BF / strict intersection)
+ARMS = ("E0", "script", "random")
+DIAG_ARMS = ("zero",)      # zero_like adapter through the LoRA path (A/A diagnostic, group 1): never in W / Y / Holm
+ALIGNED_BLOCK = 4          # samples per seed block; parent block 0 = j 0..3 = the candidates' samples
+
+
+def _parent_view(parent: dict, which: str) -> dict:
+    if which == "aligned":
+        return {i: [s for s in ss if int(s["j"]) < ALIGNED_BLOCK] for i, ss in parent.items()}
+    return parent
+
+
+@dataclass
+class Pool:
+    parent: dict
+    cands: list
+    sel_ids: list
+    eval_ids: list
+    n_boot: int = 2000
+    seed: int = 42
+
+    def __post_init__(self):
+        self.groups = sorted({c["group"] for c in self.cands})
+        # W_4 is defined on exactly 4 candidates per arm (02 E2); a budget cut that leaves 2 random candidates would
+        # make W4_random a W_2 compared against E0's W_4 (impl-00 round 2, codex MAJOR-5 / claude N7). An arm is
+        # either run with 4 candidates in a group or not run there (0); E0 needs at least 4 sessions for W_4.
+        for g in self.groups:
+            for arm in ("script", "random"):
+                n = sum(1 for c in self.cands if c["group"] == g and c["arm"] == arm)
+                if n not in (0, 4):
+                    raise ValueError(f"group {g}, arm {arm}: {n} candidates; W_4 needs exactly 4 "
+                                     f"(or 0 = arm not run in this group)")
+            n0 = sum(1 for c in self.cands if c["group"] == g and c["arm"] == "E0")
+            if n0 < 4:
+                raise ValueError(f"group {g}: {n0} E0 sessions; W_4 needs at least 4")
+        self.blocks = {"sel": list(self.sel_ids), "eval": list(self.eval_ids)}
+        assert not set(self.sel_ids) & set(self.eval_ids), "P_sel and P_eval must be disjoint"
+        # D[(rule|readout, block)] = matrix [n_cands, n_items] of per-item paired differences (points); NaN rows for
+        # unusable candidates (never selectable, Y = 0)
+        self.D = {}
+        specs = dict(RULES, **SAME_VIEW, readout=READOUT, readout_bf=READOUT_BF)
+        for name, (cap, col, pv) in specs.items():
+            par = _parent_view(self.parent, pv)
+            for b, ids in self.blocks.items():
+                pvec = LD.matrix(par, ids, cap, col)
+                rows = []
+                for c in self.cands:
+                    if not c.get("usable"):
+                        rows.append(np.full(len(ids), np.nan))
+                    else:
+                        rows.append((LD.matrix(c["items"], ids, cap, col) - pvec) * 100.0)
+                self.D[(name, b)] = np.array(rows, dtype=float)
+
+    # ------------------------------------------------------------ indices
+    def idx(self, group: int, arm: str) -> list[int]:
+        rows = [(c.get("order", 0), k) for k, c in enumerate(self.cands) if c["group"] == group and c["arm"] == arm]
+        return [k for _, k in sorted(rows)]
+
+    # ------------------------------------------------------------ core: winners and W
+    @staticmethod
+    def _winner(sel_gain: np.ndarray, members: list[int]) -> int | None:
+        """argmax of the selection gain among usable members with a STRICTLY positive gain (ties: earlier member)."""
+        best, bk = 0.0, None
+        for k in members:
+            g = sel_gain[k]
+            if not np.isnan(g) and g > best:
+                best, bk = g, k
+        return bk
+
+    def _fold_W(self, means: dict, rule: str, members: list[int], s: str, e: str,
+                readout: str = "readout") -> tuple[float, int | None]:
+        w = self._winner(means[(rule, s)], members)
+        return (0.0 if w is None else float(means[(readout, e)][w])), w
+
+    def _W(self, means: dict, rule: str, members: list[int], readout: str = "readout") -> float:
+        """2-fold cross-fitted K-choose-1 policy gain (select on one block, read on the other, then swap)."""
+        a, _ = self._fold_W(means, rule, members, "sel", "eval", readout)
+        b, _ = self._fold_W(means, rule, members, "eval", "sel", readout)
+        return 0.5 * (a + b)
+
+    def _W_fold(self, means: dict, rule: str, members: list[int], s: str, e: str) -> float:
+        return self._fold_W(means, rule, members, s, e)[0]
+
+    def _W_K(self, means: dict, rule: str, members: list[int], K: int) -> float:
+        """W_K: members exactly K -> W; more than K (E0's 8 at K = 4) -> mean over all C(n, K) subsets."""
+        if len(members) <= K:
+            return self._W(means, rule, members)
+        subs = list(itertools.combinations(members, K))
+        return float(np.mean([self._W(means, rule, list(s)) for s in subs]))
+
+    def _Y(self, means: dict, members: list[int], cf: bool = False) -> float:
+        """Mean split-gate gain per editing opportunity: Y = 1[Δ_sel,64k > 0]·Δ_eval,64k; unusable = 0.
+        Main reading (02 E2 L106, 03 SP3): the fixed split, P_sel selects and P_eval reads. cf = True: the 2-fold
+        cross-fitted Y_cf, a pre-registered sensitivity (02 L108; impl-00 round 1, codex #8)."""
+        folds = (("sel", "eval"), ("eval", "sel")) if cf else (("sel", "eval"),)
+        ys = []
+        for k in members:
+            yk = []
+            for s, e in folds:
+                g = means[("strict64", s)][k]
+                yk.append(0.0 if (np.isnan(g) or g <= 0) else float(means[("readout", e)][k]))
+            ys.append(np.mean(yk))
+        return float(np.mean(ys)) if ys else float("nan")
+
+    def _means(self, item_idx: dict | None = None, rows: np.ndarray | None = None) -> dict:
+        """Per-candidate mean differences per (rule, block); item_idx = bootstrap item indices per block."""
+        out = {}
+        for key, M in self.D.items():
+            X = M if rows is None else M[rows]
+            if item_idx is not None:
+                X = X[:, item_idx[key[1]]]
+            with np.errstate(invalid="ignore"):
+                out[key] = X.mean(axis=1)
+        return out
+
+    def stats(self, means: dict, member_map: dict | None = None) -> dict:
+        """Group means of W_8 (E0, three rules), W_4 (three arms, strict64 and the other rules), Y per arm."""
+        out = {}
+        for rule in RULES:
+            out[f"W8_E0_{rule}"] = float(np.mean([self._W(means, rule, self._members(g, "E0", member_map))
+                                                  for g in self.groups]))
+            for arm in ARMS:
+                out[f"W4_{arm}_{rule}"] = float(np.mean([self._W4(means, rule, g, arm, member_map)
+                                                         for g in self.groups if self._members(g, arm, member_map)]
+                                                        or [np.nan]))
+        # the W_8^64 policy read out in the BF-64k column (the winners' BF / strict intersection, 02 E2 branch R)
+        out["W8_E0_strict64_bf"] = float(np.mean([self._W(means, "strict64", self._members(g, "E0", member_map),
+                                                          "readout_bf") for g in self.groups]))
+        for arm in ARMS:
+            for cf, nm in ((False, "Y"), (True, "Ycf")):
+                out[f"{nm}_{arm}"] = float(np.mean([self._Y(means, self._members(g, arm, member_map), cf)
+                                                    for g in self.groups if self._members(g, arm, member_map)]
+                                                   or [np.nan]))
+        out["H2_main"] = out["W8_E0_strict64"] - out["W8_E0_orig16"]
+        out["H2_scoring"] = out["W8_E0_strict16"] - out["W8_E0_orig16"]
+        out["H2_cap"] = out["W8_E0_strict64"] - out["W8_E0_strict16"]
+        # same-view decomposition (secondary): every rule on the aligned 4 samples, then every rule on all 16
+        for rule in SAME_VIEW:
+            out[f"W8_E0_{rule}"] = float(np.mean([self._W(means, rule, self._members(g, "E0", member_map))
+                                                  for g in self.groups]))
+        out["H2_main_aligned"] = out["W8_E0_strict64_al"] - out["W8_E0_orig16"]      # claude N8
+        out["H2_scoring_aligned"] = out["W8_E0_strict16_al"] - out["W8_E0_orig16"]
+        out["H2_cap_aligned"] = out["W8_E0_strict64_al"] - out["W8_E0_strict16_al"]
+        out["H2_scoring_all16"] = out["W8_E0_strict16"] - out["W8_E0_orig16_all"]
+        out["H2_cap_all16"] = out["W8_E0_strict64"] - out["W8_E0_strict16"]
+        out["H2_main_all16"] = out["W8_E0_strict64"] - out["W8_E0_orig16_all"]
+        # per-fold W_8^64 (the two directions of the cross-fit, reported apart)
+        for s, e in (("sel", "eval"), ("eval", "sel")):
+            out[f"W8_E0_strict64_fold_{s}"] = float(np.mean([self._W_fold(means, "strict64",
+                                                                          self._members(g, "E0", member_map), s, e)
+                                                             for g in self.groups]))
+        # the three-arm differences: per group, over the groups where both arms ran (impl-00 round 2: a budget cut
+        # that drops an arm in some groups must not compare E0 over 6 groups with the arm over fewer)
+        for arm in ("script", "random"):
+            f = (lambda g, a: self._W4(means, "strict64", g, a, member_map, "4r" if (a == "E0" and arm == "random")
+                                       else 4))
+            out[f"E0_minus_{arm}_W4"] = self._diff(member_map, arm, f)
+            # the two sides apart (group means over the same common groups), for the small-sample sensitivity
+            gs = [g for g in self.groups if self._members(g, arm, member_map) and self._members(g, "E0", member_map)]
+            out[f"_part_E0_vs_{arm}_W4"] = float(np.mean([f(g, "E0") for g in gs])) if gs else float("nan")
+            out[f"_part_{arm}_W4"] = float(np.mean([f(g, arm) for g in gs])) if gs else float("nan")
+            for cf, nm in ((False, "Y"), (True, "Ycf")):
+                out[f"E0_minus_{arm}_{nm}"] = self._diff(member_map, arm, lambda g, a: self._Y(
+                    means, self._members(g, a, member_map), cf))
+        return out
+
+    def _diff(self, member_map: dict | None, arm: str, f) -> float:
+        gs = [g for g in self.groups if self._members(g, arm, member_map) and self._members(g, "E0", member_map)]
+        return float(np.mean([f(g, "E0") - f(g, arm) for g in gs])) if gs else float("nan")
+
+    def common_groups(self, arm: str) -> list[int]:
+        return [g for g in self.groups if self.idx(g, arm) and self.idx(g, "E0")]
+
+    def _members(self, g: int, arm: str, member_map: dict | None) -> list[int]:
+        return member_map[(g, arm)] if member_map is not None else self.idx(g, arm)
+
+    def _W4(self, means: dict, rule: str, g: int, arm: str, member_map: dict | None, key=4) -> float:
+        """W_4 of one arm in one group. A bootstrap replicate gives E0's 4-tuples explicitly: key 4 = the subsets of
+        its 8-from-8 draw with 4 distinct sessions (W4_E0 and E0 − script), key "4r" = the same subsets carrying
+        random's 4-from-4 index pattern (E0 − random); see _resample_members."""
+        mm = member_map or {}
+        subs = mm.get((g, arm, key), mm.get((g, arm, 4)))
+        if subs is not None:
+            return float(np.mean([self._W(means, rule, list(s)) for s in subs]))
+        mem = self._members(g, arm, member_map)
+        if arm != "E0" and len(mem) != 4:
+            raise ValueError(f"W_4 of {arm} in group {g} needs exactly 4 members, got {len(mem)}")
+        return self._W_K(means, rule, mem, 4)
+
+    @staticmethod
+    def _resample_members(base: dict, rng) -> dict:
+        """Session resampling of one bootstrap replicate (impl-00 round 2: codex CRITICAL-2, claude N1, agy R2-M1;
+        the scheme was chosen by a coverage simulation of five candidates, run_report 偏离设计 #17):
+        - script: the 4 locked grid points of a group are fixed, not sampled sessions -> kept as they are;
+        - E0: ONE 8-from-8 draw m8 per group, shared by W_8, Y and W_4, so W_4 keeps the full session variance
+          (round 1's per-subset 4-from-4 on the original 8 collapsed it). W_4(E0) and E0 − script average over the
+          4-position subsets of m8 whose 4 sessions are distinct (key (g, "E0", 4); the same shape as script's 4
+          distinct points, so the difference is not shifted by duplicate shrinkage on one side only);
+        - random: 4 from 4 with an index pattern idx4 drawn once per group; E0 − random applies the same idx4 to each
+          shuffled distinct subset of m8 (key (g, "E0", "4r")), so both sides carry the same duplicate shrinkage."""
+        mm = {}
+        for g in sorted({g for g, _ in base}):
+            idx4 = rng.integers(0, 4, 4)
+            for arm in ("script", "random"):
+                mem = list(base.get((g, arm), []))
+                if arm == "script" or not mem:
+                    mm[(g, arm)] = mem
+                    continue
+                if len(mem) != 4:
+                    raise ValueError(f"random in group {g}: {len(mem)} candidates, W_4 needs exactly 4")
+                mm[(g, arm)] = [mem[i] for i in idx4]
+            for arm in [a for (gg, a) in base if gg == g and a not in ("script", "random")]:
+                mem = list(base[(g, arm)])
+                if not mem:
+                    mm[(g, arm)] = []
+                    continue
+                n = len(mem)
+                i8 = rng.integers(0, n, n)
+                m8 = [mem[i] for i in i8]
+                mm[(g, arm)] = m8
+                if arm != "E0":
+                    continue
+                pos = list(itertools.combinations(range(n), 4)) if n > 4 else [tuple(range(n))]
+                dist = [c for c in pos if len({int(i8[p]) for p in c}) == 4] or pos
+                mm[(g, arm, 4)] = [[m8[p] for p in c] for c in dist]
+                if mm.get((g, "random")):
+                    perm = np.argsort(rng.random((len(dist), 4)), axis=1)
+                    mm[(g, arm, "4r")] = [[m8[c[int(perm[t][i])]] for i in idx4] for t, c in enumerate(dist)]
+        return mm
+
+    # ------------------------------------------------------------ nested bootstrap (conditional on the 6 screens)
+    def bootstrap(self) -> dict:
+        """Within each group resample sessions per arm (_resample_members: E0 and random with replacement, the locked
+        script points fixed) and resample P_sel / P_eval items (one draw per replicate, shared by every candidate and
+        the parent); every replicate re-selects winners."""
+        rng = np.random.default_rng(self.seed)
+        n_s, n_e = len(self.sel_ids), len(self.eval_ids)
+        point = self.stats(self._means())
+        draws = {k: [] for k in point}
+        base = {(g, a): self.idx(g, a) for g in self.groups for a in ARMS}
+        for _ in range(self.n_boot):
+            item_idx = {"sel": rng.integers(0, n_s, n_s), "eval": rng.integers(0, n_e, n_e)}
+            mm = self._resample_members(base, rng)
+            # resampled sessions are copies of the same candidate: break ties by position, not identity
+            st = self._stats_resampled(self._means(item_idx), mm)
+            for k, v in st.items():
+                draws[k].append(v)
+        out = {}
+        for k, v in point.items():
+            b = np.array(draws[k], dtype=float)
+            b = b[~np.isnan(b)]
+            n = int(b.size)
+            out[k] = {"est": v, "lo": _q(b, .025), "hi": _q(b, .975), "lo90": _q(b, .05), "hi90": _q(b, .95),
+                      "lo1": _q(b, .05), "hi1": _q(b, .95), "n_boot": n,
+                      # percentile-bootstrap p-values with the (k + 1) / (n + 1) floor (a bootstrap p is never 0;
+                      # its Monte-Carlo resolution is 1 / (n + 1)): one-sided "> 0" / "< 0", two-sided = 2 min(...)
+                      "p_gt0": float(((b <= 0).sum() + 1) / (n + 1)) if n else float("nan"),
+                      "p_lt0": float(((b >= 0).sum() + 1) / (n + 1)) if n else float("nan"),
+                      "p_resolution": (1.0 / (n + 1)) if n else None}
+            out[k]["p_two"] = min(1.0, 2 * min(out[k]["p_gt0"], out[k]["p_lt0"]))
+        out.update(self._small_sample_sensitivity(point, draws))
+        return out
+
+    def _small_sample_sensitivity(self, point: dict, draws: dict) -> dict:
+        """Reported only, NOT in the Holm family and never used by a branch (impl-00 round 2, fixed before the one
+        look): the session-resampled sides of E0 − script / E0 − random spread by sqrt(n / (n − 1)) about their
+        bootstrap means (E0 n = its sessions per group, random n = 4; script fixed). A coverage simulation of the
+        design's percentile interval gave 0.77-0.91 for a nominal 0.95 (run_report 偏离设计 #17); this variant gave
+        0.79-0.94. The post-method stage reads both."""
+        n0 = min((len(self.idx(g, "E0")) for g in self.groups), default=8)
+        f0 = math.sqrt(n0 / (n0 - 1)) if n0 > 1 else 1.0
+        out = {}
+        for arm, fa in (("script", 1.0), ("random", math.sqrt(4 / 3))):
+            e = np.array(draws.get(f"_part_E0_vs_{arm}_W4", []), dtype=float)
+            a = np.array(draws.get(f"_part_{arm}_W4", []), dtype=float)
+            ok = ~(np.isnan(e) | np.isnan(a))
+            e, a = e[ok], a[ok]
+            if not e.size:
+                continue
+            x = (e.mean() + f0 * (e - e.mean())) - (a.mean() + fa * (a - a.mean()))
+            n = int(x.size)
+            r = {"est": point.get(f"E0_minus_{arm}_W4"), "lo": _q(x, .025), "hi": _q(x, .975), "lo90": _q(x, .05),
+                 "hi90": _q(x, .95), "n_boot": n, "factors": {"E0": f0, arm: fa},
+                 "p_gt0": float(((x <= 0).sum() + 1) / (n + 1)), "p_lt0": float(((x >= 0).sum() + 1) / (n + 1)),
+                 "role": "sensitivity only (not in the Holm family, no branch reads it)"}
+            r["p_two"] = min(1.0, 2 * min(r["p_gt0"], r["p_lt0"]))
+            out[f"E0_minus_{arm}_W4_small_sample"] = r
+        return out
+
+    def _stats_resampled(self, means: dict, member_map: dict) -> dict:
+        return self.stats(means, member_map)
+
+    # ------------------------------------------------------------ per-group diagnostics
+    def per_group(self) -> list[dict]:
+        """Winners per rule and fold, and the replay classification: same winner / switched / one side accepts /
+        both reject (02 E3(b))."""
+        means = self._means()
+        rows = []
+        for g in self.groups:
+            mem = self.idx(g, "E0")
+            row = {"group": g, "n_E0": len(mem), "usable_E0": sum(1 for k in mem if self.cands[k].get("usable"))}
+            for s, e in (("sel", "eval"), ("eval", "sel")):
+                ws = {}
+                for rule in RULES:
+                    w, k = self._fold_W(means, rule, mem, s, e)
+                    ws[rule] = {"winner": self.cands[k]["cid"] if k is not None else None, "readout": w}
+                row[f"fold_{s}"] = ws
+                row[f"fold_{s}"]["replay"] = _classify(ws["orig16"]["winner"], ws["strict64"]["winner"])
+            for rule in RULES:
+                row[f"W8_{rule}"] = self._W(means, rule, mem)
+            rows.append(row)
+        return rows
+
+    def length_evidence(self, cand_by_cid: dict | None = None) -> list[dict]:
+        """Per group and fold, the three rules' winners vs the parent: 16k truncation rate, parent recovery at 64k on
+        the readout block, strict 64k gain (02 E3(b) 长度证据; novelty round 2 #6)."""
+        cand_by_cid = cand_by_cid or {c["cid"]: c for c in self.cands}
+        means = self._means()
+        out = []
+        for g in self.groups:
+            mem = self.idx(g, "E0")
+            for s, e in (("sel", "eval"), ("eval", "sel")):
+                ids = self.blocks[e]
+                for rule in RULES:
+                    w, k = self._fold_W(means, rule, mem, s, e)
+                    if k is None:
+                        out.append({"group": g, "fold": s, "rule": rule, "winner": None})
+                        continue
+                    c = self.cands[k]
+                    pair = LD.Pair(cand=c["items"], parent=self.parent, ids=ids)
+                    out.append({"group": g, "fold": s, "rule": rule, "winner": c["cid"],
+                                "trunc16_cand": float(LD.trunc_vec(c["items"], ids, LD.K16).mean()),
+                                "trunc16_parent": float(LD.trunc_vec(self.parent, ids, LD.K16).mean()),
+                                "L_parent": float(pair.recovery("parent").mean() * 100),
+                                "L_cand": float(pair.recovery("cand").mean() * 100),
+                                "gain64_strict": w, "cells": pair.cells()})
+        return out
+
+    def reliability(self) -> dict:
+        """Split-half reliability per rule: across usable candidates, cov / corr of Δ_sel and Δ_eval (same rule)."""
+        means = self._means()
+        out = {}
+        keep = np.array([c["arm"] not in DIAG_ARMS for c in self.cands], dtype=bool)
+        for rule in RULES:
+            a, b = means[(rule, "sel")], means[(rule, "eval")]
+            m = ~(np.isnan(a) | np.isnan(b)) & keep
+            if m.sum() > 2:
+                out[rule] = {"n": int(m.sum()), "cov": float(np.cov(a[m], b[m])[0, 1]),
+                             "corr": float(np.corrcoef(a[m], b[m])[0, 1])}
+            # −5pp trimmed (02 L139): candidates whose Δ_sel under this rule is below −5 points (crashes) left out
+            mt = m & (np.nan_to_num(a, nan=-1e9) >= -5.0)
+            if mt.sum() > 2:
+                out[rule + "_trim5"] = {"n": int(mt.sum()), "cov": float(np.cov(a[mt], b[mt])[0, 1]),
+                                        "corr": float(np.corrcoef(a[mt], b[mt])[0, 1])}
+        return out
+
+    def false_promotion(self, arm: str = "E0") -> dict:
+        """P(Δ_eval,64k ≤ 0 | Δ_sel > 0) per rule, both folds pooled (agy)."""
+        means = self._means()
+        out = {}
+        mem = [k for g in self.groups for k in self.idx(g, arm)]
+        for rule in RULES:
+            num = den = 0
+            for s, e in (("sel", "eval"), ("eval", "sel")):
+                for k in mem:
+                    gs = means[(rule, s)][k]
+                    if not np.isnan(gs) and gs > 0:
+                        den += 1
+                        num += int(means[("readout", e)][k] <= 0)
+            out[rule] = {"passed": den, "false": num, "rate": (num / den) if den else None}
+        return out
+
+    def usability(self) -> dict:
+        """V (usable rate), over-selection rate (usable with Δ_sel,64k > 0), post-pass gain; raw proposal gains on P_sel
+        (all three columns; −5pp-trimmed version as a sensitivity)."""
+        means = self._means()
+        out = {}
+        for arm in ARMS:
+            mem = [k for g in self.groups for k in self.idx(g, arm)]
+            if not mem:
+                continue
+            us = [k for k in mem if self.cands[k].get("usable")]
+            passed = [k for k in us if means[("strict64", "sel")][k] > 0]
+            passed_e = [k for k in us if means[("strict64", "eval")][k] > 0]
+            raw = {r: [float(means[(r, "sel")][k]) for k in us] for r in RULES}
+            out[arm] = {"n": len(mem), "usable": len(us), "V": len(us) / len(mem),
+                        "over_selection": (len(passed) / len(us)) if us else None,
+                        "over_selection_ub95": _wilson_ub(len(passed), len(us)) if us else None,
+                        # the other cross-fit direction (P_eval selects); reported per fold (impl-00 round 1)
+                        "over_selection_fold_eval": (len(passed_e) / len(us)) if us else None,
+                        "over_selection_fold_eval_ub95": _wilson_ub(len(passed_e), len(us)) if us else None,
+                        "post_pass_gain": float(np.mean([means[("readout", "eval")][k] for k in passed])) if passed else None,
+                        "raw_gain_sel": {r: _desc(v) for r, v in raw.items()},
+                        "raw_gain_sel_trim5": {r: _desc([x for x in v if x >= -5.0]) for r, v in raw.items()}}
+        return out
+
+    def confirm_list(self, max_n: int = 3) -> list[dict]:
+        """E0 candidates whose Δ_eval (strict 64k) 95% lower bound > 0, at most `max_n`, sorted by the lower bound:
+        they get the B_max × 4 re-scoring on the P_dev subset (02 E2 确认复评)."""
+        out = []
+        for g in self.groups:
+            for k in self.idx(g, "E0"):
+                c = self.cands[k]
+                if not c.get("usable"):
+                    continue
+                d = self.D[("readout", "eval")][k] / 100.0
+                cc = LD.ci(d, 0.95, self.n_boot, self.seed)
+                if cc["lo"] > 0:
+                    out.append({"cid": c["cid"], "group": g, "lo": cc["lo"] * 100, "mean": cc["mean"] * 100})
+        return sorted(out, key=lambda x: -x["lo"])[:max_n]
+
+    def zero_check(self) -> list[dict]:
+        """zero_like adapters (arm 'zero'): the LoRA serving path with an all-zero update must read as the parent.
+        Paired strict-64k difference on P_sel ∪ P_eval (points) with its 95% CI; a CI excluding 0 means the LoRA path
+        itself shifts scores (diagnostic only; impl-00 round 1)."""
+        out = []
+        ids = list(self.sel_ids) + list(self.eval_ids)
+        par = _parent_view(self.parent, "aligned")
+        for c in self.cands:
+            if c["arm"] not in DIAG_ARMS:
+                continue
+            if not c.get("usable"):
+                out.append({"cid": c["cid"], "usable": False})
+                continue
+            d = LD.matrix(c["items"], ids, LD.K64, "strict") - LD.matrix(par, ids, LD.K64, "strict")
+            cc = LD.ci(d, 0.95, self.n_boot, self.seed)
+            out.append({"cid": c["cid"], "usable": True, "parent_view": "aligned (same seeds)",
+                        "mean_points": cc["mean"] * 100, "lo": cc["lo"] * 100, "hi": cc["hi"] * 100,
+                        "contains_zero": bool(cc["lo"] <= 0 <= cc["hi"])})
+        return out
+
+    def q3_feasibility(self, delta_D: float = 0.5) -> dict:
+        """Variance components of per-session Y (E0) across the six groups (one-way random effects), and the number
+        of paired opportunities n per cell that makes the 90% CI half-width of D ≤ δ_D, using Var(D) ≈ σ²_w / n
+        (D = ½[(a − b) + (c − d)], four cells of n independent opportunities). Advice only, no threshold (02 E2)."""
+        means = self._means()
+        ys = {g: [] for g in self.groups}
+        for g in self.groups:
+            for k in self.idx(g, "E0"):
+                # the main Y's fixed direction (P_sel selects, P_eval reads; impl-00 round 2, claude N8 / codex)
+                gs = means[("strict64", "sel")][k]
+                ys[g].append(0.0 if (np.isnan(gs) or gs <= 0) else float(means[("readout", "eval")][k]))
+        allv = [v for g in self.groups for v in ys[g]]
+        k = len(self.groups)
+        n_bar = np.mean([len(ys[g]) for g in self.groups]) if self.groups else 0
+        msw = np.mean([np.var(ys[g], ddof=1) for g in self.groups if len(ys[g]) > 1]) if allv else float("nan")
+        msb = n_bar * np.var([np.mean(ys[g]) for g in self.groups], ddof=1) if k > 1 else float("nan")
+        s2b = max((msb - msw) / n_bar, 0.0) if n_bar else float("nan")
+        sw = math.sqrt(msw) if msw == msw else float("nan")
+        need = math.ceil((1.645 * sw / delta_D) ** 2) if sw == sw and sw > 0 else None
+        # D_{W4} is F3's main test (02 L172): its unit is an opportunity's W_4 (C(8,4)-subset mean), so its spread
+        # across the six screens is the relevant SD (impl-00 round 1, claude MINOR1)
+        w4 = [self._W_K(means, "strict64", self.idx(g, "E0"), 4) for g in self.groups if self.idx(g, "E0")]
+        sw4 = float(np.std(w4, ddof=1)) if len(w4) > 1 else float("nan")
+        need4 = math.ceil((1.645 * sw4 / delta_D) ** 2) if sw4 == sw4 and sw4 > 0 else None
+        return {"sigma2_within": float(msw), "sigma2_between": float(s2b), "sd_within": sw,
+                "opportunities_per_cell_for_90ci_halfwidth": need, "delta_D": delta_D,
+                "W4_per_screen": w4, "sd_W4_across_screens": sw4,
+                "opportunities_per_cell_for_90ci_halfwidth_W4": need4,
+                "Y_direction": "fixed P_sel -> P_eval (the main Y)",
+                "note": "approximation. Y: per-session spread. W4: the spread of ONE arm's W_4 across 6 screens (5 df); "
+                        "it is a first estimate only and does not guarantee the half-width of the four-cell paired "
+                        "D_W4 (whose cells are correlated through shared screens). The post-method design recomputes "
+                        "it with the measured SD"}
+
+
+def _classify(w_orig, w_64) -> str:
+    if w_orig is None and w_64 is None:
+        return "both_reject"
+    if w_orig is None or w_64 is None:
+        return "one_side_accepts"
+    return "same_winner" if w_orig == w_64 else "switched"
+
+
+def _q(b: np.ndarray, p: float) -> float:
+    return float(np.quantile(b, p)) if b.size else float("nan")
+
+
+def _desc(v: list) -> dict:
+    if not v:
+        return {"n": 0}
+    a = np.asarray(v, dtype=float)
+    return {"n": int(a.size), "mean": float(a.mean()), "sd": float(a.std(ddof=1)) if a.size > 1 else None,
+            "frac_positive": float((a > 0).mean())}
+
+
+def _wilson_ub(x: int, n: int, z: float = 1.645) -> float:
+    """One-sided 95% upper bound of a proportion (Wilson)."""
+    if n == 0:
+        return 1.0
+    p = x / n
+    c = (p + z * z / (2 * n) + z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / (1 + z * z / n)
+    return float(min(1.0, c))
+
+
+# ---------------------------------------------------------------- Holm (three-arm family, 2 tests)
+def holm(pvals: dict, alpha: float = 0.05) -> dict:
+    items = sorted(pvals.items(), key=lambda kv: kv[1])
+    m, out, stop = len(items), {}, False
+    for r, (k, p) in enumerate(items):
+        thr = alpha / (m - r)
+        rej = (not stop) and p <= thr
+        stop = stop or not rej
+        out[k] = {"p": p, "threshold": thr, "reject": rej}
+    return out
+
+
+def three_arm_family(boot: dict, alpha: float = 0.05) -> dict:
+    """The pre-registered three-arm family (02 E2): W_4^64(E_0) − W_4^64(script) and − W_4^64(random), Holm over the 2
+    two-sided bootstrap p-values; Y's two differences are secondary readings (reported, not in the family)."""
+    fam = {k: boot[k]["p_two"] for k in ("E0_minus_script_W4", "E0_minus_random_W4") if k in boot}
+    return {"family": holm(fam, alpha), "secondary": {k: boot[k] for k in ("E0_minus_script_Y", "E0_minus_random_Y")
+                                                      if k in boot}}
+
+
+# ---------------------------------------------------------------- branches (02 E2 决策规则)
+def branch_conditions(W64: dict, delta_D: float, winner_bf_lo1: float | None, confirmed: list[dict]) -> list[str]:
+    """The raw conditions of each branch, before priority (several can hold at once; decide_branch takes the first)."""
+    lo1, hi1 = W64["lo1"], W64["hi1"]
+    conf_ok = [c for c in confirmed if c.get("strict_lo", -1) > 0 and c.get("bf_lo", -1) > 0]
+    bf_ok = winner_bf_lo1 is not None and winner_bf_lo1 > 0
+    out = []
+    if lo1 > 0 and bf_ok:
+        out.append("R")
+    if hi1 < delta_D and conf_ok:
+        out.append("R'")
+    if (hi1 < delta_D and not conf_ok) or (lo1 > 0 and not bf_ok):
+        out.append("Z")
+    return out
+
+
+def decide_branch(W64: dict, delta_D: float, winner_bf_lo1: float | None, confirmed: list[dict], *,
+                  any_pass: bool = True, over_selection_ub: float | None = None) -> dict:
+    """Pre-registered branches, first satisfied in priority order R > R' > Z > U (02 E2 L119-123; codex, claude).
+    W64 = bootstrap()["W8_E0_strict64"] (points); winner_bf_lo1 = one-sided 95% lower bound of the W_8^64 policy read
+    out in the BF-64k column (points; None = not measured); confirmed = P_dev B_max confirmations that passed the
+    confirmation-set Holm [{cid, strict_lo, bf_lo}].
+    "strict positive, BF fails" is Z (reported apart, 02 L120) only when R' does not hold: R' outranks Z, so it is
+    checked first (impl-00 round 1, codex #1 / claude M9). any_pass = False: in the point estimate no usable E_0
+    candidate passed selection in either fold (item resampling can still make some draws non-zero, so the interval
+    need not be degenerate); the branch is still decided by the bounds, and when it is Z it is flagged and the
+    over-selection upper bound is reported instead of reading the interval as equivalence (02 L124; impl-00 round 2,
+    codex MINOR-2)."""
+    lo1, hi1 = W64["lo1"], W64["hi1"]
+    conf_ok = [c for c in confirmed if c.get("strict_lo", -1) > 0 and c.get("bf_lo", -1) > 0]
+    bf_ok = winner_bf_lo1 is not None and winner_bf_lo1 > 0
+    if lo1 > 0 and bf_ok:
+        return {"branch": "R", "why": f"W8^64 one-sided lower bound {lo1:+.3f} > 0 and the winners pass BF-64k "
+                                      f"(lower bound {winner_bf_lo1:+.3f})"}
+    if hi1 < delta_D and conf_ok:
+        d = {"branch": "R'", "why": f"W8^64 upper bound {hi1:+.3f} < δ_D {delta_D} and {len(conf_ok)} confirmed",
+             "confirmed": [c["cid"] for c in conf_ok]}
+        if lo1 > 0:
+            d["flag"] = "strict_positive_bf_fails"
+        return d
+    if lo1 > 0:
+        return {"branch": "Z", "flag": "strict_positive_bf_fails",
+                "why": f"W8^64 lower bound {lo1:+.3f} > 0 but BF-64k does not agree: not an improvement (reported apart)"}
+    if hi1 < delta_D:
+        d = {"branch": "Z", "why": f"W8^64 upper bound {hi1:+.3f} < δ_D {delta_D}; nothing confirmed"
+             + ("; harmful (upper bound < 0)" if hi1 < 0 else "")}
+        if not any_pass:
+            d.update(flag="no_candidate_passed_selection", over_selection_ub95=over_selection_ub,
+                     why=d["why"] + "; no candidate passed selection in the point estimate: the interval is not "
+                                    "read as equivalence, the over-selection upper bound is reported")
+        return d
+    return {"branch": "U", "why": f"W8^64 one-sided bounds [{lo1:+.3f}, {hi1:+.3f}] resolve no branch"}

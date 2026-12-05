@@ -1,0 +1,24 @@
+# FW-01 iter-00 E2: the generation-1 candidate pool, editor sessions only (02_experiment_plan.md E2).
+# Merged after base.yaml + domains/math.yaml + the hardware profile + plan/configs/run/B_math_r30_nosig.yaml (the pilot's
+# config: scratch, 8 threads x 1 step, tool_rounds 30, turn_max_tokens 16384) and before --set. Per group k (1..6):
+#   --set fw01.arms.group=k --set fw01.screen_ids_file=fw01/data/roles/screen_k.json   (scripts/fw01/e2_sessions.sh)
+# The editor never sees a score: generation 0 only, nothing is gated / accepted / merged; the 8 E_0 candidates, the 4
+# script candidates and the 4 random_like candidates are scored offline by fw01/score.py.
+tools:
+  train_loss: false        # RP interface: no train_loss screening (Paper_Plan §2.2; 09 L168)
+  compare: false           # no candidate-vs-model comparison tool (the gate is hidden)
+  candidate: false         # sessions are independent: no other session's candidate (impl-00 r1, agy)
+editor:
+  history_tool: false      # generation 0 has no history; its text describes gate results (impl-00 r1)
+fw01:
+  interface: rp            # RP editor interface (lora_code/fw01_hooks.py; reconstructed, see run_report)
+  sessions_only: true
+  screen_ids_file: null    # set per group
+  arms:
+    group: 0               # set per group (1..6): selects the script rotation and names the candidates
+    script: true           # 4 deterministic-script candidates (fw01/arms.py, locked grid)
+    random_like: 4         # 4 random_like candidates paired with the group's first 4 built E_0 candidates
+mock_overrides:            # laptop mock chain only: keep the real 8 sessions per group (Paper B's mock default is 3),
+  search:                  # so the mock exercises W_4 over C(8, 4) and the pool's arm-size checks (impl-00 r2)
+    threads: 8
+    max_candidates: 8

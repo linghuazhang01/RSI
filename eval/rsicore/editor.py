@@ -373,7 +373,12 @@ class Editor:
                  proposal_tokens: int | None = 160000, proposal_wall_s: float | None = 2400,
                  context_tokens: int | None = None, tool_result_chars: int = 6000, compact_at: float = 0.6,
                  keep_tool_rounds: int = 8, keep_reasoning_rounds: int = 2, reasoning_passback: str = "think_tag",
-                 history_keep: int | None = None, clock=None):
+                 history_keep: int | None = None, clock=None, diagnosis_first: str | None = None,
+                 diagnosis_done: str | None = None):
+        # diagnosis_first (2026-12-05, FW-01 RP interface): the first request of every proposal goes out without
+        # tools (tool_choice none) with this text appended to the user message; its reply stays in the proposal's
+        # context, followed by diagnosis_done, and the tool loop starts after it. Not a tool round.
+        self.diagnosis_first, self.diagnosis_done = diagnosis_first, diagnosis_done
         self.endpoint, self.served_name = endpoint, served_name
         self.system_prompt, self.seed = system_prompt, seed
         self.temperature, self.top_p, self.max_tokens = temperature, top_p, int(max_tokens)
@@ -735,6 +740,38 @@ class Editor:
         # tool turn, or the code of a run_python call) that passes check_program; repaired = the one repair turn
         # after a final program that check_program rejects was used
         good_fallback, repaired = "", False
+
+        if self.diagnosis_first:
+            dbase = base[:-1] + [dict(base[-1], content=str(base[-1]["content"]) + "\n\n" + self.diagnosis_first)]
+            try:
+                r = (self._mock_reply(dbase, p, 0, True) if self.mock_policy is not None else
+                     self._http_reply(dbase, force=True, max_tokens=self.turn_max_tokens,
+                                      timeout=float(self.timeout_s), retry_timeout=False))
+            except (_ContextError, _ReplyTimeout) as e:
+                # the proposal continues with the tool loop; the failure goes into the candidate's cost record
+                st["diagnosis"] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+                emit({"p": p, "role": "event", "kind": "diagnosis_failed", "detail": {"error": str(e)[:1000]}})
+                # the RP first message has no "write your first program" line: without the diagnosis reply the
+                # session still needs its instruction (impl-00 round 2, claude N9)
+                note = (self.diagnosis_done or "Continue.").replace("Diagnosis recorded. ", "")
+                base = base[:-1] + [dict(base[-1], content=str(base[-1]["content"]) + "\n\n" + note)]
+            else:
+                self.n_calls += 1
+                st["model_calls"] += 1
+                u = r.usage or {}
+                st["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+                st["completion_tokens"] += int(u.get("completion_tokens") or 0)
+                txt = r.content or ""
+                # empty reply, cut at the turn limit, or tool-call text written into the answer despite
+                # tool_choice none: counted per candidate and reported by fw01 E3(c) (claude N9)
+                st["diagnosis"] = {"chars": len(txt), "finish": r.finish,
+                                   "completion_tokens": int(u.get("completion_tokens") or 0),
+                                   "empty": not txt.strip(), "length": r.finish == "length",
+                                   "tool_call_text": ("<tool_call" in txt) or ("<function" in txt)}
+                emit({"p": p, "role": "event", "kind": "diagnosis",
+                      "detail": {"content": r.content, "reasoning": r.reasoning, "finish": r.finish}})
+                base = dbase + [{"role": "assistant", "content": r.content or ""},
+                                {"role": "user", "content": self.diagnosis_done or "Continue."}]
 
         def elapsed():
             return self.clock() - t0

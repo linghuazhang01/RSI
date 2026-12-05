@@ -1,0 +1,23 @@
+# FW-01 iter-00 E3(c): editor-swap engineering smoke (no inference). 4 + 4 RP sessions in ONE launch, interleaved:
+# even threads = M_end as the editor (M_0 + the rank-64 adapter sum C_1+C_2+C_3, fw01/e1.py sum-adapter), odd threads =
+# E_0 through a zero adapter with the same modules and ranks (same LoRA decoding path). The model being edited, its
+# screen answers (group 1's screen) and the tools are M_0; the archive is empty (generation 0) and search_history is off.
+# Two of the candidates go through the two-block scoring path (fw01/score.py run --only ...).
+search:
+  threads: 8
+  steps: 1
+tools:
+  train_loss: false
+  compare: false
+  candidate: false         # sessions are independent: no other session's candidate (impl-00 r1, agy)
+editor:
+  history_tool: false      # generation 0 has no history; its text describes gate results (impl-00 r1)
+fw01:
+  interface: rp
+  sessions_only: true
+  screen_ids_file: null        # set by the script (group 1)
+  arms: {}
+  editor_adapter: null         # set by the script: OUT/e3c/m_end_r64.safetensors
+  editor_adapter_name: m_end
+  editor_zero_like: true       # zero adapter with editor_adapter's modules / ranks
+  editor_interleave: true

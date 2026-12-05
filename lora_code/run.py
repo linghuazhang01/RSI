@@ -444,6 +444,10 @@ class Run:
         """The fixed training set: the screen role of generation 0's draw (simple.screen_n items of the training pool,
         the eval / test items excluded; rsicore.draws), eval.limit items of it when set (mock / dry runs)."""
         from rsicore import draws
+        from lora_code.fw01_hooks import screen_ids
+        own = screen_ids(self.cfg)               # FW-01 E2: the screen group's ids (fw01.screen_ids_file)
+        if own is not None:
+            return limit_ids(own, (self.cfg.get("eval") or {}).get("limit"))
         return limit_ids(draws.ids(self.rc, 0, self.tds, "screen"), (self.cfg.get("eval") or {}).get("limit"))
 
     def level_ids(self, g: int) -> dict:
@@ -717,6 +721,17 @@ class Run:
             ranked = self.search(g, gd, ctx_objects, diag, budget, raw)
             st.mark(f"{P}/search", {"candidates": len(ranked), "built": sum(1 for c in ranked if c.artifact),
                                     "best": ranked[0].cid if ranked else None})
+        from lora_code import fw01_hooks as FW
+        if FW.sessions_only(cfg):
+            # FW-01: nothing is gated, accepted or merged; the baselines of E2 are built on the same screen and
+            # workspace, then the candidates are scored offline (fw01.score)
+            if not st.done(f"{P}/fw01_arms") and FW.fw01_cfg(cfg).get("arms"):
+                from fw01.arms import build_arms
+                ev, ws = ctx_objects()
+                info = build_arms(self, g, gd, ws, ev)
+                st.mark(f"{P}/fw01_arms", info)
+            self.release_hf()
+            return
         # ---- gate
         if not st.done(f"{P}/gate"):
             from rsicore.search import load_candidates, ranked as rank_fn
@@ -908,8 +923,11 @@ class Run:
             tr = raw.get("train") or {}
             rawinfo = {"n_train": tr.get("n_train"), "rank": tr.get("rank"), "steps": tr.get("steps") or tr.get("steps_done"),
                        "target_gain": rp.get("target_gain"), "source": raw.get("source"), "gen": g}
+        from lora_code import fw01_hooks as FW
+        rp = FW.rp_on(cfg)
         ctx = ContextRenderer(task_text=task_text(gen=g, target=self.target, dataset=self.tds,
-                                                  n_train=len(ws.train.ids()), raw_info=rawinfo),
+                                                  n_train=len(ws.train.ids()), raw_info=rawinfo, rp=rp),
+                              rp=rp,
                               diag_text=D.render(diag, adapter=self.adapter),
                               archive_text=(self.archive(g, read_tools=bool(hist_tool),
                                                          max_chars=int(sc.get("archive_chars", 30000)))
@@ -923,10 +941,11 @@ class Run:
         raw_fb = not (self.chain and g > 0) and self.gate_fallback == "raw"
         sysmsg = system_prompt(cfg, budget=budget, mode=self.mode, gate_n=gate_n, raw_fallback=raw_fb)
         editor = self.editor_name(g)   # M_g: in mode=edit the current LoRA's adapter on the M_0 server (pinned)
+        editor = self.fw01_editor(ev, editor)   # FW-01 E3(c): M_0 + editor adapter / zero adapter (else unchanged)
         # mock: with the tensor tool on, thread 1 of a scratch search uses api.tensor_compute (a T-handle vector into
         # rank1 + LoRA factors), so a mock run exercises it end to end (paper + screen tools on: thread 1 uses the
         # paper-style recipe instead)
-        policy = (M.make_mock_policy(rc.seed, skill=self.quality(editor) or 0.7, tag=f"g{g}", mode=self.mode,
+        policy = (M.make_mock_policy(rc.seed, skill=self.quality(editor(0) if callable(editor) else editor) or 0.7, tag=f"g{g}", mode=self.mode,
                                      tensor_compute=self.mode == "scratch" and tensor_compute_enabled(cfg),
                                      paper=self.mode in ("scratch", "weights") and paper_tools_enabled(cfg)
                                      and screen_tools_enabled(cfg))
@@ -938,9 +957,13 @@ class Run:
         policy, tools = editor_mock_policy(policy, cfg), editor_chat_tools(ws, cfg, past=past)
         ekw = editor_kwargs(cfg, server_args=main_server_args(cfg))
 
+        diag_kw = {"diagnosis_first": FW.DIAGNOSIS_FIRST, "diagnosis_done": FW.DIAGNOSIS_DONE} if rp else {}
+
         def editor_factory(th):
-            return Editor(ev.endpoints[th % len(ev.endpoints)], editor, system_prompt=sysmsg, seed=rc.seed + 1000 * g + th,
-                          transcript=gd / "editor" / f"thread_{th}.jsonl", mock_policy=policy, tools=tools, **ekw)
+            return Editor(ev.endpoints[th % len(ev.endpoints)], editor(th) if callable(editor) else editor,
+                          system_prompt=sysmsg, seed=rc.seed + 1000 * g + th,
+                          transcript=gd / "editor" / f"thread_{th}.jsonl", mock_policy=policy, tools=tools, **ekw,
+                          **diag_kw)
 
         sb = cfg.get("sandbox", {})
 
@@ -952,8 +975,11 @@ class Run:
         # model, whose records are computed once per generation (gate_reference = its screen records); the result is
         # recorded in gen_XX/gate.json at once, so later steps / generations see it. score = the paired gain.
         gref = self.gate_reference(gd, ev, g)
+        hidden = FW.sessions_only(cfg)
 
         def screen(art, cid):
+            if hidden:                  # FW-01: no score during the search; candidates are scored offline
+                return None, {}
             ok, info = self.gate_check(ev, ws, ws.load_candidate(art["cid"]), gref)
             fb = {"gate": self.gate_feedback(ok, info, self.gds)}
             self.record_gate(gd, cid, fb["gate"])
@@ -977,10 +1003,50 @@ class Run:
             # context, the details through api.screen_results / screen_output / acts(source='own')
             sd = self.reference_screen(gd, ev)
             ws.screen = sd
-            ctx.screen_text = screen_text(sd["summary"])
+            ctx.screen_text = screen_text(sd["summary"], rp=rp)
+        from lora_code.fw01_hooks import sessions_only as _fw01_sessions_only
         return inner_search(rc, g, editor_factory=editor_factory, render_context=ctx, build_fn=build, screen_fn=screen,
                             threads=ss["threads"], steps=ss["steps"], max_candidates=ss["max_candidates"],
-                            parallel=parallel, phases=phases)
+                            parallel=parallel, phases=phases, isolate=_fw01_sessions_only(cfg))
+
+    def fw01_editor(self, ev, default: str):
+        """FW-01 E3(c) editor switch (lora_code/fw01_hooks.py). Returns the editor's served name, or a function
+        thread -> name when two editors are interleaved in one launch (fw01.editor_interleave: even threads = the
+        editor adapter, odd threads = the zero adapter). fw01.editor_adapter = M_0 + that adapter writes the candidates
+        (served by name on the M_0 replicas; the model being edited, its screen answers and the tools stay M_0);
+        fw01.editor_zero_like = a zero adapter with the modules and ranks of that LoRA (true = of editor_adapter): the
+        E_0 arm on the same LoRA decoding path. Nothing set: the default editor."""
+        from lora_code.fw01_hooks import fw01_cfg
+        fc = fw01_cfg(self.cfg)
+        path, zero = fc.get("editor_adapter"), fc.get("editor_zero_like")
+        if not path and not zero:
+            return default
+        if self.on_m0 or self.mode != "scratch":
+            raise RuntimeError("fw01 editor switch needs method.mode scratch with merge.mode merge (served on M_0)")
+        from fw01.arms import zero_like
+
+        def serve(lo, name, what):
+            if not ev.known(name):
+                ev.register(lo, name, full=True)
+            ev.pinned.add(name)
+            ev.ensure_loaded(name)
+            print(f"[lora_code] fw01 editor {name}: {what}", flush=True)
+            return name
+        names = {}
+        if path:
+            names["adapter"] = serve(self.load_lora(Path(path)), str(fc.get("editor_adapter_name") or "editor_adapter"),
+                                     str(path))
+        if zero:
+            src = Path(path) if zero is True else Path(zero)
+            names["zero"] = serve(zero_like(self.load_lora(src), mock=self.rc.mock), "editor_zero_like",
+                                  f"zero adapter with the modules / ranks of {src}")
+        if fc.get("editor_interleave"):
+            if len(names) != 2:
+                raise RuntimeError("fw01.editor_interleave needs both editor_adapter and editor_zero_like")
+            return lambda th: names["adapter"] if th % 2 == 0 else names["zero"]
+        if len(names) != 1:
+            raise RuntimeError("fw01: editor_adapter and editor_zero_like together need editor_interleave: true")
+        return next(iter(names.values()))
 
     def archive(self, g: int, *, read_tools: bool = True, max_chars: int = 30000) -> str:
         """Experience channel (RSI_LOOP_DESIGN §1.1; structured 2026-11-22): per earlier generation a header (accepted,
@@ -1213,7 +1279,8 @@ class Run:
         try:
             self.baseline()
             patience = (self.cfg.get("loop") or {}).get("patience")
-            for g in range(self.rc.gens):
+            from lora_code.fw01_hooks import sessions_only
+            for g in range(1 if sessions_only(self.cfg) else self.rc.gens):   # FW-01: generation 0 only
                 stop = self.st.get("stopped")
                 if stop:
                     print(f"[lora_code] stopped at generation {stop.get('gen')}: {stop.get('reason')}", flush=True)
@@ -1279,6 +1346,11 @@ def main(argv=None):
     mode, gfb = method_mode(cfg), gate_fallback(cfg)                            # fail fast: valid method / gate
     mmode = "adapter" if mode == "edit" else merge_mode(cfg)                     # fail fast: valid merge.mode
     lrank = server_lora_rank(cfg)                                                # fail fast: adapter rank <= 512
+    from lora_code.fw01_hooks import fw01_config_checks, rp_config_checks, rp_on
+    bad = fw01_config_checks(cfg) + (rp_config_checks(cfg) if rp_on(cfg) and not rc.mock else [])
+    if bad:                                                                        # FW-01 settings (fail fast)
+        print("[lora_code] " + "; ".join(bad), flush=True)
+        return 1
     short = (decoding_mismatch(cfg, rc.seed)                                     # fail fast: screen = full = gate
              or (context_shortfall(cfg) if not rc.mock else None))             # fail fast: prompt + max_tokens fit?
     if short:

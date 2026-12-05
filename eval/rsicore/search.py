@@ -34,7 +34,7 @@ from .records import gen_dir, read_jsonl, write_json
 EMPTY_PROGRAM = "no ```python block in the reply"
 STAT_COST = {"rounds": "editor_rounds", "tool_calls": "editor_tool_calls", "tool_s": "editor_tool_s",
              "prompt_tokens": "editor_prompt_tokens", "completion_tokens": "editor_completion_tokens",
-             "stop": "editor_stop"}
+             "stop": "editor_stop", "diagnosis": "editor_diagnosis"}
 
 
 def _takes_ctx(fn) -> bool:
@@ -109,7 +109,8 @@ def ranked(cands) -> list[Candidate]:
 
 def inner_search(rc, gen: int, *, editor_factory, render_context, build_fn, screen_fn,
                  threads: int, steps: int, max_candidates: int | None = None,
-                 out_dir: Path | None = None, parallel: int = 1, phases=None) -> list[Candidate]:
+                 out_dir: Path | None = None, parallel: int = 1, phases=None,
+                 isolate: bool = False) -> list[Candidate]:
     """parallel=1: one thread after another (a thread sees the candidates of the threads before it in the
     same step). parallel=N>1: within a step, up to N threads propose, build and screen at the same time
     (they all see the history up to the end of the previous step; the paper's build/screen functions must
@@ -121,6 +122,8 @@ def inner_search(rc, gen: int, *, editor_factory, render_context, build_fn, scre
     builds / screens run at once) and all builds + screens. The search ends in the eval phase (eval_phase() is
     called once more at the end; the caller wakes or stops the editor).
     max_candidates: at most this many candidates (None = threads x steps).
+    isolate (FW-01 sessions-only, 2026-12-05): every proposal sees an empty history, so independent sessions stay
+    independent also when a launch resumes with some of them already recorded.
     Returns ranked(all candidates)."""
     gd = _out(rc, gen, out_dir)
     (gd / "programs").mkdir(exist_ok=True)
@@ -131,6 +134,8 @@ def inner_search(rc, gen: int, *, editor_factory, render_context, build_fn, scre
         max_candidates = int(threads) * int(steps)
 
     def propose(th: int, cid: str, history: list) -> tuple[str, dict, str | None]:
+        if isolate:
+            history = []
         msg = render_context(history, th)
         t0 = time.time()
         ed, perr = editors[th], None

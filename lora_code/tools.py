@@ -230,6 +230,9 @@ def tools_for_mode(mode: str, cfg: dict | None = None) -> dict:
     for name, on in ((cfg or {}).get("tools") or {}).items():   # the switches also remove the tools added here
         if on is False:
             out.pop(name, None)
+    from .fw01_hooks import rp_on, rp_tool_docs
+    if rp_on(cfg) or "candidate" not in out:        # FW-01: RP wording; no mention of a switched-off api.candidate
+        out = rp_tool_docs(out, rp=rp_on(cfg))
     return out
 
 
@@ -353,6 +356,11 @@ class Workspace:
         self.program_timeout_s = int((cfg.get("sandbox", {}) or {}).get("timeout_s", 1800))
         self.tool_log: dict[str, list] = {}
         self._registered = False
+        # FW-01 sessions-only runs (lora_code/fw01_hooks.py): sessions are independent, so no candidate of another
+        # session can be read (api.candidate is switched off in the configs; 'C:' handles are refused here too)
+        from .fw01_hooks import rp_on, sessions_only
+        self._isolated = sessions_only(cfg)
+        self._rp = rp_on(cfg)
         self.rank_cap = int(self.lcfg.get("rank_cap", 64))
         self.tau = float(self.lcfg.get("norm_cap_tau", 0.1))
         self.allowed = self.lcfg.get("allowed_leaves")
@@ -492,6 +500,8 @@ class Workspace:
         elif isinstance(h, dict) and "edit" in h:
             h = h["edit"]
         if isinstance(h, str) and h.startswith("C:"):
+            if self._isolated:
+                raise KeyError("candidate handles are off in this run: the sessions are independent")
             obj = self.load_candidate(h[2:])
             if obj is not None and kind == "edit" and not self._is_edit(obj):
                 raise TypeError(f"candidate {h!r} is not a weight edit")
@@ -500,6 +510,13 @@ class Workspace:
             return obj
         if not isinstance(h, str) or h not in self._h:
             raise KeyError(f"unknown handle {h!r}")
+        if self._isolated:
+            # FW-01 (impl-00 round 2, codex MAJOR-7): a handle belongs to the session that made it (its exploration
+            # calls '<cid>~x...' and its final program '<cid>' share the root); another session's handle is refused.
+            # Handles made outside any program ('_', e.g. RAW) and calls from the harness stay open.
+            own, cur = self._owner.get(h), str(self._cid()).split("~", 1)[0]
+            if own not in (None, "_") and cur != "_" and str(own).split("~", 1)[0] != cur:
+                raise KeyError(f"handle {h!r} belongs to another session: the sessions are independent")
         obj = self._h[h]
         if kind == "lora" and not self._is_lora(obj):
             raise TypeError(f"handle {h!r} is not a LoRA" + (" (it is a weight edit)" if self._is_edit(obj) else ""))
@@ -806,8 +823,10 @@ class Workspace:
                 out["explore_note"] = ("GPU tools in run_python spend explore_gpu_seconds_left (this session only); "
                                        "'spent' / 'left' are your final program's budgets")
         if self._registered:
-            out["note"] = ("no api.evaluate in this run: every returned candidate gets one gate evaluation "
-                           "automatically (shown to later steps / generations)")
+            out["note"] = (("no api.evaluate and no candidate score in this run: every usable returned candidate is "
+                            "scored once after the session, and no session sees a score") if self._rp else
+                           ("no api.evaluate in this run: every returned candidate gets one gate evaluation "
+                            "automatically (shown to later steps / generations)"))
         return out
 
     def t_stack(self):
