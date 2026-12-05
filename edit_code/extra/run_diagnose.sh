@@ -36,7 +36,7 @@ done
 
 say "D2 diagnose_levers"
 EXTRA=()
-for s in blind b4c_grid; do
+for s in blind b4c_grid diag_mask; do      # diag_mask: the iter-03 mask-swap batch M1-M3 (2026-12-05), when scored
   [ -f "$X/$s/scores.json" ] && EXTRA+=(--configs "$X/configs/$s" --scores "$X/$s/scores.json") && \
     cp "$X/$s/scores.json" "$OUT/scores_$s.json"
 done
