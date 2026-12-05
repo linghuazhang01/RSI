@@ -46,9 +46,7 @@ for p in (REPO, REPO / "eval"):
 from fw01 import gen as G  # noqa: E402
 from fw01 import splits as S  # noqa: E402
 
-BMAX, K64, K32, K16 = 122880, 65536, 32768, 16384
-SERVER_ARGS = ["--rsi-gpu-memory-gib", "220", "--gpu-memory-utilization", "0.81", "--max-model-len", "131072",
-               "--max-num-seqs", "128"]
+from fw01.profile import BMAX, K16, K32, K64, SERVER_ARGS  # noqa: E402
 NAME = "e1model"
 # thinking-off decodings. (a) is Qwen3's published non-thinking recommendation; CHECK it against the served model's
 # card (README in the model dir) before the run and record what was used (run_report). (b) = the thinking sampling.

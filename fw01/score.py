@@ -43,9 +43,7 @@ from fw01 import degeneracy as DG  # noqa: E402
 from fw01 import gen as G  # noqa: E402
 from fw01 import splits as S  # noqa: E402
 
-K64, BMAX = 65536, 122880
-SERVER_ARGS = ["--rsi-gpu-memory-gib", "220", "--gpu-memory-utilization", "0.81", "--max-model-len", "131072",
-               "--max-num-seqs", "128"]
+from fw01.profile import BMAX, K16, K32, K64, SERVER_ARGS  # noqa: E402  (fw01/profile.py: model + cap ladder)
 BASE_NAME = "m0"
 PARENT_BLOCKS = [0, 1, 2, 3]
 MAX_LORAS_ALL = 8          # at most this many adapters: load them on every replica (no affinity)
@@ -228,6 +226,8 @@ def collect(run_dirs: list[Path], out: Path, phase: str | None = None) -> list[d
             exp["script"] = (len(tags) if tags else 4) if arms.get("script", True) else 0
             exp["random"] = int(arms.get("random_like", 4) or 0)
             exp["zero"] = int(bool(arms.get("zero_like")))
+            if arms.get("shorten"):
+                exp["shorten"] = len(arms.get("shorten") or [])
         expected[str(group)] = exp
         gd = rd / "gen_00"
         st = json.loads((rd / "state.json").read_text()) if (rd / "state.json").exists() else {}
@@ -439,7 +439,7 @@ def verify_identity(cj: dict, model: str | None, mock: bool, phase: str | None =
 
 
 def run(out: Path, gpus: list[int], model: str | None, mock: bool, concurrency: int, timeout: float,
-        roles=("P_sel", "P_eval"), cap: int = K64, orig_caps=(16384, 32768, 65536), bf=(K64,),
+        roles=("P_sel", "P_eval"), cap: int = K64, orig_caps=(K16, K32, K64), bf=(K64,),
         only: list[str] | None = None, parent: bool = True, parent_blocks=None, tag: str = "gen",
         ids: list[str] | None = None, guard_only: bool = False, phase: str | None = None) -> dict:
     from rsicore.servers import stop_servers
@@ -536,7 +536,7 @@ def confirm(out: Path, cids: list[str] | None, gpus: list[int], model: str | Non
     ids = pdev_subset()
     (out / "confirm_ids.json").write_text(json.dumps(ids))
     return run(out, gpus, model, mock, concurrency, timeout, roles=("P_dev[confirm500]",), cap=BMAX,
-               orig_caps=(16384, 32768, 65536, BMAX), bf=(K64,), only=cids, parent=True, parent_blocks=[0],
+               orig_caps=(K16, K32, K64, BMAX), bf=(K64,), only=cids, parent=True, parent_blocks=[0],
                tag="confirm", ids=ids, phase="e2")
 
 
@@ -564,7 +564,7 @@ def cost(out: Path, tsv: Path, mock: bool = False) -> dict:
             sess[r[0]] = sess.get(r[0], 0.0) + float(r[3])
     score_h = sum(float(r[3]) for r in rows if r[0] == "e2_score")
     groups = sorted({r["group"] for r in cj["candidates"]})
-    main = [r for r in cj["candidates"] if r["arm"] != "zero"]
+    main = [r for r in cj["candidates"] if r["arm"] not in ("zero", "shorten")]
     usable_main = sum(1 for r in main if r.get("usable"))
     usable_zero = sum(1 for r in cj["candidates"] if r["arm"] == "zero" and r.get("usable"))
     parent_done = (out / "gen" / "parent" / "records.jsonl").exists()

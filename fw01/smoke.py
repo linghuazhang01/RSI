@@ -50,9 +50,10 @@ for p in (REPO, REPO / "eval"):
 from fw01 import gen as G  # noqa: E402
 from fw01 import splits as S  # noqa: E402
 
-BMAX, K16 = 122880, 16384
+from fw01.profile import BMAX, K16, K32, K64  # noqa: E402
 NAME = "m0"
-BASE_ARGS = ["--rsi-gpu-memory-gib", "220", "--gpu-memory-utilization", "0.81", "--max-model-len", "131072"]
+from fw01.profile import server_args as _sargs  # noqa: E402
+BASE_ARGS = _sargs()[:6]
 DET_ARGS = BASE_ARGS + ["--max-num-seqs", "1", "--enforce-eager", "--no-enable-prefix-caching"]
 CAL_ARGS = BASE_ARGS + ["--max-num-seqs", "128"]
 THINK_OFF_CARD = {"thinking": False, "temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0}   # = e1.THINK_OFF
@@ -144,7 +145,7 @@ def calibrate(a) -> int:
             # split_check (audit-02 #17): every native completion's answer region decoded from its token ids is
             # compared with the server's own split, in all three stop states
             spec = {"model": NAME, "label": label, "dataset": "simple_math_pool", "ids": rids, "out": str(out / label),
-                    "cap": cap, "blocks": blocks, "seed": 42, "orig_caps": [K16, 32768, 65536], "bf": bf,
+                    "cap": cap, "blocks": blocks, "seed": 42, "orig_caps": [K16, K32, K64], "bf": bf,
                     "identity": f"m0:{G.model_fingerprint(model_path, a.mock)}", "runtime": rt, "split_check": True}
             if dec:
                 spec["decoding"] = dec

@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-K16, K32, K64 = 16384, 32768, 65536
+from fw01.profile import K16, K32, K64  # noqa: E402  (27B: 16k / 32k / 64k; small models: fw01/profile.py)
 BF_ROOM = 1024                      # answer room of a forced answer: trigger = cap − 1,024
 BF_TRIGGER_64K = K64 - BF_ROOM      # 64,512 = "第 63k token 仍未闭合 </think>" (03 v3.1 header)
 

@@ -47,6 +47,8 @@ for p in (REPO, REPO / "eval"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+from fw01 import profile as _P  # noqa: E402
+
 BLOCK_N = 4
 SEED_STRIDE = 1000
 DEFAULT_DECODING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "thinking": True}
@@ -384,7 +386,7 @@ class Job:
         self.cap = int(spec["cap"])
         self.seed = int(spec.get("seed", 42))
         self.dec = dict(DEFAULT_DECODING, **(spec.get("decoding") or {}))
-        self.orig_caps = sorted({int(c) for c in spec.get("orig_caps", [16384, 32768, 65536]) if int(c) <= self.cap}
+        self.orig_caps = sorted({int(c) for c in spec.get("orig_caps", [_P.K16, _P.K32, _P.K64]) if int(c) <= self.cap}
                                 | {self.cap})
         self.bf_caps = sorted({int(c) for c in spec.get("bf", []) if int(c) <= self.cap})
         self.keep_tokens = bool(spec.get("keep_tokens", True))
@@ -919,14 +921,14 @@ def main(argv=None):
     ap.add_argument("--pool", default="pool")
     ap.add_argument("--ids-file")
     ap.add_argument("--out")
-    ap.add_argument("--cap", type=int, default=65536)
+    ap.add_argument("--cap", type=int, default=_P.K64)
     ap.add_argument("--blocks", default="0")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--thinking", choices=["on", "off"], default="on")
     ap.add_argument("--temperature", type=float)
     ap.add_argument("--top-p", type=float)
     ap.add_argument("--top-k", type=int)
-    ap.add_argument("--orig-caps", default="16384,32768,65536")
+    ap.add_argument("--orig-caps", default=f"{_P.K16},{_P.K32},{_P.K64}")
     ap.add_argument("--bf", default="", help="caps whose BF pass to run, e.g. 65536 or 16384,65536")
     ap.add_argument("--no-keep-tokens", action="store_true")
     ap.add_argument("--concurrency", type=int, default=32, help="requests in flight per endpoint (each n = 4)")

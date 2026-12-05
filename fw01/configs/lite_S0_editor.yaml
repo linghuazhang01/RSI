@@ -1,0 +1,23 @@
+# FW-01 lite S0 (02_experiment_plan_lite.md): editor smoke on the small model -- 8 RP sessions (30 tool rounds) on
+# screen group 1, plus one script point (P1, layers mapped to the model's depth) and one shorten control, to exercise
+# both build paths. Nothing is scored here: fw01/score.py run --guard-only gives each candidate's usable flag and
+# fw01/lite.py usable decides (>= 3 of 8 E_0 usable). Merged after plan/configs/run/B_math_r30_nosig.yaml; the
+# model-dependent overrides (context, screen cap = T) come from fw01/profile.py session_sets (scripts/fw01/lite_s0.sh).
+search:
+  threads: 8
+  steps: 1
+tools:
+  train_loss: false
+  compare: false
+  candidate: false
+editor:
+  history_tool: false
+fw01:
+  interface: rp
+  sessions_only: true
+  screen_ids_file: null    # set by the script
+  arms: {group: 1, script: true, script_tags: [P1], random_like: 0, shorten: [1.0]}
+mock_overrides:
+  search:
+    threads: 8
+    max_candidates: 8

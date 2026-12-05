@@ -1,0 +1,23 @@
+# FW-01 lite S1 (02_experiment_plan_lite.md): the generation-1 candidate pool on the small model, sessions only.
+# Per group k (1..3): 8 RP sessions (E_0 = M_0) + 4 script (locked grid, layers mapped) + 4 random_like + 2 shorten
+# controls (known-shortening positive control, fw01/arms.py SHORTEN_PROGRAM, alpha 0.5 and 1.0). Scored offline by
+# fw01/score.py at W with the T / mid readings from the same trajectories; analysed by fw01/lite.py analyze.
+tools:
+  train_loss: false
+  compare: false
+  candidate: false
+editor:
+  history_tool: false
+fw01:
+  interface: rp
+  sessions_only: true
+  screen_ids_file: null    # set per group
+  arms:
+    group: 0               # set per group (1..3)
+    script: true
+    random_like: 4
+    shorten: [0.5, 1.0]
+mock_overrides:
+  search:
+    threads: 8
+    max_candidates: 8

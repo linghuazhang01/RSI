@@ -54,6 +54,8 @@ MODELS = [
      55586105445, "Qwen3_5ForConditionalGeneration", "Paper A + Paper B main (dense 27B, BF16)"),
     ("qwen3-8b", "Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218", "apache-2.0", False,
      16397459696, "Qwen3ForCausalLM", "optional (dense 8B, BF16; former Paper B model)"),
+    ("qwen3-4b", "Qwen/Qwen3-4B", "1cfa9a7208912126459214e8b04321603b3df60c", "apache-2.0", False,
+     8060908199, "Qwen3ForCausalLM", "optional (dense 4B, BF16; FW-01 lite, 2026-12-06)"),
     ("qwen3.6-27b", "Qwen/Qwen3.6-27B", "8f33b98937c6031bb49e713dee3e8e185aafd26f", "apache-2.0", False,
      55586099687, "Qwen3_5ForConditionalGeneration", "Paper A backup (dense 27B, BF16)"),
     ("gemma-4-31b", "google/gemma-4-31B-it", "842da3794eaa0b77d5f08bae87a17459d91ff475", "apache-2.0", False,

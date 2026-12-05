@@ -35,7 +35,7 @@ SAME_VIEW = {"orig16_all": (LD.K16, "orig", "all"), "strict16_al": (LD.K16, "str
 READOUT = (LD.K64, "strict", "all")
 READOUT_BF = (LD.K64, "bf", "all")      # BF-64k readout of the same winners (R needs it: BF / strict intersection)
 ARMS = ("E0", "script", "random")
-DIAG_ARMS = ("zero",)      # zero_like adapter through the LoRA path (A/A diagnostic, group 1): never in W / Y / Holm
+DIAG_ARMS = ("zero", "shorten")   # shorten = lite S1 positive control, read only by fw01/lite.py      # zero_like adapter through the LoRA path (A/A diagnostic, group 1): never in W / Y / Holm
 ALIGNED_BLOCK = 4          # samples per seed block; parent block 0 = j 0..3 = the candidates' samples
 # E2 decision rule version (audit-01, 2026-12-05; run_report 偏离设计 #19-#20). The calibration file
 # (fw01/calibrate.py) and the frozen confirm list carry it; analyze e2 refuses a mismatch.

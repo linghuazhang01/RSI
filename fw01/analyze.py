@@ -31,7 +31,7 @@ from fw01 import pool as PL  # noqa: E402
 from fw01 import splits as S  # noqa: E402
 
 DELTA_C, DELTA_B, DELTA_D, V_TOL = 1.5, 0.5, 0.5, 0.10
-BMAX, K64, K32, K16 = 122880, 65536, 32768, 16384
+from fw01.profile import BMAX, K16, K32, K64  # noqa: E402
 TOL_CAL = 1.0                                  # E0 (i): practical tolerance, points
 
 
@@ -347,7 +347,7 @@ def smoke(d: Path, cost_run: Path | None = None) -> dict:
             # E0 rule "120k 单价 > 64k × 1.3" (02 E0 decision rule): decode tokens per sample at B_max over the same
             # trajectories capped at 64k (impl-00 round 1: price from the B_max run's token counts)
             ntok = [int(s["n_tok"]) for i in ids for s in C[i]]
-            ratio = sum(ntok) / max(sum(min(x, 65536) for x in ntok), 1)
+            ratio = sum(ntok) / max(sum(min(x, K64) for x in ntok), 1)
             res["price_ratio_bmax_vs_64k"] = {"tokens": ratio, "rule_fires": bool(ratio > 1.3),
                                               "advice": "E1_BMAX_SUBSET=1000" if ratio > 1.3 else "full B_max"}
             res["passed"] = bool(res["tost_acc"] and res["tost_trunc"] and all(hard.values()))
@@ -1391,14 +1391,14 @@ def table(out: Path) -> Path:
         b = str(e1r["bmax"])
         for k, s in e1r["summary"].items():
             c = s["caps"]
-            lines.append(f"| {k} | {s['n_items']} | {c['16384']['strict']:.2f} | {c['32768']['strict']:.2f} | "
-                         f"{c['65536']['strict']:.2f} | {c[b]['strict']:.2f} | {c['16384']['trunc']:.2f} | "
-                         f"{c['65536']['trunc']:.2f} | {s['bf64'] if s['bf64'] is None else round(s['bf64'], 2)} | "
+            lines.append(f"| {k} | {s['n_items']} | {c[str(K16)]['strict']:.2f} | {c[str(K32)]['strict']:.2f} | "
+                         f"{c[str(K64)]['strict']:.2f} | {c[b]['strict']:.2f} | {c[str(K16)]['trunc']:.2f} | "
+                         f"{c[str(K64)]['trunc']:.2f} | {s['bf64'] if s['bf64'] is None else round(s['bf64'], 2)} | "
                          f"results/e1.json summary.{k} |")
         lines += ["", "| 配对 | Δ16k strict（95%） | Δ_H strict（95%） | 两栏判读（δ_C） | 改进判据 | 来源 |",
                   "|---|---|---|---|---|---|"]
         for k, r in e1r["pairs"].items():
-            a, h = r["delta"]["16384"]["strict"], r["delta"][b]["strict"]
+            a, h = r["delta"][str(K16)]["strict"], r["delta"][b]["strict"]
             lines.append(f"| {k} | {a['mean']:+.2f} [{a['lo']:+.2f}, {a['hi']:+.2f}] | {h['mean']:+.2f} "
                          f"[{h['lo']:+.2f}, {h['hi']:+.2f}] | {r.get('two_column_H')} | {r['verdict']['note']} | "
                          f"results/e1.json pairs.{k} |")

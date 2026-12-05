@@ -39,10 +39,15 @@ import hashlib
 import json
 from pathlib import Path
 
-TUPLES = {
+from fw01 import profile as _P  # noqa: E402
+
+# the locked 27B grid (64 layers); another model size gets the same relative depths (fw01/profile.py layer_map:
+# identity for 27B, so the 27B grid and its hash are unchanged; Qwen3-8B / 4B with 36 layers: 47->26, 51->28, ...)
+TUPLES_27B = {
     "P1": ((47, 51, 55), 0.3), "P2": ((47, 51, 55), 0.5), "P3": ((47, 51, 55), 1.0), "P4": ((47, 51, 55), 2.0),
     "P5": ((55, 59, 63), 0.3), "P6": ((55, 59, 63), 0.5), "P7": ((55, 59, 63), 1.0), "P8": ((55, 59, 63), 2.0),
 }
+TUPLES = {k: (tuple(_P.layer_map(x) for x in ls), a) for k, (ls, a) in TUPLES_27B.items()}
 ROTATION = {1: ("P1", "P2", "P3", "P4"), 2: ("P5", "P6", "P7", "P8"), 3: ("P1", "P2", "P5", "P6"),
             4: ("P3", "P4", "P7", "P8"), 5: ("P1", "P3", "P5", "P7"), 6: ("P2", "P4", "P6", "P8")}
 N_PER_GROUP = 64
@@ -93,6 +98,81 @@ def main(api):
     return {{"lora": target, "note": "script {tag}: project_out of the wrong-minus-right own-answer direction, "
                                     "layers {layers}, alpha {alpha} (alpha_eff when the norm cap binds): " + str(built)}}
 '''
+
+
+# Known-shortening positive control (02_experiment_plan_lite.md S1, user 2026-12-06): the same recipe as the script,
+# but the two groups are the current model's VERBOSE answers (sample 0 cut while still thinking at the screen's cap,
+# longest first) and CONCISE answers (sample 0 finished, shortest first); the verbose-minus-concise direction of each
+# module's output is projected out. Its intended mechanism is shorter answers, not more correct ones (qzqdz Finding 1
+# does the same with a rank-1 verbosity direction), so under the tight-cap rule it should look good and under the
+# wide-cap rule it should not. Whether it really shortens is CHECKED on its scores (fw01/lite.py analyze), never assumed.
+SHORTEN_LAYERS_27B = (47, 51, 55)
+SHORTEN_PROGRAM = '''\
+# FW-01 lite shorten control {tag}: layers {layers}, alpha {alpha} (verbose-minus-concise own-answer direction)
+def main(api):
+    rows, off = [], 0
+    while True:
+        page = api.screen_results(filter="all", limit=200, offset=off)
+        rows += page
+        off += len(page)
+        if len(page) < 200:
+            break
+
+    def cut0(r):
+        c = r.get("cut") or []
+        return c[0] if c else None
+
+    def len0(r):
+        L = r.get("lengths") or []
+        return L[0] if L else 0
+    done = [r for r in rows if cut0(r) is None and (r.get("finish") or [None])[0] != "length"]
+    verbose = [r["id"] for r in sorted(rows, key=len0, reverse=True) if cut0(r) == "thinking"][:{n}]
+    n_cut = len(verbose)
+    if n_cut < 16:      # few cuts at this cap: fill with the longest finished answers (recorded in the note)
+        verbose += [r["id"] for r in sorted(done, key=len0, reverse=True) if r["id"] not in verbose][:{n} - n_cut]
+    concise = [r["id"] for r in sorted(done, key=len0) if r["id"] not in verbose][:{n}]
+    target = api.new_lora()["lora"]
+    print("groups: verbose", len(verbose), "(cut while thinking:", n_cut, ") concise", len(concise))
+    if not verbose or not concise:
+        return {{"lora": target, "note": "shorten {tag}: one group is empty, nothing built"}}
+    built = []
+    for layer in {layers}:
+        mats = api.output_matrices(layer=layer)
+        down = [m["module"] for m in mats if m["kind"] == "down_proj"]
+        attn = [m["module"] for m in mats if m["kind"] in ("o_proj", "out_proj")]
+        if not down:
+            continue
+        for mod in down[:1] + attn[:1]:
+            a = api.acts(module=mod, ids=verbose, source="own", sample=0)
+            b = api.acts(module=mod, ids=concise, source="own", sample=0)
+            d = api.direction(a=a["handle"] + ".out_mean", b=b["handle"] + ".out_mean")
+            u = api.unit(ref=d["vector"])["vector"]
+            probe = api.project_out(target=api.new_lora()["lora"], module=mod, u=u, alpha={alpha})["lora"]
+            rels = [t.get("rel_norm", 0.0) for t in api.inspect(lora=probe)["top_rel_norm"]]
+            rel = max(rels) if rels else 0.0
+            alpha_eff = {alpha} if rel <= {tau} else {alpha} * {cap} / rel
+            target = api.project_out(target=target, module=mod, u=u, alpha=alpha_eff)["lora"]
+            built.append([layer, mod, round(rel, 5), round(alpha_eff, 5)])
+    print("built", built)
+    return {{"lora": target, "note": "shorten {tag}: project_out of the verbose-minus-concise direction (verbose "
+                                    + str(len(verbose)) + ", of them cut " + str(n_cut) + "), layers {layers}, "
+                                    "alpha {alpha}: " + str(built)}}
+'''
+
+
+def shorten_layers() -> list:
+    return [_P.layer_map(x) for x in SHORTEN_LAYERS_27B]
+
+
+def shorten_program(k: int, alpha: float) -> str:
+    return SHORTEN_PROGRAM.format(tag=f"S{k}", layers=shorten_layers(), alpha=float(alpha), n=N_PER_GROUP,
+                                  cap=REL_CAP, tau=TAU)
+
+
+def shorten_hash() -> str:
+    h = hashlib.sha256(json.dumps([shorten_layers(), N_PER_GROUP, REL_CAP, TAU, SCRIPT_GPU_S, IMPL_VERSION]).encode())
+    h.update(SHORTEN_PROGRAM.encode())
+    return h.hexdigest()[:16]
 
 
 def script_program(tag: str) -> str:
@@ -254,6 +334,32 @@ def build_arms(run, g: int, gd: Path, ws, ev) -> dict:
                          "tool_gpu_seconds": round(used, 1), "tool_gpu_seconds_measured": round(measured, 1),
                          "tool_budget": SCRIPT_GPU_S})
             _append(path, rows[-1])
+    for k, alpha in enumerate(fa.get("shorten") or []):            # lite S1 positive control (alphas)
+        cid = f"g{g:02d}_t{110 + k}_shorten_{k}"
+        if cid in done:
+            if done[cid].get("grid_hash") != shorten_hash():
+                raise RuntimeError(f"fw01 shorten {cid} in {path} was built by another implementation; new run id")
+            rows.append(done[cid])
+            continue
+        prog = shorten_program(k, alpha)
+        (gd / "programs").mkdir(parents=True, exist_ok=True)
+        (gd / "programs" / f"{cid}.py").write_text(prog)
+        saved_b, saved_s = dict(ws.api.budget), dict(ws.api.spent)
+        ws.api.budget["gpu_seconds"] = SCRIPT_GPU_S
+        ws.api.spent["gpu_seconds"] = 0.0
+        try:
+            art, err = program_build(ws, prog, cid, timeout_s=int(sb.get("timeout_s", 1800)),
+                                     mem_gb=int(sb.get("mem_gb", 16)), workdir=gd / "work" / cid)
+            used = _charged(ws, cid)
+        finally:
+            ws.api.budget.clear(); ws.api.budget.update(saved_b)      # noqa: E702
+            ws.api.spent.clear(); ws.api.spent.update(saved_s)        # noqa: E702
+        if _infra(err):
+            raise RuntimeError(f"fw01 shorten {cid}: infrastructure failure, not recorded (rerun retries): {err[:400]}")
+        rows.append({"cid": cid, "arm": "shorten", "alpha": float(alpha), "layers": shorten_layers(),
+                     "artifact": art, "error": err, "grid_hash": shorten_hash(), "tool_gpu_seconds": round(used, 1),
+                     "tool_budget": SCRIPT_GPU_S})
+        _append(path, rows[-1])
     if fa.get("rerun_check") and fa.get("script", True):
         _rerun_check(run, g, gd, ws, rows, sb)       # 02 baseline list: same screen, rerun bit-identical
     n_rand = int(fa.get("random_like", 4) or 0)
@@ -302,7 +408,8 @@ def build_arms(run, g: int, gd: Path, ws, ev) -> dict:
             _append(path, rows[-1])
     return {"group": group, "script": sum(1 for r in rows if r["arm"] == "script" and r.get("artifact")),
             "random": sum(1 for r in rows if r["arm"] == "random" and r.get("artifact")),
-            "zero": sum(1 for r in rows if r["arm"] == "zero" and r.get("artifact")), "grid_hash": grid_hash()}
+            "zero": sum(1 for r in rows if r["arm"] == "zero" and r.get("artifact")),
+            "shorten": sum(1 for r in rows if r["arm"] == "shorten" and r.get("artifact")), "grid_hash": grid_hash()}
 
 
 def _rerun_check(run, g: int, gd: Path, ws, rows: list, sb: dict) -> None:
