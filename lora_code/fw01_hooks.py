@@ -80,6 +80,57 @@ RP_DATA_ACCESS = """- Data access: activation tools accept the ids returned by a
   listed by api.screen_results with your own answers). Your candidates are scored on other, held-out problems that
   you never see."""
 
+# E3(c) / Q3 recipient wording (audit-01 #23, user 2026-12-05; run_report 偏离设计 #21): in an editor swap the model
+# that edits is not the model being edited, so "YOUR OWN weights / answers" is false for one arm. Both E3(c) arms get
+# the SAME neutral text (fw01.recipient_prompt: true): the editor improves "the recipient model", whose weights,
+# diagnostics and screen answers the tools show; nothing claims the recipient is or is not the editor, and nothing
+# promises promotion. E0_cost / E2 keep the RP text verbatim (02 L32: the RP interface is the pre-registered treatment).
+RECIPIENT_WHO = ("the editor of a recipient model: the LoRA you write is one candidate change of the RECIPIENT model's "
+                 "weights; the weights, diagnostics and screen answers available through the tools belong to the "
+                 "recipient, and your proposal is evaluated after the session")
+RECIPIENT_DIAGNOSIS_FIRST = (
+    "Before any tool call, write a structured diagnosis of where the RECIPIENT model's score is lost, from the summary "
+    "of its answers above: estimate the share of lost points due to (a) truncation at the token limit, (b) looping or "
+    "repetition, (c) finished but wrong, (d) format or answer extraction. Then state 2-3 hypotheses about what in the "
+    "recipient's weights could be changed and how you would check each with the tools. Do not call any function in "
+    "this reply; the tools open after it.")
+RECIPIENT_REPLACE = [
+    (RP_WHO, RECIPIENT_WHO),
+    ("You are editing yourself.", "You are editing the recipient model."),
+    ("YOUR OWN (the current model's) sampled answers", "the recipient model's sampled answers"),
+    ("listed by api.screen_results with your own answers", "listed by api.screen_results with the recipient model's "
+                                                           "answers"),
+    ("already merged into your weights", "already merged into the recipient's weights"),
+    ("the prompt PLUS your own sampled answer", "the prompt PLUS the recipient model's sampled answer"),
+    # screen_text (the per-step context block)
+    ("Your own answers on the", "The recipient model's answers on the"),
+    ("(you = the current model,", "(the recipient = the current model,"),
+    ("A few items you do not always get right", "A few items the recipient does not always get right"),
+    ("Every item and your full outputs", "Every item and the recipient's full outputs"),
+    (DIAGNOSIS_FIRST, RECIPIENT_DIAGNOSIS_FIRST),
+]
+# self-references that must not survive in a recipient-mode text (checked after the replacements: an upstream wording
+# change fails loudly instead of leaving one arm told it edits itself)
+RECIPIENT_FORBIDDEN = ("YOUR OWN", "yourself", "your own answers", "your own sampled", "Your own answers", "YOUR score",
+                       "your weights", "you = the current", "your full outputs", "you do not always get right",
+                       "becomes the next editor", "best-screened usable candidate is kept")
+
+
+def recipient_on(cfg: dict) -> bool:
+    return bool(fw01_cfg(cfg).get("recipient_prompt"))
+
+
+def recipient(text: str) -> str:
+    """The recipient wording of an RP text (system prompt, screen block, diagnosis turn); raises if a self-reference
+    is left."""
+    for old, new in RECIPIENT_REPLACE:
+        text = text.replace(old, new)
+    left = [w for w in RECIPIENT_FORBIDDEN if w in text]
+    if left:
+        raise ValueError(f"fw01 recipient wording: self-references left {left}; update RECIPIENT_REPLACE")
+    return text
+
+
 # (old, new) on the assembled system prompt; every `old` must be present (a prompt change upstream fails loudly)
 RP_REPLACE = [
     ("(acts and\n  train_loss run the model and take real time)", "(acts runs the model and takes real time)"),
@@ -161,6 +212,9 @@ def fw01_config_checks(cfg: dict) -> list[str]:
         if (cfg.get("editor") or {}).get("history_tool", True) is not False:
             out.append("fw01.sessions_only needs editor.history_tool: false (generation 0 has no history, and the "
                        "tool's text describes gate results)")
+    if (fc.get("editor_adapter") or fc.get("editor_zero_like")) and not fc.get("recipient_prompt"):
+        out.append("an editor swap (fw01.editor_adapter / editor_zero_like) needs fw01.recipient_prompt: true (both "
+                   "arms get the same recipient wording; audit-01 #23)")
     if fc.get("sessions_only") and not fc.get("screen_ids_file"):
         out.append("fw01.sessions_only needs fw01.screen_ids_file (the screen group's ids); refusing to fall back to "
                    "Paper B's own draw")

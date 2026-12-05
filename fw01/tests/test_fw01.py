@@ -105,8 +105,9 @@ def test_constructed_inputs_land_in_one_branch(kind):
     pool, confirmed = S0.constructed(kind, seed=0)
     pool.n_boot = 200
     b = pool.bootstrap()
-    d = PL.decide_branch(b["W8_E0_strict64"], 0.5, b["W8_E0_strict64_bf"]["lo1"], confirmed,
-                         any_pass=S0._any_pass(pool))
+    up = PL.conservative_upper(b["W8_E0_strict64"], [x["W8_strict64"] for x in pool.per_group()], 200)
+    d = PL.decide_branch(b["W8_E0_strict64"], 0.5, b["W8_E0_strict64_bf"]["lo1"], confirmed, upper=up,
+                         calib={"Z_ok": True}, any_pass=S0._any_pass(pool))
     assert d["branch"] == S0.EXPECTED[kind]
     assert {"p_gt0", "p_lt0", "p_two", "lo90", "hi90"} <= set(b["W8_E0_strict64"])
 
@@ -275,11 +276,46 @@ def test_seed_blocks_never_share_a_sample_seed():
 
 @pytest.mark.parametrize("kind", list(S0.RULE_CASES))
 def test_branch_priority_rule_cases(kind):
-    w, bf, conf, want = S0.RULE_CASES[kind]
-    d = PL.decide_branch(w, 0.5, bf, conf)
+    w, bf, conf, up, cal, want = S0.RULE_CASES[kind]
+    d = PL.decide_branch(w, 0.5, bf, conf, upper=up, calib=cal)
     assert d["branch"] == want, d
-    if kind.startswith("strict_pos_bf_fails"):
+    if kind == "strict_pos_bf_fails_right_tail":
         assert d.get("flag") == "strict_positive_bf_fails"
+    if kind == "confirmed_wide_upper":
+        assert d["mean_small"] is False
+    if kind == "small_but_uncalibrated":
+        assert d.get("flag") == "Z_not_calibrated"
+
+
+def test_conservative_upper_and_three_arm_status():
+    up = PL.conservative_upper({"hi1": 0.3}, [0.1, 0.2, 0.0, 0.4, 0.1, 0.3], 2000)
+    assert up["max_hi1"] == max(up["nested_hi1"], up["group_resample_hi1"], up["t_hi1"])
+    assert up["t_hi1"] > up["group_resample_hi1"] > 0.15         # t_5 is wider than the percentile of 6 groups
+    assert PL.conservative_upper({"hi1": 0.3}, [0.1], 100)["max_hi1"] == float("inf")
+    b = {k: {"p_two": p} for k, p in (("E0_minus_script_W4", 0.001), ("E0_minus_random_W4", 0.2))}
+    assert PL.three_arm_family(b)["family"]["E0_minus_script_W4"]["status"] == "exploratory"
+    f = PL.three_arm_family(b, calib={"holm_ok": True})["family"]
+    assert f["E0_minus_script_W4"]["status"] == "confirmed" and f["E0_minus_random_W4"]["status"] == "not rejected"
+
+
+def test_calibration_runs_real_code_and_binds_design(tmp_path):
+    from fw01 import calibrate as CAL
+    cands = [{"group": g, "arm": a, "name": f"g{g}{a}{k}", "usable": True}
+             for g in (1, 2) for a, n in (("E0", 8), ("script", 4), ("random", 4)) for k in range(n)]
+    (tmp_path / "candidates.json").write_text(json.dumps({"candidates": cands}))
+    rep = CAL.calibrate(tmp_path, tmp_path / "cal.json", reps=3, n_boot=50, workers=1, theta=0.55, su=10.0,
+                        se_grid=[20.0])
+    assert {c["check"] for c in rep["cells"]} == {"Z", "holm"} and all(c["n"] == 3 for c in rep["cells"])
+    for c in rep["cells"]:
+        if c["check"] == "Z":
+            assert abs(c["theta_check"] - 0.55) < 0.05            # the shift hits the target population W_8
+    pool = CAL.synthetic_pool(rep["design"], "null", 0.0, 20, 20, 10.0, 20.0, 50, np.random.default_rng(0), True)
+    ok, why = CAL.check_calibration(rep, pool, 50)
+    assert ok is not None and why is None
+    assert CAL.check_calibration(rep, pool, 51)[0] is None                    # n_boot must match
+    assert CAL.check_calibration(dict(rep, rule_version="old"), pool, 50)[0] is None
+    pool.cands = [c for c in pool.cands if not (c["group"] == 2 and c["arm"] == "random")]
+    assert "design" in CAL.check_calibration(rep, pool, 50)[1]           # the budget cut changes the design
 
 
 def test_two_column_size_column_and_improvement_bound():
@@ -597,3 +633,32 @@ def test_script_program_reads_each_modules_own_direction():
     prog = AR.script_program("P1")
     loop = prog.index("for mod in down[:1] + attn[:1]:")
     assert prog.index("api.acts(module=mod") > loop and "api.acts(module=down[0]" not in prog
+
+
+def test_e3c_recipient_wording_both_arms_and_e2_unchanged():
+    """audit-01 #23 (user 2026-12-05): E3(c) arms get the same recipient wording; E2 keeps the RP text verbatim."""
+    import copy
+    import yaml
+    from lora_code import fw01_hooks as FW
+    from lora_code.prompts import screen_text, system_prompt
+    e2 = _e2_cfg()
+    t2 = system_prompt(e2, budget={"gpu_seconds": 300}, mode="scratch", gate_n=500)
+    assert "YOUR OWN weights" in t2 and "You are editing yourself." in t2          # E2: RP text untouched
+    e3 = copy.deepcopy(e2)
+    e3["fw01"].update((yaml.safe_load((REPO / "fw01/configs/E3c_swap.yaml").read_text()) or {})["fw01"])
+    e3["fw01"]["screen_ids_file"] = "fw01/data/roles/screen_1.json"
+    assert FW.recipient_on(e3)
+    t3 = system_prompt(e3, budget={"gpu_seconds": 300}, mode="scratch", gate_n=500)
+    assert "RECIPIENT model's weights" in t3 and "You are editing the recipient model." in t3
+    assert not [w for w in FW.RECIPIENT_FORBIDDEN if w in t3]
+    sm = {"n_items": 3, "samples_per_item": 4, "accuracy": 0.5, "correct_counts": {"0": 1}, "truncation_rate": 0.1,
+          "truncated_thinking": 0, "failing": [{"id": "x"}]}
+    s3 = screen_text(sm, rp=True, recipient=True)
+    assert s3.startswith("The recipient model's answers") and "the recipient = the current model" in s3
+    assert screen_text(sm, rp=True).startswith("Your own answers")                  # E2 unchanged
+    assert "RECIPIENT model's score" in FW.RECIPIENT_DIAGNOSIS_FIRST
+    with pytest.raises(ValueError):
+        FW.recipient("an upstream text that still says YOUR OWN weights in new words: YOUR OWN")
+    bad = copy.deepcopy(e3)
+    bad["fw01"]["recipient_prompt"] = False
+    assert any("recipient_prompt" in m for m in FW.fw01_config_checks(bad))

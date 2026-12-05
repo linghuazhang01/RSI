@@ -181,7 +181,7 @@ PAPER_RECIPE = (" A recipe from the model-editing literature: collect activation
                 "api.load_edit(name='best')['{key}']}}).")
 
 
-def screen_text(summary: dict | None, rp: bool = False) -> str:
+def screen_text(summary: dict | None, rp: bool = False, recipient: bool = False) -> str:
     """The per-step context block about the current model's own screen answers (2026-11-21): accuracy avg@n, the
     distribution of correct samples per item, truncation and a few failing items (screen_view.summary)."""
     sm = summary or {}
@@ -201,6 +201,9 @@ def screen_text(summary: dict | None, rp: bool = False) -> str:
     if rp:                                   # FW-01 RP interface: candidates are scored elsewhere
         from .fw01_hooks import RP_SCREEN_NEW, RP_SCREEN_OLD, must_replace
         out = must_replace(out, RP_SCREEN_OLD, RP_SCREEN_NEW)
+        if recipient:                        # E3(c): the recipient wording (fw01_hooks.recipient)
+            from .fw01_hooks import recipient as _recipient
+            out = _recipient(out)
     return out
 
 
@@ -312,8 +315,10 @@ def system_prompt(cfg: dict, *, budget: dict, mode: str = "scratch", gate_n: int
                                gpu_seconds=float(budget.get("gpu_seconds", 7200)), tools=tools, **text)
     out = _with_tool_protocol(out, cfg, mode=mode)
     if rp:
-        from .fw01_hooks import rp_system
+        from .fw01_hooks import recipient, recipient_on, rp_system
         out = rp_system(out)
+        if recipient_on(cfg):                # E3(c) editor swap: the same recipient wording for both arms
+            out = recipient(out)
     return out
 
 

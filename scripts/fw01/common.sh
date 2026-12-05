@@ -20,6 +20,12 @@ else
 fi
 NGPU=$(echo "$GPUS" | tr ',' '\n' | grep -c .)
 mkdir -p "$OUT/logs"
+# grader preflight (audit-02 #1): the interpreter that grades must import math_verify and pass the gold cases before
+# any server starts; FW01_SKIP_GRADER_CHECK=1 skips it (only for scripts that do not grade)
+if [ "${FW01_SKIP_GRADER_CHECK:-0}" != 1 ] && [ -z "${FW01_GRADER_CHECKED:-}" ]; then
+  "$PY" -I fw01/grader_check.py > "$OUT/logs/grader_check.json" 2>&1 || { echo "grader preflight failed: $OUT/logs/grader_check.json" >&2; cat "$OUT/logs/grader_check.json" >&2; exit 3; }
+  export FW01_GRADER_CHECKED=1
+fi
 [ -f "$OUT/gpu_hours.tsv" ] || printf "label\tseconds\tgpus\tgpu_hours\tfinished_utc\texit\tmock\n" > "$OUT/gpu_hours.tsv"
 
 # timed LABEL CMD ...: run CMD, append its wall time × GPUs to $OUT/gpu_hours.tsv (failed runs too; mock runs are

@@ -7,6 +7,6 @@ CR=()
 R=()
 [ -n "${RECORDED_TEST_ORIG:-}" ] && R=(--recorded-test-orig "$RECORDED_TEST_ORIG")
 [ -d "$OUT/e1" ] && { "$PY" -I fw01/analyze.py e1 --dir "$OUT/e1" --out "$OUT/results" ${R[@]+"${R[@]}"} || echo "[fw01] E1 analysis exit $? (see results/e1.json)"; }
-[ -d "$OUT/e2_score" ] && { "$PY" -I fw01/analyze.py e2 --score "$OUT/e2_score" --out "$OUT/results" || echo "[fw01] E2 analysis exit $?"; }
+[ -d "$OUT/e2_score" ] && { "$PY" -I fw01/analyze.py e2 --score "$OUT/e2_score" --out "$OUT/results" --n-boot "${FW01_N_BOOT:-2000}" || echo "[fw01] E2 analysis exit $?"; }
 "$PY" -I fw01/analyze.py table --out "$OUT/results"
 awk -F'\t' 'NR > 1 && $7 != 1 { s += $4 } END { printf "[fw01] GPU-h so far (mock rows excluded): %.1f (%s)\n", s, FILENAME }' "$OUT/gpu_hours.tsv"

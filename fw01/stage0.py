@@ -282,8 +282,11 @@ def null(dirs: list[Path], out: Path, reps: int, boot_reps: int, n_boot: int, de
         if r < boot_reps:
             pool.n_boot, pool.seed = n_boot, seed + r
             b = pool.bootstrap()
-            br = PL.decide_branch(b["W8_E0_strict64"], delta_D, b["W8_E0_strict64_bf"]["lo1"], [],
-                                  any_pass=_any_pass(pool))["branch"]
+            # rule v2 (audit-01): the bound part of Z (widest of three upper bounds), calibration taken as passed
+            # here, so P(Z | null) measures the bounds themselves
+            up = PL.conservative_upper(b["W8_E0_strict64"], [x["W8_strict64"] for x in pool.per_group()], n_boot)
+            br = PL.decide_branch(b["W8_E0_strict64"], delta_D, b["W8_E0_strict64_bf"]["lo1"], [], upper=up,
+                                  calib={"Z_ok": True}, any_pass=_any_pass(pool))["branch"]
             branches[br] = branches.get(br, 0) + 1
             fam = PL.three_arm_family(b)["family"]
             holm_any.append(int(any(v["reject"] for v in fam.values())))
@@ -368,13 +371,26 @@ EXPECTED = {"small_certain_positive": "R", "all_zero_over_selection": "Z", "one_
 # decision-rule cases on the bootstrap summaries directly (BF needs truncated samples the synthetic records lack):
 # (W8^64 one-sided bounds, winner BF lower bound, confirmations) -> expected branch (impl-00 round 1: R' outranks
 # "strict positive, BF fails" = Z; U when nothing resolves)
+# rule v2 (audit-01, user 2026-12-05): (W8 bounds, winner BF lower bound, confirmations, conservative upper bounds,
+# calibration) -> expected branch
+_C = [{"cid": "c", "strict_lo": 0.3, "bf_lo": 0.2}]
+_OK = {"Z_ok": True, "Z_max_rate": 0.04}
+
+
+def _up(nested, group=None, t=None):
+    group, t = (nested if group is None else group), (nested if t is None else t)
+    return {"nested_hi1": nested, "group_resample_hi1": group, "t_hi1": t, "max_hi1": max(nested, group, t)}
+
+
 RULE_CASES = {
-    "strict_pos_bf_fails": ({"lo1": 0.2, "hi1": 0.9}, -0.1, [], "Z"),
-    "strict_pos_bf_fails_right_tail": ({"lo1": 0.1, "hi1": 0.4}, -0.1,
-                                       [{"cid": "c", "strict_lo": 0.3, "bf_lo": 0.2}], "R'"),
-    "unresolved": ({"lo1": -0.3, "hi1": 0.8}, None, [], "U"),
-    "harmful": ({"lo1": -1.2, "hi1": -0.2}, None, [], "Z"),
-    "certain_positive_bf_ok": ({"lo1": 0.2, "hi1": 0.9}, 0.1, [], "R"),
+    "strict_pos_bf_fails": ({"lo1": 0.2, "hi1": 0.9}, -0.1, [], _up(0.9), _OK, "Z_bf_fail"),
+    "strict_pos_bf_fails_right_tail": ({"lo1": 0.1, "hi1": 0.4}, -0.1, _C, _up(0.4), _OK, "R'"),
+    "confirmed_wide_upper": ({"lo1": -0.3, "hi1": 0.9}, None, _C, _up(0.9), _OK, "R'"),   # v2: no longer U
+    "unresolved": ({"lo1": -0.3, "hi1": 0.8}, None, [], _up(0.8), _OK, "U"),
+    "harmful": ({"lo1": -1.2, "hi1": -0.2}, None, [], _up(-0.2), _OK, "Z"),
+    "small_but_uncalibrated": ({"lo1": -0.3, "hi1": 0.3}, None, [], _up(0.3), None, "U"),
+    "nested_small_groups_wide": ({"lo1": -0.3, "hi1": 0.3}, None, [], _up(0.3, 0.7), _OK, "U"),
+    "certain_positive_bf_ok": ({"lo1": 0.2, "hi1": 0.9}, 0.1, [], _up(0.9), _OK, "R"),
 }
 
 
@@ -409,16 +425,17 @@ def simulate(out: Path, seed: int = 0, delta_D: float = 0.5) -> dict:
     for kind, want in EXPECTED.items():
         pool, confirmed = constructed(kind, seed)
         b = pool.bootstrap()
-        d = PL.decide_branch(b["W8_E0_strict64"], delta_D, b["W8_E0_strict64_bf"]["lo1"], confirmed,
-                             any_pass=_any_pass(pool),
+        up = PL.conservative_upper(b["W8_E0_strict64"], [x["W8_strict64"] for x in pool.per_group()], pool.n_boot)
+        d = PL.decide_branch(b["W8_E0_strict64"], delta_D, b["W8_E0_strict64_bf"]["lo1"], confirmed, upper=up,
+                             calib=_OK, any_pass=_any_pass(pool),
                              over_selection_ub=pool.usability().get("E0", {}).get("over_selection_ub95"))
-        hits = PL.branch_conditions(b["W8_E0_strict64"], delta_D, b["W8_E0_strict64_bf"]["lo1"], confirmed)
+        hits = PL.branch_conditions(b["W8_E0_strict64"], delta_D, b["W8_E0_strict64_bf"]["lo1"], confirmed, up, _OK)
         res["inputs"][kind] = {"expected": want, "got": d["branch"], "decision": d, "conditions_met": hits,
                                "W8_strict64": b["W8_E0_strict64"]}
         ok = ok and d["branch"] == want
     res["rule_cases"] = {}
-    for kind, (w, bf, conf, want) in RULE_CASES.items():
-        d = PL.decide_branch(w, delta_D, bf, conf)
+    for kind, (w, bf, conf, up, cal, want) in RULE_CASES.items():
+        d = PL.decide_branch(w, delta_D, bf, conf, upper=up, calib=cal)
         res["rule_cases"][kind] = {"expected": want, "got": d["branch"], "decision": d}
         ok = ok and d["branch"] == want
     res["reselection"] = reselection_check(seed + 1)

@@ -40,6 +40,13 @@ def main():
         except Exception as e:  # noqa: BLE001
             print(f"import {mod:18s} FAILED: {type(e).__name__}: {e}")
             bad.append(f"import {mod}")
+    # math grader (audit-02 #1): import + gold cases with this interpreter
+    import subprocess
+    root = __import__("pathlib").Path(__file__).resolve().parents[2]
+    r = subprocess.run([sys.executable, "-I", str(root / "fw01" / "grader_check.py")], capture_output=True, text=True)
+    print("math grader:", (r.stdout or r.stderr).strip()[-400:])
+    if r.returncode != 0:
+        bad.append("math grader preflight (fw01/grader_check.py)")
     if a.model:
         from transformers import AutoConfig
         cfg = AutoConfig.from_pretrained(a.model)

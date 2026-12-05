@@ -9,4 +9,7 @@ accelerate
 datasets
 safetensors
 pyyaml
+# the math grader (eval/evallib/graders/basic.py; FW-01 grades on this interpreter; audit-02 #1)
+# antlr4_9_3 build: omegaconf / hydra-core (verl) pin antlr4-python3-runtime 4.9.3
+math-verify[antlr4_9_3]==0.9.0
 # llmcompressor: every released version conflicts with vllm 0.24.0 (compressed-tensors==0.17.0) + transformers 5.9.0; Paper A writes compressed-tensors checkpoints directly

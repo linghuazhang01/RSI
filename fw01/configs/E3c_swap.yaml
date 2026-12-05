@@ -21,3 +21,4 @@ fw01:
   editor_adapter_name: m_end
   editor_zero_like: true       # zero adapter with editor_adapter's modules / ranks
   editor_interleave: true
+  recipient_prompt: true     # both arms: the same recipient wording (audit-01 #23, user 2026-12-05)

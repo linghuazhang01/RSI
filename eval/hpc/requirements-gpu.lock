@@ -31,6 +31,7 @@ anthropic==2.10.0
 antlr4-python3-runtime==4.9.3
     # via
     #   hydra-core
+    #   latex2sympy2-extended
     #   omegaconf
 anyio==4.16.0
     # via
@@ -273,6 +274,8 @@ jsonschema-specifications==2025.9.1
     # via jsonschema
 lark==1.2.2
     # via vllm
+latex2sympy2-extended==1.11.0
+    # via math-verify
 lazy-importer==0.1.0
     # via importlib-metadata
 llguidance==1.7.6
@@ -291,6 +294,8 @@ markupsafe==3.0.4
     # via
     #   jinja2
     #   werkzeug
+math-verify==0.9.0
+    # via -r requirements-gpu.in
 mcp==2.3.0
     # via vllm
 mcp-types==2.3.0
@@ -735,7 +740,9 @@ starlette==1.10.0
 supervisor==4.3.0
     # via model-hosting-container-standards
 sympy==1.14.0
-    # via torch
+    # via
+    #   latex2sympy2-extended
+    #   torch
 tabulate==0.10.0
     # via
     #   flashinfer-python

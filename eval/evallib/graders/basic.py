@@ -16,8 +16,43 @@ def _mv():
     return _MV
 
 
+# The math grader (user decision 2026-12-05, audit-02 #4): math_verify's own extraction on the whole answer text
+# (its default LaTeX + expression extraction, boxed answers first), compared with math_verify.verify against the boxed
+# reference. No regex pre-extraction and no string fallback: the old pre-extraction cut "The answer is 0.5." to "0" and
+# fell back to the last number (audit-02, codex M12 / agy P-M5). The old grader stays as grade_math_legacy, only to
+# compare with records scored before the change (e.g. the pilot's server-recorded 16k test score).
+GRADER_VERSION = "math_verify-0.9.0 full-text parse (2026-12-05)"
+
+
+def _mv_timeouts():
+    """math_verify's timeouts use SIGALRM, which only works in the main thread; elsewhere it would turn a timeout
+    into a silent False, so off the main thread the timeouts are disabled (short answer texts)."""
+    import threading
+    return (5, 5) if threading.current_thread() is threading.main_thread() else (None, None)
+
+
+def grade_math(text: str, refs) -> tuple[float, str | None]:
+    """Return (score, parsed). refs: str or list[str] (OlympiadBench multi-answer -> all must match).
+    math_verify parses the whole answer text (the caller strips the thinking); empty extraction scores 0."""
+    parse, verify, *_ = _mv()
+    if not (text or "").strip():
+        return 0.0, None
+    refs = refs if isinstance(refs, list) else [refs]
+    gold_str = ", ".join(str(r) for r in refs)
+    pt, vt = _mv_timeouts()
+    try:
+        g = parse(f"\\boxed{{{gold_str}}}", parsing_timeout=pt)
+        p = parse(text, parsing_timeout=pt)
+        if not p:
+            return 0.0, None
+        ok = bool(g) and verify(g, p, timeout_seconds=vt)
+        return float(ok), str(p[-1]) if len(p) > 1 else str(p[0])
+    except Exception:  # noqa: BLE001 - a grader error is a wrong answer, never a crash of the run
+        return 0.0, None
+
+
 def extract_math_answer(text: str):
-    """Final answer string: last \\boxed{}; else 'answer is X'; else last number."""
+    """LEGACY pre-extraction (before 2026-12-05): last \\boxed{}; else 'answer is X'; else last number."""
     b = last_boxed(text)
     if b is not None:
         return b
@@ -28,8 +63,9 @@ def extract_math_answer(text: str):
     return nums[-1].replace(",", "").rstrip(".") if nums else None
 
 
-def grade_math(text: str, refs) -> tuple[float, str | None]:
-    """Return (score, parsed). refs: str or list[str] (OlympiadBench multi-answer -> all must match)."""
+def grade_math_legacy(text: str, refs) -> tuple[float, str | None]:
+    """The grader used before 2026-12-05 (regex pre-extraction + math_verify + string fallback). Only for comparisons
+    with records scored by it."""
     parse, verify, *_ = _mv()
     pred = extract_math_answer(text)
     if pred is None:

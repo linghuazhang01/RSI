@@ -37,6 +37,11 @@ READOUT_BF = (LD.K64, "bf", "all")      # BF-64k readout of the same winners (R 
 ARMS = ("E0", "script", "random")
 DIAG_ARMS = ("zero",)      # zero_like adapter through the LoRA path (A/A diagnostic, group 1): never in W / Y / Holm
 ALIGNED_BLOCK = 4          # samples per seed block; parent block 0 = j 0..3 = the candidates' samples
+# E2 decision rule version (audit-01, 2026-12-05; run_report 偏离设计 #19-#20). The calibration file
+# (fw01/calibrate.py) and the frozen confirm list carry it; analyze e2 refuses a mismatch.
+RULE_VERSION = "fw01-e2-rule-v2 (audit-01 2026-12-05): Z on the widest of three upper bounds + calibration; R' = confirmed"
+CALIB_MAX_ERR = 0.05       # the calibrated rule's error rate must not exceed the nominal 5% (user, 2026-12-05)
+T95 = {1: 6.314, 2: 2.920, 3: 2.353, 4: 2.132, 5: 2.015, 6: 1.943, 7: 1.895, 8: 1.860, 9: 1.833, 10: 1.812}
 
 
 def _parent_view(parent: dict, which: str) -> dict:
@@ -85,6 +90,19 @@ class Pool:
                     else:
                         rows.append((LD.matrix(c["items"], ids, cap, col) - pvec) * 100.0)
                 self.D[(name, b)] = np.array(rows, dtype=float)
+
+    @classmethod
+    def from_matrices(cls, cands: list, D: dict, sel_ids: list, eval_ids: list, n_boot: int = 2000,
+                      seed: int = 42) -> "Pool":
+        """A Pool on given per-item difference matrices D[(rule|readout, block)] (fw01/calibrate.py: synthetic data
+        through the same selection, bootstrap and decision code as the real analysis). No records, no parent."""
+        self = object.__new__(cls)
+        self.parent, self.cands, self.n_boot, self.seed = {}, list(cands), int(n_boot), int(seed)
+        self.sel_ids, self.eval_ids = list(sel_ids), list(eval_ids)
+        self.groups = sorted({c["group"] for c in self.cands})
+        self.blocks = {"sel": self.sel_ids, "eval": self.eval_ids}
+        self.D = D
+        return self
 
     # ------------------------------------------------------------ indices
     def idx(self, group: int, arm: str) -> list[int]:
@@ -540,63 +558,117 @@ def holm(pvals: dict, alpha: float = 0.05) -> dict:
     return out
 
 
-def three_arm_family(boot: dict, alpha: float = 0.05) -> dict:
+def three_arm_family(boot: dict, alpha: float = 0.05, calib: dict | None = None) -> dict:
     """The pre-registered three-arm family (02 E2): W_4^64(E_0) − W_4^64(script) and − W_4^64(random), Holm over the 2
-    two-sided bootstrap p-values; Y's two differences are secondary readings (reported, not in the family)."""
+    two-sided bootstrap p-values; Y's two differences are secondary readings (reported, not in the family).
+    status (audit-01 #1, user 2026-12-05): a Holm rejection is "confirmed" only when the calibration simulation found
+    the family's null rejection rate <= CALIB_MAX_ERR for this design (calib["holm_ok"]); otherwise every difference
+    is "exploratory" (point estimate and interval reported, no confirmed difference)."""
     fam = {k: boot[k]["p_two"] for k in ("E0_minus_script_W4", "E0_minus_random_W4") if k in boot}
-    return {"family": holm(fam, alpha), "secondary": {k: boot[k] for k in ("E0_minus_script_Y", "E0_minus_random_Y")
-                                                      if k in boot}}
+    h = holm(fam, alpha)
+    ok = bool(calib and calib.get("holm_ok"))
+    for k, v in h.items():
+        v["status"] = ("confirmed" if v["reject"] else "not rejected") if ok else "exploratory"
+    return {"family": h, "calibrated": ok,
+            "calibration_note": None if ok else "no passing calibration for this design: the three-arm differences "
+                                                "are exploratory (no confirmed difference)",
+            "secondary": {k: boot[k] for k in ("E0_minus_script_Y", "E0_minus_random_Y") if k in boot}}
 
 
-# ---------------------------------------------------------------- branches (02 E2 决策规则)
-def branch_conditions(W64: dict, delta_D: float, winner_bf_lo1: float | None, confirmed: list[dict]) -> list[str]:
+def conservative_upper(W64: dict, per_group_w8, n_boot: int, seed: int = 11) -> dict:
+    """The three one-sided 95% upper bounds of W_8^64 (points) and their maximum (audit-01 #1, user 2026-12-05):
+    nested = the nested bootstrap's 95% quantile (W64["hi1"]); group_resample = the 95% quantile of the mean of the 6
+    per-group W_8 resampled with replacement; t = mean + t_{0.95, G-1} · sd / sqrt(G) over the per-group W_8.
+    Fewer than 2 groups: the group bounds are +inf (no Z)."""
+    pg = np.asarray(list(per_group_w8), dtype=float)
+    pg = pg[~np.isnan(pg)]
+    out = {"nested_hi1": float(W64["hi1"])}
+    G = int(pg.size)
+    if G >= 2:
+        rng = np.random.default_rng(seed)
+        gb = pg[rng.integers(0, G, (int(n_boot), G))].mean(axis=1)
+        out["group_resample_hi1"] = float(np.quantile(gb, 0.95))
+        out["t_hi1"] = float(pg.mean() + T95.get(G - 1, 1.645) * pg.std(ddof=1) / math.sqrt(G))
+    else:
+        out["group_resample_hi1"] = out["t_hi1"] = float("inf")
+    out["n_groups"] = G
+    out["max_hi1"] = max(out["nested_hi1"], out["group_resample_hi1"], out["t_hi1"])
+    return out
+
+
+# ---------------------------------------------------------------- branches (02 E2 决策规则; rule v2, audit-01)
+def _conf_ok(confirmed: list[dict]) -> list[dict]:
+    return [c for c in confirmed if c.get("strict_lo", -1) > 0 and c.get("bf_lo", -1) > 0]
+
+
+def branch_conditions(W64: dict, delta_D: float, winner_bf_lo1: float | None, confirmed: list[dict],
+                      upper: dict | None = None, calib: dict | None = None) -> list[str]:
     """The raw conditions of each branch, before priority (several can hold at once; decide_branch takes the first)."""
-    lo1, hi1 = W64["lo1"], W64["hi1"]
-    conf_ok = [c for c in confirmed if c.get("strict_lo", -1) > 0 and c.get("bf_lo", -1) > 0]
+    lo1 = W64["lo1"]
+    hi = (upper or {}).get("max_hi1", float("inf"))
+    conf_ok = _conf_ok(confirmed)
     bf_ok = winner_bf_lo1 is not None and winner_bf_lo1 > 0
     out = []
     if lo1 > 0 and bf_ok:
         out.append("R")
-    if hi1 < delta_D and conf_ok:
+    if conf_ok:
         out.append("R'")
-    if (hi1 < delta_D and not conf_ok) or (lo1 > 0 and not bf_ok):
-        out.append("Z")
+    if lo1 > 0 and not bf_ok:
+        out.append("Z_bf_fail")
+    if hi < delta_D and not conf_ok:
+        out.append("Z" if (calib and calib.get("Z_ok")) else "Z_bounds_only_uncalibrated")
     return out
 
 
 def decide_branch(W64: dict, delta_D: float, winner_bf_lo1: float | None, confirmed: list[dict], *,
-                  any_pass: bool = True, over_selection_ub: float | None = None) -> dict:
-    """Pre-registered branches, first satisfied in priority order R > R' > Z > U (02 E2 L119-123; codex, claude).
+                  upper: dict | None = None, calib: dict | None = None, any_pass: bool = True,
+                  over_selection_ub: float | None = None) -> dict:
+    """Pre-registered branches, first satisfied in the order R > R' > Z_bf_fail > Z > U (02 E2 L119-123, amended by
+    rule v2 before any E2 reading: audit-01 #1 / #7 / #31, user 2026-12-05; run_report 偏离设计 #19-#20).
     W64 = bootstrap()["W8_E0_strict64"] (points); winner_bf_lo1 = one-sided 95% lower bound of the W_8^64 policy read
-    out in the BF-64k column (points; None = not measured); confirmed = P_dev B_max confirmations that passed the
-    confirmation-set Holm [{cid, strict_lo, bf_lo}].
-    "strict positive, BF fails" is Z (reported apart, 02 L120) only when R' does not hold: R' outranks Z, so it is
-    checked first (impl-00 round 1, codex #1 / claude M9). any_pass = False: in the point estimate no usable E_0
-    candidate passed selection in either fold (item resampling can still make some draws non-zero, so the interval
-    need not be degenerate); the branch is still decided by the bounds, and when it is Z it is flagged and the
-    over-selection upper bound is reported instead of reading the interval as equivalence (02 L124; impl-00 round 2,
-    codex MINOR-2)."""
-    lo1, hi1 = W64["lo1"], W64["hi1"]
-    conf_ok = [c for c in confirmed if c.get("strict_lo", -1) > 0 and c.get("bf_lo", -1) > 0]
+    out in the BF-64k column (None = not measured); confirmed = P_dev B_max confirmations that passed the
+    confirmation-set Holm [{cid, strict_lo, bf_lo}]; upper = conservative_upper(...); calib = the calibration file
+    (fw01/calibrate.py) checked against this design, None when missing or not matching.
+    - R: nested lower bound > 0 and the winners pass BF-64k (unchanged; the lower bound is conservative).
+    - R': not R and at least one confirmed candidate (v2: no longer also needs the upper bound < δ_D, which made the
+      rule non-monotone); mean_small says whether the widest upper bound is < δ_D ("mean small" is written only then).
+    - Z_bf_fail: strict lower bound > 0 but BF-64k does not agree (acts as Z, never written as "gain < δ_D").
+    - Z: the WIDEST of the three upper bounds < δ_D, nothing confirmed, AND the calibration shows the rule's false-Z
+      rate <= CALIB_MAX_ERR; without that calibration the same bounds give U (flag Z_not_calibrated).
+    - U: the rest. any_pass = False is flagged on Z (the over-selection upper bound is reported, 02 L124)."""
+    lo1 = W64["lo1"]
+    up = upper or {"nested_hi1": W64["hi1"], "max_hi1": float("inf")}
+    hi = up["max_hi1"]
+    conf_ok = _conf_ok(confirmed)
     bf_ok = winner_bf_lo1 is not None and winner_bf_lo1 > 0
     if lo1 > 0 and bf_ok:
         return {"branch": "R", "why": f"W8^64 one-sided lower bound {lo1:+.3f} > 0 and the winners pass BF-64k "
                                       f"(lower bound {winner_bf_lo1:+.3f})"}
-    if hi1 < delta_D and conf_ok:
-        d = {"branch": "R'", "why": f"W8^64 upper bound {hi1:+.3f} < δ_D {delta_D} and {len(conf_ok)} confirmed",
-             "confirmed": [c["cid"] for c in conf_ok]}
+    if conf_ok:
+        d = {"branch": "R'", "confirmed": [c["cid"] for c in conf_ok], "mean_small": bool(hi < delta_D),
+             "why": f"{len(conf_ok)} candidate(s) confirmed on P_dev (strict and BF-64k lower bounds > 0); widest W8^64 "
+                    f"upper bound {hi:+.3f} " + ("< δ_D: mean small" if hi < delta_D else ">= δ_D: mean not shown small")}
         if lo1 > 0:
             d["flag"] = "strict_positive_bf_fails"
         return d
     if lo1 > 0:
-        return {"branch": "Z", "flag": "strict_positive_bf_fails",
-                "why": f"W8^64 lower bound {lo1:+.3f} > 0 but BF-64k does not agree: not an improvement (reported apart)"}
-    if hi1 < delta_D:
-        d = {"branch": "Z", "why": f"W8^64 upper bound {hi1:+.3f} < δ_D {delta_D}; nothing confirmed"
-             + ("; harmful (upper bound < 0)" if hi1 < 0 else "")}
+        return {"branch": "Z_bf_fail", "acts_as": "Z",
+                "why": f"W8^64 lower bound {lo1:+.3f} > 0 but BF-64k does not agree: not an improvement; acts as Z, "
+                       f"never read as 'selectable gain < δ_D'"}
+    if hi < delta_D:
+        if not (calib and calib.get("Z_ok")):
+            return {"branch": "U", "flag": "Z_not_calibrated", "upper": up,
+                    "why": f"widest W8^64 upper bound {hi:+.3f} < δ_D {delta_D}, but no passing calibration of the Z "
+                           f"rule for this design: reported as U (point estimate and exploratory interval)"}
+        d = {"branch": "Z", "upper": up,
+             "why": f"widest W8^64 upper bound {hi:+.3f} < δ_D {delta_D} (nested {up['nested_hi1']:+.3f}, groups "
+                    f"{up.get('group_resample_hi1', float('nan')):+.3f}, t {up.get('t_hi1', float('nan')):+.3f}); "
+                    f"calibrated false-Z rate {calib.get('Z_max_rate')}; nothing confirmed"
+                    + ("; harmful (upper bound < 0)" if hi < 0 else "")}
         if not any_pass:
             d.update(flag="no_candidate_passed_selection", over_selection_ub95=over_selection_ub,
                      why=d["why"] + "; no candidate passed selection in the point estimate: the interval is not "
                                     "read as equivalence, the over-selection upper bound is reported")
         return d
-    return {"branch": "U", "why": f"W8^64 one-sided bounds [{lo1:+.3f}, {hi1:+.3f}] resolve no branch"}
+    return {"branch": "U", "upper": up,
+            "why": f"W8^64 lower bound {lo1:+.3f}, widest upper bound {hi:+.3f}: no branch resolved"}

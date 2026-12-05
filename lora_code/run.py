@@ -957,7 +957,9 @@ class Run:
         policy, tools = editor_mock_policy(policy, cfg), editor_chat_tools(ws, cfg, past=past)
         ekw = editor_kwargs(cfg, server_args=main_server_args(cfg))
 
-        diag_kw = {"diagnosis_first": FW.DIAGNOSIS_FIRST, "diagnosis_done": FW.DIAGNOSIS_DONE} if rp else {}
+        rcp = rp and FW.recipient_on(cfg)     # E3(c): the same recipient wording for both arms (audit-01 #23)
+        diag_kw = ({"diagnosis_first": FW.RECIPIENT_DIAGNOSIS_FIRST if rcp else FW.DIAGNOSIS_FIRST,
+                    "diagnosis_done": FW.DIAGNOSIS_DONE} if rp else {})
 
         def editor_factory(th):
             return Editor(ev.endpoints[th % len(ev.endpoints)], editor(th) if callable(editor) else editor,
@@ -1003,7 +1005,7 @@ class Run:
             # context, the details through api.screen_results / screen_output / acts(source='own')
             sd = self.reference_screen(gd, ev)
             ws.screen = sd
-            ctx.screen_text = screen_text(sd["summary"], rp=rp)
+            ctx.screen_text = screen_text(sd["summary"], rp=rp, recipient=rcp)
         from lora_code.fw01_hooks import sessions_only as _fw01_sessions_only
         return inner_search(rc, g, editor_factory=editor_factory, render_context=ctx, build_fn=build, screen_fn=screen,
                             threads=ss["threads"], steps=ss["steps"], max_candidates=ss["max_candidates"],

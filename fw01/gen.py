@@ -63,6 +63,32 @@ def grade(text: str | None, reference) -> int:
     return int(s >= 1.0)
 
 
+def grade_legacy(text: str | None, reference) -> int:
+    """The grader used before 2026-12-05 (evallib.graders.basic.grade_math_legacy), stored in s["legacy"] only to
+    compare with records it scored (E1 A-1: the pilot's server-recorded 16k test score)."""
+    from evallib.common import strip_thinking
+    from evallib.graders.basic import grade_math_legacy
+    s, _ = grade_math_legacy(strip_thinking(text or ""), reference)
+    return int(s >= 1.0)
+
+
+def grader_version() -> str:
+    """Grader identity for the job lock (audit-02 #16 / M17): the rule name, the source hash of the grading code
+    (evallib/graders/basic.py + evallib/common.py) and the versions of the parsing stack."""
+    import hashlib
+    import importlib.metadata as md
+    from evallib.graders.basic import GRADER_VERSION
+    ev = Path(__file__).resolve().parents[1] / "eval" / "evallib"
+    h = hashlib.sha256(b"".join((ev / f).read_bytes() for f in ("graders/basic.py", "common.py"))).hexdigest()[:12]
+    vers = []
+    for pkg in ("math-verify", "latex2sympy2_extended", "antlr4-python3-runtime", "sympy"):
+        try:
+            vers.append(f"{pkg}={md.version(pkg)}")
+        except md.PackageNotFoundError:
+            vers.append(f"{pkg}=missing")
+    return f"{GRADER_VERSION}; src {h}; " + " ".join(vers)
+
+
 def grade_answer_only(text: str | None, reference) -> int:
     """Grade text that is answer text already, without strip_thinking (kept for callers that need it; the cut answer
     region and the BF continuation use grade(), impl-00 round 1 agy MAJOR-3: a second <think> opened after </think>
@@ -226,7 +252,8 @@ class Job:
         # Round 2 (codex): the identity carries the weights' fingerprint (model_fingerprint / adapter digest), the
         # items (prompt text and reference: the template version), and the BF protocol
         from fw01 import ladder as LD
-        self.lock_info = {"model": self.model, "tok_model": self.tok_model, "cap": self.cap, "seed": self.seed,
+        self.lock_info = {"grader": grader_version(),      # audit-02 #16: the scorer is part of the identity
+                          "model": self.model, "tok_model": self.tok_model, "cap": self.cap, "seed": self.seed,
                           "seed_stride": SEED_STRIDE, "decoding": self.dec, "orig_caps": self.orig_caps,
                           "dataset": spec.get("dataset"), "pool": spec.get("pool", "pool"),
                           "mock": bool(spec.get("mock")), "identity": spec.get("identity"),
@@ -394,24 +421,29 @@ async def gen_block(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, bloc
             answer, s["parser_misroute"] = reasoning, True
             dec = await Tok.text(client, ep, job.tok_model, ids)
             s["misroute_text_matches_ids"] = dec.strip() == reasoning.strip()
+        s["legacy"] = {"orig": {}}       # the pre-2026-12-05 grader on the same texts (A-1 reproduction only)
         if fin == "stop":
             s["correct"] = grade(answer, it["reference"])
+            s["legacy"]["correct"] = grade_legacy(answer, it["reference"])
             s["empty"] = not answer.strip()             # stopped with no answer text (parser / format problem)
         for c in job.orig_caps:
             if (fin == "stop" and n_tok <= c) or te is None or te > c:
                 continue                       # finished within c (graded in full) or thinking still open (= 0)
             if te >= c:                        # closed exactly at the cap: an empty answer region (claude r2 N4)
                 s["orig"][str(c)] = 0
+                s["legacy"]["orig"][str(c)] = 0
                 continue
             # the original scorer grades the answer text after </think>; decode exactly that region (impl-00 #4)
             text = await Tok.text(client, ep, job.tok_model, ids[te:c])
             s["orig"][str(c)] = grade(text, it["reference"])
+            s["legacy"]["orig"][str(c)] = grade_legacy(text, it["reference"])
         if fin == "length":
             # what the original 16k scorer gives this sample from the server's own split (eval/rsicore/evaluate.py
             # _normalise: cut while thinking -> 0 when there is no reasoning and no </think> in the output; else the
             # graded content). Every native length sample, closed or not (impl-00 round 2, codex #5)
             cut_thinking = thinking and not reasoning and "</think>" not in content
             s["orig_server"] = 0 if cut_thinking else grade(answer, it["reference"])
+            s["legacy"]["orig_server"] = 0 if cut_thinking else grade_legacy(answer, it["reference"])
             s["orig_server_closed"] = te is not None
         if not thinking:
             s["think_tag"] = find_sub(ids, close) is not None    # thinking off must never emit </think> (smoke)

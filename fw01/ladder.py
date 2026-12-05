@@ -88,7 +88,16 @@ def state(s: dict, cap: int) -> str:
     return "correct" if s.get("correct") else "wrong"
 
 
-SCORERS = {"orig": orig, "strict": strict}
+def orig_legacy(s: dict, cap: int) -> float:
+    """Column (i) graded by the pre-2026-12-05 grader (fw01.gen s["legacy"]): only for the A-1 comparison with a
+    record that grader produced. Samples without legacy grades (older records) fall back to column (i)."""
+    lg = s.get("legacy")
+    if not isinstance(lg, dict):
+        return orig(s, cap)
+    return orig(dict(s, correct=lg.get("correct", s.get("correct")), orig=lg.get("orig") or {}), cap)
+
+
+SCORERS = {"orig": orig, "strict": strict, "orig_legacy": orig_legacy}
 
 
 def item_score(samples: list[dict], cap: int, col: str = "strict", **kw) -> float:

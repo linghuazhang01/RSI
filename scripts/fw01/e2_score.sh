@@ -31,5 +31,16 @@ if [ ${#RUNS[@]} -lt 6 ]; then
 fi
 # null pseudo-candidates from the E2 parent (per rep and item: 2 random blocks parent, the other 2 pseudo-candidates; 0 GPU)
 "$PY" -I fw01/stage0.py null --records "$OUT/e2_score/gen/parent" --out "$OUT/e0/null_e2" | tee "$OUT/logs/e0_null_e2.log"
-"$PY" -I fw01/analyze.py e2 --score "$OUT/e2_score" --out "$OUT/results" | tee "$OUT/logs/e2_analyze.log"
+# decision rule v2 (audit-01, 2026-12-05): calibrate the Z rule and the three-arm Holm family on this pool's design
+# BEFORE the first analysis (CPU only; reads candidates.json and the parent's own accuracy, no candidate score).
+# Without a matching calibration analyze e2 does not allow Z and reports the three-arm differences as exploratory.
+CAL_REPS="${FW01_CAL_REPS:-400}"
+[ "${FW01_MOCK:-0}" = 1 ] && CAL_REPS="${FW01_CAL_REPS:-3}"      # laptop mock: wiring only, not a calibration
+if [ ! -f "$OUT/results/calibration.json" ]; then
+  mkdir -p "$OUT/results"
+  "$PY" -I fw01/calibrate.py --score "$OUT/e2_score" --out "$OUT/results/calibration.json" \
+    --workers "${FW01_CAL_WORKERS:-32}" --reps "$CAL_REPS" --n-boot "${FW01_N_BOOT:-2000}" \
+    | tee "$OUT/logs/e2_calibrate.log"
+fi
+"$PY" -I fw01/analyze.py e2 --score "$OUT/e2_score" --out "$OUT/results" --n-boot "${FW01_N_BOOT:-2000}" | tee "$OUT/logs/e2_analyze.log"
 echo "[fw01] confirm list frozen in $OUT/e2_score/confirm_list.json; if it is not empty: bash scripts/fw01/e2_confirm.sh"

@@ -26,6 +26,7 @@ for p in (REPO, REPO / "eval"):
         sys.path.insert(0, str(p))
 
 from fw01 import ladder as LD  # noqa: E402
+from fw01 import calibrate as CAL  # noqa: E402
 from fw01 import pool as PL  # noqa: E402
 from fw01 import splits as S  # noqa: E402
 
@@ -466,10 +467,14 @@ def e1(d: Path, out: Path, recorded_test_orig: float | None, n_boot: int) -> dic
     # width of the A/A 95% CI of two independent reads (impl-00 round 1, codex #10 / claude M2)
     tids = [i for i in test if i in m0 and i in m0b]
     if tids:
-        ours = float(LD.matrix(m0, tids, K16, "orig").mean() * 100)
+        # the server record was scored by the pre-2026-12-05 grader: compare with the same grader (orig_legacy);
+        # the math_verify reading is reported next to it (user decision 2026-12-05, audit-02 #4)
+        ours = float(LD.matrix(m0, tids, K16, "orig_legacy").mean() * 100)
         aa = pts(LD.ci(LD.matrix(m0b, tids, K16, "orig") - LD.matrix(m0, tids, K16, "orig"), 0.95, n_boot))
         half = (aa["hi"] - aa["lo"]) / 2
-        r = {"ours_orig16_test": ours, "aa_ci95": [aa["lo"], aa["hi"]], "band": [-half, half],
+        r = {"ours_orig16_test": ours, "grader": "legacy (as the record)",
+             "ours_orig16_test_math_verify": float(LD.matrix(m0, tids, K16, "orig").mean() * 100),
+             "aa_ci95": [aa["lo"], aa["hi"]], "band": [-half, half],
              "recorded": recorded_test_orig}
         if recorded_test_orig is not None:
             diff = ours - recorded_test_orig
@@ -719,11 +724,18 @@ TC_RULES = {"W8_E0_strict64": (("strict64",), BOTH), "W8_E0_strict64_fold_sel": 
             "Y_E0": (("strict64",), SEL), "Ycf_E0": (("strict64",), BOTH)}
 
 
-def e2(score: Path, out: Path, n_boot: int) -> dict:
+def e2(score: Path, out: Path, n_boot: int, calibration: Path | None = None) -> dict:
     pool, cj = load_pool(score, n_boot)
+    # decision rule v2 (audit-01, user 2026-12-05): the calibration (fw01/calibrate.py, 0 GPU, run before this first
+    # analysis) must match this pool and rule; without it Z is not allowed and the three-arm family is exploratory
+    cpath = Path(calibration) if calibration else Path(out) / "calibration.json"
+    cal, cal_why = CAL.check_calibration(json.loads(cpath.read_text()) if cpath.exists() else None, pool, n_boot)
     means = pool._means()
     rep = {"score_dir": str(score), "n_candidates": len(pool.cands), "groups": pool.groups,
-           "deltas": {"C": DELTA_C, "B": DELTA_B, "D": DELTA_D, "V_tol": V_TOL}}
+           "deltas": {"C": DELTA_C, "B": DELTA_B, "D": DELTA_D, "V_tol": V_TOL}, "rule_version": PL.RULE_VERSION,
+           "calibration": {"path": str(cpath), "used": cal is not None, "why_not": cal_why,
+                           **({k: cal.get(k) for k in ("Z_ok", "Z_max_rate", "holm_ok", "holm_max_fwer", "reps",
+                                                        "theta", "limitations")} if cal else {})}}
     rep["point"] = pool.stats(means)
     boot = pool.bootstrap()
     rep["bootstrap"] = boot
@@ -765,8 +777,10 @@ def e2(score: Path, out: Path, n_boot: int) -> dict:
         rep["degenerate_intervals"][k] = why
         rep["two_column"][k] = why + "; not read as equivalence (see usability over_selection_ub95)"
     rep["zero_like_diagnostic"] = pool.zero_check()
-    rep["three_arm_family"] = PL.three_arm_family(boot)
+    rep["three_arm_family"] = PL.three_arm_family(boot, calib=cal)
     rep["per_group"] = pool.per_group()
+    rep["W8_upper_bounds"] = PL.conservative_upper(boot["W8_E0_strict64"],
+                                                   [r["W8_strict64"] for r in rep["per_group"]], n_boot)
     rep["usability"] = pool.usability()
     rep["false_promotion"] = {a: pool.false_promotion(a) for a in PL.ARMS}
     rep["reliability"] = pool.reliability()
@@ -810,9 +824,13 @@ def e2(score: Path, out: Path, n_boot: int) -> dict:
         if frozen.get("pool_digest") != dig:     # the list belongs to the data it was frozen on (codex MAJOR-6)
             raise SystemExit(f"{fz}: frozen on a different candidate pool (digest {frozen.get('pool_digest')} vs "
                              f"{dig}); the scores changed after freezing. Investigate; never re-freeze silently")
+        # the readings that decide are frozen with the list (audit-01 #30): same rule version and n_boot
+        if frozen.get("rule_version") != PL.RULE_VERSION or int(frozen.get("n_boot", -1)) != int(n_boot):
+            raise SystemExit(f"{fz}: frozen with rule {frozen.get('rule_version')!r}, n_boot {frozen.get('n_boot')}; "
+                             f"this analysis uses {PL.RULE_VERSION!r}, n_boot {n_boot}. Rerun with the frozen settings")
     else:
         frozen = {"confirm_list": pool.confirm_list(3), "frozen_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%S"),
-                  "n_boot": n_boot, "pool_digest": dig,
+                  "n_boot": n_boot, "pool_digest": dig, "rule_version": PL.RULE_VERSION,
                   "rule": "E_0, Δ_eval strict-64k 95% lower bound > 0, at most 3, by lower bound"}
         fz.write_text(json.dumps(frozen, indent=1, default=_np))
     rep["confirm_list"] = frozen["confirm_list"]
@@ -824,12 +842,13 @@ def e2(score: Path, out: Path, n_boot: int) -> dict:
     left = [c["cid"] for c in rep["confirm_list"]] if conf is None else [r["cid"] for r in conf if not r.get("scored")]
     pending = bool(rep["confirm_list"]) and bool(left)
     d = PL.decide_branch(boot["W8_E0_strict64"], DELTA_D, boot["W8_E0_strict64_bf"]["lo1"], conf or [],
-                         any_pass=any_pass,
+                         upper=rep["W8_upper_bounds"], calib=cal, any_pass=any_pass,
                          over_selection_ub=(rep["usability"].get("E0") or {}).get("over_selection_ub95"))
     rep["branch_conditions"] = PL.branch_conditions(boot["W8_E0_strict64"], DELTA_D, boot["W8_E0_strict64_bf"]["lo1"],
-                                                    conf or [])
+                                                    conf or [], rep["W8_upper_bounds"], cal)
     if pending and d["branch"] != "R":
-        # R' vs Z vs U is not decided before the frozen list is re-scored (impl-00 round 1, agy MAJOR-2)
+        # R' vs Z vs U is not decided before the frozen list is re-scored (impl-00 round 1, agy MAJOR-2; rule v2:
+        # R' needs only a confirmed candidate, so any non-R branch can still become R')
         d = dict(d, branch="PENDING_CONFIRM", provisional_without_confirmation=d["branch"],
                  pending_confirmation=left,
                  why="the frozen confirm_list is not fully re-scored: run scripts/fw01/e2_confirm.sh and analyze "
@@ -841,7 +860,8 @@ def e2(score: Path, out: Path, n_boot: int) -> dict:
     write(out, "e2.json", rep)
     print(json.dumps({"W8_E0_strict64": {k: boot["W8_E0_strict64"][k] for k in ("est", "lo1", "hi1")},
                       "branch": d, "confirm_list": rep["confirm_list"],
-                      "three_arm": {k: v["reject"] for k, v in rep["three_arm_family"]["family"].items()}},
+                      "W8_upper_bounds": rep["W8_upper_bounds"], "calibration_used": cal is not None,
+                      "three_arm": {k: v["status"] for k, v in rep["three_arm_family"]["family"].items()}},
                      indent=1, default=_np))
     return rep
 
@@ -958,7 +978,10 @@ def table(out: Path) -> Path:
             lines.append(f"| {a} | {x['n']} | {x['usable']} | {x['V']:.2f} | {x['over_selection']} | "
                          f"{x['over_selection_ub95']} | results/e2.json usability.{a} |")
         lines += ["", f"- 分支：**{e2r['branch']['branch']}**（{e2r['branch']['why']}；results/e2.json branch）",
-                  f"- 三臂 Holm：{json.dumps({k: v['reject'] for k, v in e2r['three_arm_family']['family'].items()})}",
+                  f"- 三臂 Holm（status：confirmed / not rejected / exploratory）："
+                  f"{json.dumps({k: v.get('status', v['reject']) for k, v in e2r['three_arm_family']['family'].items()})}",
+                  f"- W8^64 三个上界与最大值：{json.dumps(e2r.get('W8_upper_bounds'), default=_np)}；"
+                  f"校准：{json.dumps(e2r.get('calibration'), ensure_ascii=False, default=_np)[:400]}",
                   f"- 待确认：{e2r['branch'].get('pending_confirmation')}", ""]
     p = out / "results_iter00.md"
     p.write_text("\n".join(lines) + "\n")
@@ -981,6 +1004,7 @@ def main(argv=None):
     s.add_argument("--score", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--n-boot", type=int, default=2000)
+    s.add_argument("--calibration", help="fw01/calibrate.py output (default OUT/calibration.json)")
     s = sub.add_parser("table")
     s.add_argument("--out", required=True)
     s = sub.add_parser("e3c-pick")
@@ -1006,7 +1030,7 @@ def main(argv=None):
                   "(results/e1.json reproduction); stop and check before E2", file=sys.stderr)
             return 4
     elif a.cmd == "e2":
-        e2(Path(a.score), Path(a.out), a.n_boot)
+        e2(Path(a.score), Path(a.out), a.n_boot, Path(a.calibration) if a.calibration else None)
     else:
         table(Path(a.out))
     return 0

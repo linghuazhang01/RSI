@@ -7,4 +7,4 @@ source "$(dirname "$0")/common.sh"
 roles
 timed e2_confirm "$PY" -I fw01/score.py confirm --out "$OUT/e2_score" --gpus "$GPUS" --model "$MODEL" \
   ${MFLAG[@]+"${MFLAG[@]}"} 2>&1 | tee "$OUT/logs/e2_confirm.log"
-"$PY" -I fw01/analyze.py e2 --score "$OUT/e2_score" --out "$OUT/results" | tee "$OUT/logs/e2_analyze_confirm.log"
+"$PY" -I fw01/analyze.py e2 --score "$OUT/e2_score" --out "$OUT/results" --n-boot "${FW01_N_BOOT:-2000}" | tee "$OUT/logs/e2_analyze_confirm.log"
