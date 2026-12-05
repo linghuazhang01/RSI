@@ -11,9 +11,10 @@ Vector references (for rank1 / from_direction): "S3.u0", "S3.v1", "A2.in_mean", 
 
 Budgets (RSI_LOOP_DESIGN §3.3): `gpu_seconds` for acts / train_loss (measured on gpu1; estimated in mock). There is
 no evaluate tool (2026-11-23): every returned candidate gets one gate evaluation in run.py, outside the programs.
-All accounting is done by the workspace's rsicore.sandbox.ToolAPI (`ws.api`, created with the workspace):
-GPU tools = cost {"gpu_seconds": 0} (refused once exhausted) + cost_fn (measured seconds, capped at what
-was left before the call so a successful call keeps its result; the uncapped total is ws.gpu_measured).
+GPU accounting (audit-02 #10) is done by the workspace itself (Workspace._gpu): each GPU call reserves what its ledger
+has left before it runs and is charged min(measured, reservation) in `finally`, failures included; ledgers = the
+generation's shared ws.api.budget / ws.api.spent, or in an isolated run (fw01.sessions_only) one build budget per
+session, plus each session's exploration budget; the uncapped total of program calls is ws.gpu_measured.
 Workspace.evaluate_lora scores a LoRA directly (the raw LoRA's points; never charged).
 Data access: acts / train_example only accept the fixed training set's `train` ids (TrainData).
 The editor never trains and never computes gradients (2026-11-20: no sgd / grad / from_grad tools in any
@@ -24,8 +25,8 @@ kind "weights"; programs return {"edit": handle}; per-module cap ||W'-W||_F/||W|
 Unregistered tools are refused by the ToolAPI.
 tensor_compute (2026-11-21, every mode and the exploration api; tools.tensor_compute: false removes it and `tensors`):
 CPU torch code in a fresh sandbox (rsicore.sandbox.run_program, no tools) on fp32 copies of up to
-tensor_compute.max_tensors CURRENT model tensors (any language-model tensor, WeightStore.tensor_names(); the child
-reads the shard files itself). Outputs: `result` (JSON, cut to result_chars), `vectors` (handle T<n>, refs
+tensor_compute.max_tensors CURRENT model tensors (any language-model tensor, WeightStore.tensor_names(); audit-02 #11:
+the parent writes exactly these tensors to the call's in.safetensors, the child gets no read access to shards). Outputs: `result` (JSON, cut to result_chars), `vectors` (handle T<n>, refs
 "T<n>.<name>"), `lora` (handle L<n>, linear modules, rank <= lora.rank_cap) and, in mode=weights, `writes` (dense
 "delta" ops on a new W handle; caps change_errors / no uniform rescale, never embed_tokens / final norm / lm_head).
 It runs WITHOUT the workspace lock (only resolving inputs / registering outputs take it), under a process-wide
@@ -57,31 +58,47 @@ TOOL_DOCS = {
     "train_ids": "train_ids(n=None) -> ids of the fixed training set (the same items every generation; the only items activation tools accept)",
     "train_example": "train_example(id) -> {prompt, target} of one train item (truncated)",
     "svd": "svd(module, k=8) -> {handle, S, shape}: top-k singular triplets of the CURRENT weight W",
-    "acts": "acts(module, ids=None, k=4) -> {handle, in_norm, out_norm, pc_var}: activation stats on train items",
+    "acts": "acts(module, ids=None, k=4) -> {handle, in_norm, out_norm, pc_var, tokens}: activation stats on train "
+            "items, over the first 1,024 tokens of each item (longer items are truncated; padding excluded; k >= 1)",
     "new_lora": "new_lora() -> {lora}: an empty LoRA",
     "rank1": "rank1(lora, module, u, v, s) -> {lora}: add s * u v^T (normalised vector refs of the SAME module: u output side, length out: S.u*, A.out_mean; v input side, length in: S.v*, A.in_mean, A.pc*)",
     "from_direction": "from_direction(lora, module, direction, key, alpha) -> {lora}: dW = alpha d k^T/|k|^2 so dW k = alpha d (direction d: output side, length out: S.u*, A.out_mean; key k: input side, length in: S.v*, A.in_mean, A.pc*)",
     "scale_singular": "scale_singular(lora, module, svd, idx, factors) -> {lora}: dW = sum_i (f_i-1) s_i u_i v_i^T",
-    "scale": "scale(lora, s, modules=None) -> {lora}",
+    "scale": "scale(lora, s, modules=None) -> {lora} (modules: exact module names or whole dot-separated segments, "
+             "e.g. 'mlp', 'layers.40'; 'layers.1' does not select layers.10; an unknown selector is an error)",
     "interpolate": "interpolate(a, b, lam) -> {lora}: (1-lam) a + lam b",
-    "combine": "combine(loras, weights=None) -> {lora}: weighted sum",
+    "combine": "combine(loras, weights=None) -> {lora}: weighted sum (one weight per LoRA; negative weights allowed)",
     "drop": "drop(lora, modules) -> {lora}",
-    "truncate_rank": "truncate_rank(lora, k, modules=None) -> {lora}",
-    "intruder_scale": "intruder_scale(lora, lam=0.5, eps=0.3, k0=32, modules=None) -> {lora}",
-    "relchange_prune": "relchange_prune(lora, frac=0.03, modules=None) -> {lora}",
-    "orthogonalize": "orthogonalize(lora, against='stack') -> {lora}",
-    "ties": "ties(loras, weights=None, density=0.2) -> {lora}",
-    "inspect": "inspect(lora) -> {modules, max_rank, check, top, intruder_mean}",
+    "truncate_rank": "truncate_rank(lora, k, modules=None) -> {lora}: top-k singular directions per module (k >= 0)",
+    "intruder_scale": "intruder_scale(lora, lam=0.5, eps=0.3, k0=32, modules=None) -> {lora}: scale the directions "
+                      "of dW whose alignment with W's top-k0 left singular subspace is < eps by lam (lam >= 0)",
+    "relchange_prune": "relchange_prune(lora, frac=0.03, modules=None) -> {lora}: zero the round(frac * entries) "
+                       "entries of each dense dW with the largest |dW|/|W| (0 <= frac <= 0.5), re-factor to the "
+                       "module's rank (CPU)",
+    "orthogonalize": "orthogonalize(lora, against='stack') -> {lora}: remove from dW's output side the column space "
+                     "of the other adapters' actual updates B A",
+    "ties": "ties(loras, weights=None, density=0.2) -> {lora}: TIES on the dense updates (each w_i dW_i trimmed to "
+            "its top density fraction of |entries|, sign elected by the summed trimmed updates, mean of agreeing "
+            "entries; re-factored to the rank cap; CPU); one weight per LoRA, 0 < density <= 1",
+    "inspect": "inspect(lora) -> {modules, max_rank, check_ok, check_errors, top_rel_norm, total_rel_norm, "
+               "intruder_mean}: check_ok / check_errors (first 5) = the sandbox checks of a returned candidate; "
+               "top_rel_norm = up to 8 rows {module, rank, norm, rel_norm} (largest ||dW||/||W|| first); "
+               "total_rel_norm = sqrt of the sum of squared rel_norm; intruder_mean = mean alignment (0..1) of dW's "
+               "singular directions with W's top-32 left singular subspace over the 16 largest modules (null for an "
+               "empty LoRA; low = 'intruder' directions); plus stack_overlap when earlier adapters exist",
     "stack": "stack() -> list of {handle, gen, modules, max_rank} (adapters merged in earlier generations)",
     "raw_lora": "raw_lora() -> {lora: 'RAW', modules, max_rank, train}: the LoRA you start from (trained once, "
                 "in generation 0, with the fixed raw recipe; edited since)",
     "candidate": "candidate(cid) -> {lora} of an earlier candidate of this generation",
-    "compare": "compare(cid, other='parent', level='screen') -> per dataset: acc and acc_other, broken (other right, "
+    "compare": "compare(cid, other='parent', level=None) -> per dataset: acc and acc_other, broken (other right, "
                "cid wrong) / fixed counts and ids, flips by output length, truncation; ids and statistics only, both "
-               "must already be evaluated (free). cid / other: a candidate id or 'parent' (the current model)",
+               "must already be evaluated (free). cid / other: a candidate id or 'parent' (the current model); "
+               "level None = 'gate' when a candidate is involved, else 'screen'",
     "train_loss": "train_loss(lora, ids=None, n=64) -> {loss, parent_loss, delta, n}: mean answer NLL of train items "
                   "under the current model + lora vs without it (forward pass only, no training; costs gpu_seconds)",
-    "budget": "budget() -> {spent, left, program_seconds_left}: generation budgets, and the wall clock this program has left",
+    "budget": "budget() -> {spent, left, program_seconds_left}: spent / left = GPU-seconds of your final program's "
+              "budget (your session's own in a run of independent sessions); program_seconds_left = the wall clock "
+              "left in this program (in run_python: in this call; there also explore_gpu_seconds_left)",
     "tensors": "tensors(layer=None, pattern=None) -> list of {name, shape, dtype, editable}: EVERY language-model "
                "tensor (not only the linear modules: input/post_attention_layernorm, self_attn.q_norm/k_norm, "
                "linear_attn.dt_bias / A_log / conv1d / norm, '<module>.weight'); pattern = substring or glob; "
@@ -150,9 +167,11 @@ PAPER_DOCS = {
                    "weight-edit target (mode weights) a low-rank op; the usual caps apply",
 }
 ACTS_OWN_DOC = ("acts(module, ids=None, k=4, source='prompt', sample=0) -> {handle, in_norm, out_norm, pc_var, tokens}: "
-                "activation stats (vectors 'A.in_mean', 'A.out_mean', 'A.pc*') over all tokens of the given items. "
+                "activation stats (vectors 'A.in_mean', 'A.out_mean', 'A.pc*') over the first 1,024 tokens of each "
+                "given item's text (anything longer is truncated; padding excluded; tokens = the count used; k >= 1). "
                 "source='prompt': the item prompts (train ids, or screen ids); source='own': the prompt PLUS your own "
-                "sampled answer on a screen item (thinking included; sample=0..n-1 or 'all'), ids must be screen ids "
+                "sampled answer on a screen item (thinking included, so with a long prompt or thinking only its "
+                "beginning is inside the 1,024 tokens; sample=0..n-1 or 'all'), ids must be screen ids "
                 "(api.screen_results); contrast groups, e.g. right vs wrong items (costs gpu_seconds)")
 TC_VECTORS_DOC = (" vectors=[refs] passes vector refs ('S3.u0', 'A2.out_mean', 'T5.dir', ...) to the code as "
                   "V = {ref: 1-D tensor}.")
@@ -172,15 +191,35 @@ TC_LORAS_WHICH = {   # which handles stand for earlier changes, per mode / merge
     "weights": "your own 'L<n>' (LoRAs built with the LoRA tools; weight edits are not LoRAs)",
 }
 # The current model's own answers on the fixed training set (2026-11-21, screen_tools_enabled; free)
+# audit-01 #19 / #17: lengths are characters (thinking + answer), not tokens; cut = per sample, where a length cut
+# happened ("thinking" = still thinking at the token limit, "answer" = while answering, null = not cut)
 SCREEN_DOCS = {
     "screen_results": "screen_results(ids=None, filter='all', limit=50, offset=0) -> list of {id, prompt, gold, scores, "
-                      "answers, finish, lengths, truncated_thinking}: YOUR OWN (the current model's) sampled answers "
+                      "answers, finish, lengths, cut}: YOUR OWN (the current model's) sampled answers "
                       "on the fixed training items (the set your candidates are evaluated on; prompt / gold may be read), one row "
-                      "per item with one score / extracted answer per sample; filter all | wrong (no sample right) | "
+                      "per item with one score / extracted answer per sample; lengths = characters of each sample "
+                      "(thinking + answer, not tokens); cut = per sample 'thinking' (cut at the token limit while "
+                      "still thinking), 'answer' (cut while answering) or null; filter all | wrong (no sample right) | "
                       "unstable (some right) | right (all right); free",
     "screen_output": "screen_output(id, sample=0, offset=0) -> {text, total_chars, next_offset, score, answer, finish, "
-                     "has_thinking}: the full text of one of your sampled answers on a screen item (thinking "
-                     "included), in pages of ~4000 characters (pass next_offset for the next page); free",
+                     "has_thinking, cut}: the full text of one of your sampled answers on a screen item (thinking "
+                     "included; a sample cut while still thinking has no closing </think>), in pages of ~4000 "
+                     "characters (pass next_offset for the next page); free",
+}
+# E3(c) recipient templates of the screen tool docs (audit-02 R2-5 / V2-M3; fw01_hooks.rp_tool_docs with recipient):
+# RP form, nothing about the editor's own answers
+RECIPIENT_SCREEN_DOCS = {
+    "screen_results": "screen_results(ids=None, filter='all', limit=50, offset=0) -> list of {id, prompt, gold, scores, "
+                      "answers, finish, lengths, cut}: the recipient model's (the current model's) sampled answers "
+                      "on the fixed training items (prompt / gold may be read), one row "
+                      "per item with one score / extracted answer per sample; lengths = characters of each sample "
+                      "(thinking + answer, not tokens); cut = per sample 'thinking' (cut at the token limit while "
+                      "still thinking), 'answer' (cut while answering) or null; filter all | wrong (no sample right) | "
+                      "unstable (some right) | right (all right); free",
+    "screen_output": "screen_output(id, sample=0, offset=0) -> {text, total_chars, next_offset, score, answer, finish, "
+                     "has_thinking, cut}: the full text of one of the recipient model's sampled answers on a screen "
+                     "item (thinking included; a sample cut while still thinking has no closing </think>), in pages of "
+                     "~4000 characters (pass next_offset for the next page); free",
 }
 
 
@@ -209,8 +248,7 @@ def tools_for_mode(mode: str, cfg: dict | None = None) -> dict:
         out["stack"] = ("stack() -> list of {handle, gen, modules, max_rank} (adapters accepted in earlier generations, "
                         "kept as one cumulative adapter, not merged; already part of the current model)")
     if "compare" in out:                       # every candidate is gate-evaluated (the only flow, 2026-11-23)
-        out["compare"] = out["compare"].replace("level='screen') ->", "level='gate') ->") + \
-            " (level 'gate': the gate evaluations of earlier candidates; ids and counts only)"
+        out["compare"] += " (level 'gate': the gate evaluations of earlier candidates; ids and counts only)"
     if paper_tools_enabled(cfg):
         out.update(PAPER_DOCS)
         if "acts" in out:
@@ -230,9 +268,10 @@ def tools_for_mode(mode: str, cfg: dict | None = None) -> dict:
     for name, on in ((cfg or {}).get("tools") or {}).items():   # the switches also remove the tools added here
         if on is False:
             out.pop(name, None)
-    from .fw01_hooks import rp_on, rp_tool_docs
+    from .fw01_hooks import recipient_on, rp_on, rp_tool_docs
     if rp_on(cfg) or "candidate" not in out:        # FW-01: RP wording; no mention of a switched-off api.candidate
-        out = rp_tool_docs(out, rp=rp_on(cfg))
+        # E3(c): the recipient docs (audit-02 R2-5), so api.describe() matches the system prompt's tool list
+        out = rp_tool_docs(out, rp=rp_on(cfg), recipient=recipient_on(cfg))
     return out
 
 
@@ -325,6 +364,13 @@ class Workspace:
         self.devs: list[dict] = []
         self._local = threading.local()
         self._xbudgets: dict[str, tuple[dict, dict]] = {}   # exploration GPU budget per session (cid)
+        # audit-02 #10: GPU ledgers. Isolated runs: one build budget per session (root cid), sized by the budget's
+        # gpu_seconds when the session's first GPU call is made; reservations taken before a GPU call runs, the
+        # charge made in `finally` (failures and timeouts included); exhausted = a call was refused or capped.
+        self._sbudgets: dict[str, tuple[dict, dict]] = {}
+        self._gpu_reserved: dict[str, float] = {}
+        self._gpu_exhausted: set = set()
+        self._gpu_lock = threading.RLock()
         self._tl_n = 0
         self.mode = mode                        # method.mode: which tools are registered (tools_for_mode)
         self.raw = raw                          # mode=edit: the raw LoRA (handle "RAW")
@@ -578,12 +624,14 @@ class Workspace:
         for pat in modules:
             if pat in ("all", "*"):
                 out += allm
-            elif self.store.has(pat):
+            elif isinstance(pat, str) and self.store.has(pat):
                 out.append(pat)
             else:
-                hits = [m for m in allm if m.endswith("." + pat) or pat in m]
+                from .primitives.ops import segment_match   # audit-02 #8: whole dot-separated segments only
+                hits = [m for m in allm if segment_match(m, pat)]
                 if not hits:
-                    raise KeyError(f"no module matches {pat!r}")
+                    raise KeyError(f"no module matches {pat!r} (exact names from api.modules(), or whole "
+                                   "dot-separated segments such as 'mlp' or 'layers.12')")
                 out += hits
         return sorted(set(out), key=allm.index)
 
@@ -602,39 +650,91 @@ class Workspace:
         """(budget, spent) of the calling session's exploration GPU budget (editor.explore.gpu_seconds per session)."""
         return self._xbudgets.get(getattr(self._local, "xkey", None) or "", ({}, {}))
 
-    def _gpu(self, fn, est_seconds: float, self_timed: bool = False):
-        """Run fn and record its gpu seconds (mock: the estimate) for the tool's cost_fn. Inside explore_api the
-        session's exploration budget is checked instead of the generation's. self_timed (2026-11-22): fn adds its
-        own seconds to self._local.gpu (train_loss on a vLLM replica: the replica's request time only)."""
+    @staticmethod
+    def _root(cid) -> str:
+        return str(cid or "_").split("~", 1)[0]
+
+    def _gpu_account(self) -> tuple[str, dict, dict]:
+        """(key, budget dict, spent dict) of the calling context's GPU ledger (audit-02 #10): run_python = the
+        session's exploration budget (editor.explore.gpu_seconds); an isolated run's program = its session's own build
+        budget (budget.gpu_seconds per session, fixed at the session's first GPU call); otherwise the generation's
+        shared budget (ws.api.budget / ws.api.spent)."""
         if getattr(self._local, "explore", False):
+            xkey = getattr(self._local, "xkey", None) or ""
             xb, xs = self._xbudget()
-            if xs.get("gpu_seconds", 0.0) >= xb.get("gpu_seconds", 0.0) - 1e-9:
+            return "x:" + xkey, xb, xs
+        if self._isolated:
+            root = self._root(self._cid())
+            with self._gpu_lock:
+                acct = self._sbudgets.get(root)
+                if acct is None:
+                    acct = self._sbudgets[root] = ({"gpu_seconds": float(self.budget.get("gpu_seconds", math.inf))},
+                                                   {"gpu_seconds": 0.0})
+            return "s:" + root, acct[0], acct[1]
+        return "gen", self.api.budget, self.api.spent
+
+    def _gpu_left(self, used_in_call: float = 0.0) -> float:
+        """GPU-seconds the calling context may still spend (its ledger's budget - spent - other calls' reservations)."""
+        key, b, s = self._gpu_account()
+        with self._gpu_lock:
+            return (b.get("gpu_seconds", math.inf) - s.get("gpu_seconds", 0.0) - self._gpu_reserved.get(key, 0.0)
+                    - float(used_in_call))
+
+    def _gpu(self, fn, est_seconds: float, self_timed: bool = False):
+        """Run fn and charge its gpu seconds (mock: the estimate) to the calling context's ledger (_gpu_account).
+        audit-02 #10: a reservation (what is left, capped at the program's / run_python call's remaining wall clock)
+        is taken BEFORE fn runs, so concurrent calls on one ledger cannot together spend more than it holds; the
+        charge = min(measured, reservation) is booked in `finally`, also when fn raises or times out; a call that is
+        refused, or whose measured time reaches its reservation, marks the ledger exhausted (session_record).
+        self_timed (2026-11-22): fn adds its own seconds to self._local.gpu (train_loss on a vLLM replica: the
+        replica's request time only). The uncapped total of program (non-exploration) calls is ws.gpu_measured."""
+        key, b, s = self._gpu_account()
+        explore = key.startswith("x:")
+        with self._gpu_lock:
+            avail = (b.get("gpu_seconds", math.inf) - s.get("gpu_seconds", 0.0) - self._gpu_reserved.get(key, 0.0))
+            if avail <= 1e-9:
+                self._gpu_exhausted.add(key)
                 raise _budget_exc()("exploration gpu_seconds budget of this session exhausted "
-                                    "(editor.explore.gpu_seconds)")
-        elif self.left("gpu_seconds") <= 0:
-            raise _budget_exc()("gpu_seconds budget exhausted")
-        if self.mock:
-            self._local.gpu = getattr(self._local, "gpu", 0.0) + est_seconds
-            return fn()
-        if self_timed:
-            return fn()
-        t0 = self.hf.gpu_seconds
+                                    "(editor.explore.gpu_seconds)" if explore else
+                                    ("gpu_seconds budget of this session exhausted" if key.startswith("s:")
+                                     else "gpu_seconds budget exhausted"))
+            tl = self._time_left()
+            rsv = avail if tl is None else min(avail, max(1.0, tl))
+            budget_bound = rsv >= avail - 1e-9          # capped by the budget, not by the wall clock
+            self._gpu_reserved[key] = self._gpu_reserved.get(key, 0.0) + rsv
+        self._local.gpu = 0.0
+        self._local.gpu_rsv = rsv
+        t0 = None if (self.mock or self_timed) else self.hf.gpu_seconds
         try:
+            if self.mock:
+                self._local.gpu = float(est_seconds)
             return fn()
         finally:
-            self._local.gpu = getattr(self._local, "gpu", 0.0) + (self.hf.gpu_seconds - t0)
+            used = float(getattr(self._local, "gpu", 0.0)) if t0 is None else float(self.hf.gpu_seconds - t0)
+            self._local.gpu = 0.0
+            self._local.gpu_rsv = None
+            with self._gpu_lock:
+                self._gpu_reserved[key] = max(0.0, self._gpu_reserved.get(key, 0.0) - rsv)
+                s["gpu_seconds"] = s.get("gpu_seconds", 0.0) + min(used, rsv)
+                if budget_bound and used >= rsv - 1e-9 and rsv < math.inf:
+                    self._gpu_exhausted.add(key)
+                if not explore:
+                    self.gpu_measured += used
 
-    def _gpu_cost(self, kwargs, result) -> dict:
-        """cost_fn of the GPU tools: seconds measured by _gpu during this call, capped at the remaining budget.
-        (2026-11-22) The cap and the charge happen in one step under the ToolAPI lock: programs on several tool
-        devices finish GPU calls at once, and a cap read before another call's charge landed would push spent past
-        the budget and throw away a finished result."""
-        used = float(getattr(self._local, "gpu", 0.0))
-        self._local.gpu = 0.0
-        with self.api._lock:
-            self.gpu_measured += used
-            self.api.charge("gpu_seconds", min(used, max(self.left("gpu_seconds"), 0.0)))
-        return {}
+    def session_record(self, cid) -> dict:
+        """Budget use of a session (root cid; audit-02 #10): explore_gpu_s (its run_python GPU tools), build_gpu_s
+        (its final program's GPU tools: its own ledger in an isolated run, else None = the generation's shared
+        ledger), the two budgets and budget_exhausted (some GPU call was refused or capped)."""
+        root = self._root(cid)
+        with self._gpu_lock:
+            xb, xs = self._xbudgets.get(root, ({}, {}))
+            sb, ss = self._sbudgets.get(root, (None, None))
+            return {"explore_gpu_s": round(float(xs.get("gpu_seconds", 0.0)), 3),
+                    "explore_gpu_budget": xb.get("gpu_seconds"),
+                    "build_gpu_s": None if ss is None else round(float(ss.get("gpu_seconds", 0.0)), 3),
+                    "build_gpu_budget": (sb or {}).get("gpu_seconds",
+                                                       self.budget.get("gpu_seconds") if self._isolated else None),
+                    "budget_exhausted": ("x:" + root) in self._gpu_exhausted or ("s:" + root) in self._gpu_exhausted}
 
     def _eval_obj(self, kwargs):
         """The object a train_loss call refers to: kwargs edit (a weight edit) or lora (a LoRA; in
@@ -659,10 +759,8 @@ class Workspace:
             docs.pop("raw_lora", None)
         for name, doc in docs.items():
             fn = self._wrap(name, getattr(self, "t_" + name))
-            if name in self.GPU_TOOLS:
-                self.api.register(name, fn, cost={"gpu_seconds": 0}, cost_fn=self._gpu_cost, doc=doc)
-            else:
-                self.api.register(name, fn, doc=doc)
+            # GPU tools charge their own ledger in Workspace._gpu (audit-02 #10), not through ToolAPI costs
+            self.api.register(name, fn, doc=doc)
         self._registered = True
         return self.api
 
@@ -719,10 +817,7 @@ class Workspace:
             fn = self._wrap(name, getattr(self, "t_" + name))
             if persistent:
                 fn = bound(fn)
-            if name in self.GPU_TOOLS:
-                api.register(name, fn, cost={"gpu_seconds": 0}, cost_fn=self._gpu_cost_explore, doc=docs[name])
-            else:
-                api.register(name, fn, doc=docs[name])
+            api.register(name, fn, doc=docs[name])      # GPU tools: the session's exploration ledger (Workspace._gpu)
         self.begin_program(tag, timeout_s=_explore_timeout(self.cfg))
         self._local.explore = True
         self._local.xkey = xkey
@@ -742,16 +837,6 @@ class Workspace:
             bind()
             self._local.gpu = 0.0
         return api, cleanup, before_call
-
-    def _gpu_cost_explore(self, kwargs, result) -> dict:
-        """cost_fn of the GPU tools in explore_api: the measured seconds go to the exploration budget (never to
-        ws.api.spent or gpu_measured)."""
-        with self._lock:
-            used = float(getattr(self._local, "gpu", 0.0))
-            self._local.gpu = 0.0
-            xs = self._xbudget()[1]
-            xs["gpu_seconds"] = xs.get("gpu_seconds", 0.0) + used
-        return {}
 
     ALWAYS_UNLOCKED = ("tensor_compute",)   # every mode: a CPU subprocess of up to minutes (2026-11-21)
 
@@ -807,21 +892,37 @@ class Workspace:
                 "target": (ex.get("target") or "")[:2000], "source": ex.get("source")}
 
     def budget_status(self) -> dict:
-        """Budgets of this generation for the step context (2026-11-21)."""
+        """Budgets for the step context (2026-11-21). Isolated runs (audit-02 #10): the per-session build budget (a
+        session that has not spent yet has all of it; called inside a session: that session's)."""
+        if self._isolated:
+            b = float(self.budget.get("gpu_seconds", math.inf))
+            acct = self._sbudgets.get(self._root(self._cid()))
+            spent = float(acct[1].get("gpu_seconds", 0.0)) if acct else 0.0
+            return {"gpu_seconds_left": round((acct[0]["gpu_seconds"] if acct else b) - spent, 1),
+                    "gpu_seconds": acct[0]["gpu_seconds"] if acct else b, "per_session": True}
         return {"gpu_seconds_left": round(self.left("gpu_seconds"), 1), "gpu_seconds": self.budget.get("gpu_seconds")}
 
+    def _build_ledger(self) -> tuple[float, float]:
+        """(budget, spent) of the calling session's final-program ledger (shared generation ledger when not isolated)."""
+        if self._isolated:
+            st = self.budget_status()
+            return float(st["gpu_seconds"]), float(st["gpu_seconds"]) - float(st["gpu_seconds_left"])
+        return float(self.budget.get("gpu_seconds", math.inf)), float(self.api.spent.get("gpu_seconds", 0.0))
+
     def t_budget(self):
-        out = {"spent": dict(self.api.spent), "left": self.api.remaining()}
-        cid, t0 = getattr(self._local, "cid", None), getattr(self._local, "t0", None)
-        if cid and "~x" not in str(cid) and t0:          # a candidate program (not run_python exploration)
-            out["program_seconds_left"] = round(max(0.0, self.program_timeout_s - (time.time() - t0)), 1)
+        b, s = self._build_ledger()
+        out = {"spent": {"gpu_seconds": round(s, 1)}, "left": {"gpu_seconds": round(max(0.0, b - s), 1)}}
+        tl = self._time_left()
+        if tl is not None:                              # audit-02 #10 (agy T-M2): also in run_python (this call)
+            out["program_seconds_left"] = round(max(0.0, tl), 1)
         if getattr(self._local, "explore", False):      # (2026-11-22) run_python: the session's own GPU budget
             xb, xs = self._xbudget()
             if xb:
                 out["explore_gpu_seconds_left"] = round(max(0.0, xb.get("gpu_seconds", 0.0)
                                                             - xs.get("gpu_seconds", 0.0)), 1)
                 out["explore_note"] = ("GPU tools in run_python spend explore_gpu_seconds_left (this session only); "
-                                       "'spent' / 'left' are your final program's budgets")
+                                       "'spent' / 'left' are your final program's budget; program_seconds_left is "
+                                       "this run_python call's wall clock")
         if self._registered:
             out["note"] = (("no api.evaluate and no candidate score in this run: every usable returned candidate is "
                             "scored once after the session, and no session sees a score") if self._rp else
@@ -904,14 +1005,28 @@ class Workspace:
         """Resolve a vector reference to a tensor of size dim (mock: None after validation)."""
         if not isinstance(ref, str) or "." not in ref:
             if isinstance(ref, list) and len(ref) == dim:
+                if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in ref):
+                    raise ValueError(f"a raw vector must be a flat list of {dim} finite numbers")
                 if self.mock:
                     return None
                 import torch
                 return torch.tensor(ref, dtype=torch.float32)
-            raise ValueError(f"bad vector reference {ref!r}")
+            raise ValueError(f"bad vector reference {str(ref)[:80]!r} (a ref such as 'S3.u0', 'A2.out_mean', "
+                             f"'T5.dir', or a flat list of {dim} numbers)")
         h, rest = ref.split(".", 1)
         with self._lock:
             obj = self._get(h)
+        if h.startswith("S"):                   # audit-01 #21: only u<i> / v<i>, i in range
+            mt = re.fullmatch(r"([uv])(\d+)", rest)
+            if mt is None:
+                raise ValueError(f"bad SVD vector {ref!r}: use '{h}.u<i>' (output side) or '{h}.v<i>' (input side)")
+            k = len(obj.get("S", [])) if isinstance(obj, dict) else 0
+            if int(mt.group(2)) >= k:
+                raise ValueError(f"SVD index {mt.group(2)} out of range in {ref!r}: valid 0..{k - 1}")
+        elif h.startswith("A") and rest.startswith("pc"):
+            k = len(obj.get("pc_var", [])) if isinstance(obj, dict) else 0
+            if not rest[2:].isdigit() or int(rest[2:]) >= k:
+                raise ValueError(f"bad activation component {ref!r}: valid {h}.pc0..{h}.pc{k - 1}")
         if h.startswith("T"):                   # tensor_compute vectors (2026-11-21; mock: validated, then None)
             vs = obj.get("vectors", {}) if isinstance(obj, dict) else {}
             if rest not in vs:
@@ -924,7 +1039,7 @@ class Workspace:
             return None
         if h.startswith("S"):
             side, i = rest[0], int(rest[1:])
-            v = obj["U"][:, i] if side == "u" else obj["V"][:, i]
+            v = obj["U"][:, i] if side == "u" else obj["V"][:, i]      # side validated above (u / v only)
         elif h.startswith("A"):
             if rest in ("in_mean", "out_mean"):
                 v = obj[rest]
@@ -987,10 +1102,35 @@ class Workspace:
             out.recompress(self.rank_cap)
         return {"lora": self._new("L", out)}
 
+    def _check_sel(self, modules):
+        """audit-02 #8: validate a module selector against the model (mock and real): an unknown one raises."""
+        if modules is not None:
+            self._mods(modules)
+        return modules
+
+    def _should_stop(self):
+        """should_stop() for the dense CPU ops (audit-02 #9): raise once the program's wall clock has passed."""
+        def check():
+            tl = self._time_left()
+            if tl is not None and tl <= 0:
+                raise TimeoutError("the program's wall clock ran out during a dense operation")
+        return check
+
+    @staticmethod
+    def _weights(los, weights) -> list[float]:
+        """audit-02 #7: one finite weight per LoRA (no silent zip truncation)."""
+        if weights is None:
+            return [1.0] * len(los)
+        if not isinstance(weights, (list, tuple)) or len(weights) != len(los):
+            raise ValueError(f"weights: give one number per LoRA ({len(los)} LoRAs, got {weights!r})")
+        return [Workspace._finite(x, "weight") for x in weights]
+
     def t_scale(self, lora, s, modules=None):
         from .primitives import ops
         lo = self._get(lora, "lora")
-        return self._op(lambda a: M.m_scale(a, float(s)), lambda a: ops.scale(a, float(s), modules), lo)
+        s = self._finite(s, "s")
+        self._check_sel(modules)
+        return self._op(lambda a: M.m_scale(a, s), lambda a: ops.scale(a, s, modules), lo)
 
     def t_interpolate(self, a, b, lam):
         from .primitives import ops
@@ -1001,7 +1141,9 @@ class Workspace:
     def t_combine(self, loras, weights=None):
         from .primitives import ops
         los = [self._get(h, "lora") for h in loras]
-        w = [float(x) for x in (weights or [1.0] * len(los))]
+        if not los:
+            raise ValueError("combine: give at least one LoRA")
+        w = self._weights(los, weights)
         if self.mock:
             return {"lora": self._new("L", M.m_combine(los, w))}
         return {"lora": self._new("L", ops.combine(los, w, cap=self.rank_cap))}
@@ -1015,26 +1157,39 @@ class Workspace:
                 out.modules_.pop(m, None)
             out.ops.append(["drop", modules])
             return {"lora": self._new("L", out)}
+        self._check_sel(modules)                         # audit-02 #8
         return {"lora": self._new("L", ops.drop(lo, modules))}
 
     def t_truncate_rank(self, lora, k, modules=None):
         from .primitives import ops
         lo = self._get(lora, "lora")
-        return self._op(lambda a: M.m_truncate(a, int(k)), lambda a: ops.truncate_rank(a, int(k), modules), lo)
+        if isinstance(k, bool) or not isinstance(k, (int, float)) or int(k) != k or int(k) < 0:
+            raise ValueError(f"truncate_rank: k must be an integer >= 0, got {k!r}")     # audit-02 T-m
+        k = int(k)
+        self._check_sel(modules)
+        return self._op(lambda a: M.m_truncate(a, k), lambda a: ops.truncate_rank(a, k, modules), lo)
 
     def t_intruder_scale(self, lora, lam=0.5, eps=0.3, k0=32, modules=None):
         from .primitives import ops
         lo = self._get(lora, "lora")
-        return self._op(lambda a: M.m_intruder(a, float(lam)),
-                        lambda a: ops.intruder_scale(a, self.store, float(lam), float(eps), int(k0), modules), lo)
+        lam, eps = self._finite(lam, "lam"), self._finite(eps, "eps")
+        if lam < 0:                                  # audit-02 #6
+            raise ValueError(f"intruder_scale: lam must be >= 0, got {lam}")
+        if eps < 0 or int(k0) < 1:
+            raise ValueError(f"intruder_scale: need eps >= 0 and k0 >= 1 (got eps={eps}, k0={k0})")
+        self._check_sel(modules)
+        return self._op(lambda a: M.m_intruder(a, lam),
+                        lambda a: ops.intruder_scale(a, self.store, lam, eps, int(k0), modules), lo)
 
     def t_relchange_prune(self, lora, frac=0.03, modules=None):
         from .primitives import ops
         lo = self._get(lora, "lora")
-        frac = float(min(max(frac, 0.0), 0.5))
+        frac = float(min(max(self._finite(frac, "frac"), 0.0), 0.5))
+        self._check_sel(modules)
+        # audit-02 #9: dense step on the CPU (not the replica GPU), stopped at the program's wall clock
         return self._op(lambda a: M.m_prune(a, frac),
                         lambda a: ops.relchange_prune(a, self.store, frac, modules,
-                                                      device=getattr(self.hf, "device", "cpu") if self.hf else "cpu"), lo)
+                                                      should_stop=self._should_stop()), lo)
 
     def t_orthogonalize(self, lora, against="stack"):
         from .primitives import ops
@@ -1050,11 +1205,17 @@ class Workspace:
     def t_ties(self, loras, weights=None, density=0.2):
         from .primitives import ops
         los = [self._get(h, "lora") for h in loras]
-        w = [float(x) for x in (weights or [1.0] * len(los))]
+        if not los:
+            raise ValueError("ties: give at least one LoRA")
+        w = self._weights(los, weights)                  # audit-02 #7
+        density = self._finite(density, "density")
+        if not 0.0 < density <= 1.0:
+            raise ValueError(f"ties: density must be in (0, 1], got {density}")
         if self.mock:
-            return {"lora": self._new("L", M.m_ties(los, w, float(density)))}
-        return {"lora": self._new("L", ops.ties(los, w, float(density), cap=self.rank_cap,
-                                                device=getattr(self.hf, "device", "cpu") if self.hf else "cpu"))}
+            return {"lora": self._new("L", M.m_ties(los, w, density))}
+        # audit-02 #9: dense step on the CPU, stopped at the program's wall clock
+        return {"lora": self._new("L", ops.ties(los, w, density, cap=self.rank_cap,
+                                                should_stop=self._should_stop()))}
 
     # ------------------------------------------------------------------ weight edits (mode=weights)
     def _wnew(self, ed):
@@ -1212,6 +1373,10 @@ class Workspace:
             raise ValueError("code must be a non-empty string of Python")
         names = [tensors] if isinstance(tensors, str) else list(tensors or [])
         vrefs = [vectors] if isinstance(vectors, str) else list(vectors or [])
+        bad = [r for r in vrefs if not isinstance(r, str)]
+        if bad:                                     # audit-02 T-m: raw numbers are not refs
+            raise ValueError("vectors= takes vector REFS (strings such as 'S3.u0', 'A2.out_mean', 'T5.dir'), got "
+                             f"{type(bad[0]).__name__} {str(bad[0])[:60]}: build raw vectors inside the code instead")
         if vrefs and not paper_tools_enabled(self.cfg):
             raise ValueError("vectors= is not available in this run (tools.paper_tools)")
         if len(vrefs) > 16:
@@ -1256,6 +1421,10 @@ class Workspace:
         if not self.mock and hasattr(self.store, "is_overlaid"):   # merge.mode adapter: W_0 + B_C A_C, not the disk W_0
             for n in canon:
                 if n not in cur and self.store.is_overlaid(n):
+                    cur[n] = self._tc_current(n).contiguous()
+        if not self.mock:   # audit-02 #11: the child reads only the requested tensors (in.safetensors), no shard files
+            for n in canon:
+                if n not in cur:
                     cur[n] = self._tc_current(n).contiguous()
         left = self._time_left()
         timeout = float(tc["timeout_s"]) if left is None else min(float(tc["timeout_s"]), left - 5.0)
@@ -1437,6 +1606,8 @@ class Workspace:
                                  f"A{tuple(A.shape)} B{tuple(B.shape)}")
             if A.shape[0] > self.rank_cap:
                 raise ValueError(f"tensor_compute: lora[{m!r}] rank {A.shape[0]} > rank cap {self.rank_cap}")
+            if A.shape[0] == 0:                      # audit-02 T-m: rank-0 factors break SVD / PEFT export
+                raise ValueError(f"tensor_compute: lora[{m!r}] has rank 0 (leave the module out instead)")
             factors[m] = (finite(A, f"lora[{m!r}] A"), finite(B, f"lora[{m!r}] B"))
             if self.mock:
                 info[m] = (int(A.shape[0]), float((B @ A).norm()) / self.store.norm(m))
@@ -1513,8 +1684,30 @@ class Workspace:
         import re
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", name):
             raise ValueError("name: 1-64 characters (letters, digits, '_', '-', '.'; not starting with '.' or '-')")
+        if name.endswith((".meta", ".obj")):
+            raise ValueError("name: may not end with '.meta' or '.obj' (reserved for the saved files)")
         d = self._saved_dir()
-        return d / (f"{name}.json" if self.mock else f"{name}.safetensors"), d / f"{name}.meta.json"
+        # audit-02 #12: the mock object file was <name>.json, i.e. the meta file of name '<name minus .meta>'
+        return d / (f"{name}.obj.json" if self.mock else f"{name}.safetensors"), d / f"{name}.meta.json"
+
+    def begin_attempt(self, cid) -> None:
+        """A proposal of `cid` starts live (rsicore.chat_tools.ChatTools.begin -> on_begin; audit-02 #12): remove
+        out_dir/saved/<root cid>/ left by a discarded earlier attempt, so a retry never loads its objects; the
+        session's GPU ledgers restart too (as they do when a resumed run starts a new process)."""
+        import shutil
+        root = self._root(cid)
+        with self._gpu_lock:
+            for key in ("x:" + root, "s:" + root):
+                self._gpu_exhausted.discard(key)
+            self._sbudgets.pop(root, None)
+            xb = self._xbudgets.get(root)
+            if xb is not None:
+                xb[1]["gpu_seconds"] = 0.0
+        if root in ("", "_") or "/" in root or "\\" in root or root.startswith("."):
+            return
+        d = self.out_dir / "saved" / root
+        if d.is_dir() and not d.is_symlink():
+            shutil.rmtree(d, ignore_errors=True)
 
     def t_save_edit(self, handle, name):
         obj = self._get(handle)
@@ -1603,7 +1796,11 @@ class Workspace:
             raise ValueError(f"handle {h!r} has no vectors")
         out_f, in_f = self.store.shape(obj["module"])
         if h.startswith("S"):
-            return out_f if rest[:1] == "u" else in_f
+            mt = re.fullmatch(r"([uv])(\d+)", rest)     # audit-01 #21
+            k = len(obj.get("S", []))
+            if mt is None or int(mt.group(2)) >= k:
+                raise ValueError(f"bad SVD vector {ref!r}: '{h}.u<i>' or '{h}.v<i>' with i in 0..{k - 1}")
+            return out_f if mt.group(1) == "u" else in_f
         if h.startswith("A"):
             return out_f if rest == "out_mean" else in_f
         raise ValueError(f"handle {h!r} has no vectors")
@@ -1659,7 +1856,10 @@ class Workspace:
                 return {"edit": self._new("W", ed)}
             return {"lora": self._new("L", M.m_construct(obj, module, a, "project_out"))}
         uu = self._vec_t(u)
-        uu = uu / max(float(uu.norm()), 1e-12)
+        nu = float(uu.norm())
+        if not math.isfinite(nu) or nu <= 0:            # audit-02 #6: a zero vector used to pass silently
+            raise ValueError(f"project_out: u {u!r} has norm {nu}: cannot project out a zero / non-finite direction")
+        uu = uu / nu
         W = self.store.weight(module, device="cpu").float()
         if is_edit:
             wb = self.base_store.weight(module, device="cpu").float() if obj.needs_base(module) else None
@@ -1727,14 +1927,14 @@ class Workspace:
             if not own:
                 texts.append(prompt)
                 continue
-            outs, reas = SV._samples(rec)[:2]
+            outs, reas, fins = SV._samples(rec)[:3]
             n = len(outs)
             pick = range(n) if sample == "all" else [int(sample)]
             for k in pick:
                 if not 0 <= k < n:
                     raise ValueError(f"sample must be 0..{n - 1} or 'all'")
-                think = f"<think>\n{reas[k]}\n</think>\n\n" if reas[k] else ""
-                texts.append(prompt + "\n\n" + think + str(outs[k] or ""))
+                # audit-02 T-m1: a sample cut inside thinking gets no closing </think>
+                texts.append(prompt + "\n\n" + SV.sample_text(outs[k], reas[k], fins[k]))
         return texts
 
     # ------------------------------------------------------------------ inspection / checks
@@ -1802,7 +2002,8 @@ class Workspace:
             return self.report_edit(lo)
         ok, rep = self.check(lo)
         mods = rep.get("modules", {})
-        top = sorted(mods.items(), key=lambda kv: -kv[1].get("rel_norm", 0))[:8]
+        ranked = sorted(mods.items(), key=lambda kv: -kv[1].get("rel_norm", 0))
+        top = ranked[:8]                    # audit-02 #5: shown rows; the intruder mean reads ranked[:max_intruder_modules]
         out = {"modules": len(mods), "max_rank": lo.max_rank(), "check_ok": ok, "check_errors": rep.get("errors", [])[:5],
                "top_rel_norm": [{"module": m, **{k: round(v, 5) if isinstance(v, float) else v for k, v in d.items()}}
                                 for m, d in top],
@@ -1810,10 +2011,12 @@ class Workspace:
         if self.mock:
             out["intruder_mean"] = round(0.35 + 0.1 * (lo.damage > lo.gain), 3)
             out["ops"] = lo.ops[-6:]
-        elif mods:
+        elif not mods:
+            out["intruder_mean"] = None     # audit-02 #5: the documented key is always present
+        else:
             from .primitives.ops import intruder_scores
             al = []
-            for m, _ in top[:max_intruder_modules]:
+            for m, _ in ranked[:max_intruder_modules]:
                 U0, _, _ = self.store.svd(m, 32)
                 _, a = intruder_scores(lo, m, U0)
                 al += a
@@ -1960,11 +2163,8 @@ class Workspace:
         generation's gpu_seconds, minus what this tool call already used, and the program's / run_python call's
         wall clock."""
         used = float(getattr(self._local, "gpu", 0.0))
-        if getattr(self._local, "explore", False):
-            xb, xs = self._xbudget()
-            lim = [xb.get("gpu_seconds", 0.0) - xs.get("gpu_seconds", 0.0) - used]
-        else:
-            lim = [self.left("gpu_seconds") - used]
+        rsv = getattr(self._local, "gpu_rsv", None)     # audit-02 #10: this call's reservation (Workspace._gpu)
+        lim = [(rsv if rsv is not None else self._gpu_left()) - used]
         dl = getattr(self._local, "deadline", None)
         if dl:
             lim.append(dl - time.time())
@@ -2248,16 +2448,23 @@ def _trunc(obj, n: int = 12, depth: int = 0):
 
 
 def _overlap(lo, others) -> float | None:
-    """Mean normalised principal-angle overlap (cos² averaged) between ΔW column spaces and the stack."""
+    """Mean normalised principal-angle overlap (cos² averaged) between ΔW column spaces and the stack; column spaces
+    of the ACTUAL updates B A (effective left singular directions, audit-02 #6), zero updates skipped."""
     import torch
+
+    from .primitives.ops import effective_left
     vals = []
-    for m, (A, B) in lo.factors.items():
+    for m in lo.factors:
+        q1 = effective_left(lo, m)
+        if not q1.shape[1]:
+            continue
         for o in others:
             if m not in o.factors:
                 continue
-            q1, _ = torch.linalg.qr(B)
-            q2, _ = torch.linalg.qr(o.factors[m][1])
-            s = torch.linalg.svdvals(q1.T @ q2)
+            q2 = effective_left(o, m)
+            if not q2.shape[1]:
+                continue
+            s = torch.linalg.svdvals(q1.T @ q2.to(q1.dtype))
             vals.append(float((s ** 2).mean()))
     return round(sum(vals) / len(vals), 4) if vals else None
 
@@ -2420,10 +2627,16 @@ def program_build(ws: Workspace, program: str, cid: str, *, timeout_s: int, mem_
         return None, "no program (the reply must contain a ```python block defining main(api))"
     ws.begin_program(cid, timeout_s=timeout_s)
     t0 = time.time()
+    rec = None
     try:
         res = run_program(program, ws.api, timeout_s=timeout_s, mem_gb=mem_gb, workdir=Path(workdir))
+        rec = ws.session_record(cid)
         if not res.ok:
-            return None, f"program failed: {res.error}\n{(res.stderr or '')[-1500:]}"
+            err = f"program failed: {res.error}\n{(res.stderr or '')[-1500:]}"
+            # audit-02 #10: running out of the GPU budget is a candidate outcome, not an infrastructure failure
+            if "BudgetExceeded" in str(res.error or "") or (rec["budget_exhausted"] and "budget" in err.lower()):
+                err = BUDGET_EXHAUSTED + err
+            return None, err
         with ws._lock:              # builds may run concurrently (2026-11-21): the checks read the weight store
             try:
                 lo = ws.resolve_result(res.result)
@@ -2437,7 +2650,8 @@ def program_build(ws: Workspace, program: str, cid: str, *, timeout_s: int, mem_
         art = {"cid": cid, "path": str(path), "keep": not lo.modules(), "modules": len(lo.modules()),
                "max_rank": lo.max_rank(), "digest": lo.digest(), "kind": getattr(lo, "kind", "lora"),
                "tools_used": _count(tools),
-               "strategy": classify(tools), "stdout": (res.stdout or "")[-1000:], "seconds": round(time.time() - t0, 1)}
+               "strategy": classify(tools), "stdout": (res.stdout or "")[-1000:], "seconds": round(time.time() - t0, 1),
+               **{k: rec[k] for k in ("explore_gpu_s", "build_gpu_s", "budget_exhausted")}}
         try:                        # (2026-11-22) modules, module types, parameters, for the history
             art["edit"] = edit_summary(lo, rep)
         except Exception as e:      # noqa: BLE001 - never fail a built candidate over its description
@@ -2448,6 +2662,14 @@ def program_build(ws: Workspace, program: str, cid: str, *, timeout_s: int, mem_
         return art, None
     finally:
         ws.end_program(cid)
+        try:                        # audit-02 #10: the session's budget use, also for failed builds
+            write_json(Path(ws.out_dir) / "budget_sessions" / f"{Workspace._root(cid)}.json",
+                       dict(rec or ws.session_record(cid), cid=cid, isolated=ws._isolated))
+        except Exception:           # noqa: BLE001 - bookkeeping must not fail a build
+            pass
+
+
+BUDGET_EXHAUSTED = "budget exhausted (candidate outcome): "
 
 
 def _count(xs):
@@ -2491,31 +2713,35 @@ EXPLORE_MOCK_CODE = "print(api.budget())"   # the mock editor's run_python call 
 
 
 def explore_doc(ws: Workspace, gpu_tools: bool = False, gpu_seconds: float = 300.0) -> str:
-    """Description of the run_python chat tool for Paper B: the rsicore text plus what is missing in exploration."""
-    from rsicore.chat_tools import RUN_PYTHON_DOC
+    """Description of the run_python chat tool for Paper B, generated from the actual switches (audit-01 #18: one
+    statement each about the budget, persistence between calls and what carries into the final program)."""
+    from rsicore.chat_tools import RUN_PYTHON_CORE, RUN_PYTHON_CORE_PERSISTENT
     have = set(tools_for_mode(ws.mode, cfg=ws.cfg))
     missing = [n for n in Workspace.EXPLORE_NEVER + (() if gpu_tools else Workspace.GPU_TOOLS) if n in have]
     if not ws.tc.get("explore", True):         # tensor_compute.explore false (2026-11-21)
         missing += [n for n in ("tensors", "tensor_compute") if n in have]
-    out = RUN_PYTHON_DOC
+    persistent = explore_persistent(ws.cfg)    # one Python session per proposal (2026-11-21)
+    out = RUN_PYTHON_CORE_PERSISTENT if persistent else RUN_PYTHON_CORE
     if missing:
         out += " Not available here: " + ", ".join(f"api.{n}" for n in missing) + "."
     if "raw_lora" in missing:
         out += " The raw LoRA is still usable as the handle 'RAW'."
-    if gpu_tools:
-        out += (f" The GPU tools here use a separate exploration budget ({gpu_seconds:.0f} GPU-seconds for this "
-                "session), not your program budget.")
-    if explore_persistent(ws.cfg):            # one Python session per proposal (2026-11-21)
-        out += (" Variables, imports and handles persist across your run_python calls for this candidate (one Python "
-                "session; a timeout or crash restarts it and loses them).")
-        if "save_edit" in have:
-            return out + (" Your final program runs separately: build what it returns there, or save an object here "
-                          "with api.save_edit(handle, name) and return {'lora': api.load_edit(name)['lora']} (or 'edit').")
-        return out + " Your final program runs separately and must build what it returns."
+    gpu_here = [n for n in Workspace.GPU_TOOLS if n in have and n not in missing]
+    if gpu_here:
+        out += (" " + " / ".join(f"api.{n}" for n in gpu_here) + f" here spend a separate exploration budget "
+                f"({gpu_seconds:.0f} GPU-seconds for this session), not your final program's budget; no other tool "
+                "here spends a budget.")
+    else:
+        out += " No tool here spends a budget."
+    if persistent:
+        out += " Workspace handles made here also persist across your run_python calls for this candidate."
+    else:
+        out += " Variables and handles made here are freed after each call."
     if "save_edit" in have:
-        return out + (" Handles made here are freed after the call; save an object with api.save_edit(handle, name) "
-                      "to load it later (api.load_edit) here or in your final program.")
-    return out + " Handles made here are freed after the call; the final program must build what it returns."
+        return out + (" Your final program runs separately: the only thing that carries into it is an object saved "
+                      "here with api.save_edit(handle, name), which it can return as {'lora': api.load_edit(name)"
+                      "['lora']} (or 'edit'); everything else it must build itself.")
+    return out + " Nothing carries into your final program: it must build everything it returns itself."
 
 
 def search_history(past: dict | None = None):
@@ -2559,7 +2785,13 @@ def editor_chat_tools(ws: Workspace, cfg: dict, past: dict | None = None):
     def factory(tag, ctx):
         # persistent (2026-11-21): one api per proposal -> (api, cleanup, before_call); else one per run_python call
         return ws.explore_api(tag, gpu_tools=gpu, gpu_seconds=secs, persistent=persistent)
-    return ChatTools(factory, run_python_doc=explore_doc(ws, gpu, secs), history=history, **chat_tools_kwargs(cfg))
+
+    def on_begin(ctx):              # audit-02 #12: a live (re)start of a proposal clears its earlier attempt's saves
+        ws.begin_attempt((ctx or {}).get("cid"))
+    # audit-01 #22: independent sessions without history have no other candidate to read
+    read_record = not (ws._isolated and (history is None or not past))
+    return ChatTools(factory, run_python_doc=explore_doc(ws, gpu, secs), history=history, read_record=read_record,
+                     on_begin=on_begin, **chat_tools_kwargs(cfg))
 
 
 def explore_persistent(cfg: dict) -> bool:

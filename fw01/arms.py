@@ -22,8 +22,9 @@ claude M6). Its cid carries a thread index (_t1xx_) so the build runs on the too
 comes from the pilot editor's proposals (09 L96-99): disclosed, favours the script, so "E_0 beats the script" is
 conservative.
 Failures: a script that runs but builds nothing / fails the sandbox checks is a candidate failure (recorded,
-unbuildable); an infrastructure failure (sandbox timeout, tool server error, budget exhausted) raises and is NOT
-recorded as done, so a rerun retries it.
+unbuildable), and so is running out of its tool budget (audit-02 #10: tools.BUDGET_EXHAUSTED, a candidate outcome);
+an infrastructure failure (sandbox timeout, tool server error) raises and is NOT recorded as done, so a rerun
+retries it.
 zero_like in E2 (fw01.arms.zero_like, group 1 only): one all-zero adapter with the first usable E_0 candidate's modules
 and ranks, scored like a candidate: the LoRA serving path itself must read as the parent (A/A diagnostic, never in
 W / Y / Holm).
@@ -99,10 +100,16 @@ def script_program(tag: str) -> str:
     return SCRIPT_PROGRAM.format(tag=tag, layers=list(layers), alpha=alpha, n=N_PER_GROUP, cap=REL_CAP, tau=TAU)
 
 
+# implementation identity of the script arm beyond its own text: the tools it calls. v2 = api.acts statistics over
+# valid (attention-mask) tokens only, padding excluded (audit-01 #29 / audit-02 #3, lora_code/primitives/train.py);
+# script candidates built under v1 must not be mixed with v2 builds (fw01.score collect refuses them)
+IMPL_VERSION = "v2: acts / act_ratio mask padding (audit-01 #29)"
+
+
 def grid_hash() -> str:
-    """Hash of the locked grid + rotation + program text (written to README before E2 starts)."""
+    """Hash of the locked grid + rotation + program text + IMPL_VERSION (written to README before E2 starts)."""
     h = hashlib.sha256(json.dumps([TUPLES, {str(k): v for k, v in ROTATION.items()}, N_PER_GROUP, REL_CAP, TAU,
-                                   SCRIPT_GPU_S], sort_keys=True).encode())
+                                   SCRIPT_GPU_S, IMPL_VERSION], sort_keys=True).encode())
     h.update(SCRIPT_PROGRAM.encode())
     return h.hexdigest()[:16]
 
@@ -159,7 +166,6 @@ def per_module_norms(lo, mock: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------- build both arms inside a sessions-only run
-INFRA = ("timed out", "timeout", "budget", "connection", "server", "cuda", "out of memory", "killed", "broken pipe")
 
 
 def _infra(err: str | None) -> bool:
@@ -169,7 +175,19 @@ def _infra(err: str | None) -> bool:
     head = err.split("\n")[0].lower()
     if head.startswith("sandbox checks failed") or head.startswith("bad return value"):
         return False
-    return head.startswith("program failed") and any(k in err.lower() for k in INFRA)
+    # audit-01 #15 / audit-02 #10: the same classes as the E_0 candidates (lora_code.common.failure_class); budget
+    # exhaustion and the program's own timeout are candidate outcomes, never retried
+    from lora_code.common import failure_class
+    return failure_class(err, None)[0] == "infra"
+
+
+def _charged(ws, cid) -> float:
+    """GPU seconds booked for this build: its own session ledger in an isolated run (audit-02 #10: the charge no longer
+    goes to ws.api.spent there), else the shared ledger that was reset for this build."""
+    rec = ws.session_record(cid) if hasattr(ws, "session_record") else {}
+    if rec.get("build_gpu_s") is not None:
+        return float(rec["build_gpu_s"])
+    return float(ws.api.spent.get("gpu_seconds", 0.0))
 
 
 def _ensure_screen(run, gd: Path, ws, ev):
@@ -204,6 +222,10 @@ def build_arms(run, g: int, gd: Path, ws, ev) -> dict:
         for k, tag in enumerate(tags):
             cid = f"g{g:02d}_t{100 + k}_script_{tag}"
             if cid in done:
+                if done[cid].get("grid_hash") != grid_hash():      # built by another script implementation
+                    raise RuntimeError(f"fw01 script {cid} in {path} was built with grid/implementation hash "
+                                       f"{done[cid].get('grid_hash')}, current {grid_hash()} ({IMPL_VERSION}); "
+                                       "use a new run id rather than mixing the two")
                 rows.append(done[cid])
                 continue
             prog = script_program(tag)
@@ -217,7 +239,7 @@ def build_arms(run, g: int, gd: Path, ws, ev) -> dict:
             try:
                 art, err = program_build(ws, prog, cid, timeout_s=int(sb.get("timeout_s", 1800)),
                                          mem_gb=int(sb.get("mem_gb", 16)), workdir=gd / "work" / cid)
-                used = float(ws.api.spent.get("gpu_seconds", 0.0))
+                used = _charged(ws, cid)
                 # charged = what the budget accountant booked (capped at the per-candidate budget); measured = the
                 # uncapped GPU seconds (impl-00 round 2, codex MINOR-1)
                 measured = float(getattr(ws, "gpu_measured", 0.0)) - m0
@@ -289,14 +311,14 @@ def _rerun_check(run, g: int, gd: Path, ws, rows: list, sb: dict) -> None:
     from lora_code.tools import program_build
     first = next((r for r in rows if r["arm"] == "script" and r.get("artifact")), None)
     out = gd / "fw01_arms_checks.json"
-    if out.exists():
-        return
+    if out.exists() and (json.loads(out.read_text()).get("script_rerun") or {}).get("grid_hash") == grid_hash():
+        return              # done under the current implementation (an older check is redone)
     if first is None:       # nothing to rebuild: recorded as a failed check, never silent (impl-00 round 2, codex)
         bad = next((r for r in rows if r["arm"] == "script"), {})
         out.write_text(json.dumps({"script_rerun": {"tuple": bad.get("tuple"), "first": bad.get("cid"), "rerun": None,
                                                     "error": "no script artifact to rebuild: "
                                                              + str(bad.get("error") or "no script row")[:400],
-                                                    "bit_identical": False}}, indent=1))
+                                                    "bit_identical": False, "grid_hash": grid_hash()}}, indent=1))
         return
     cid = f"g{g:02d}_t199_script_{first['tuple']}_rerun"
     saved_b, saved_s = dict(ws.api.budget), dict(ws.api.spent)
@@ -306,7 +328,7 @@ def _rerun_check(run, g: int, gd: Path, ws, rows: list, sb: dict) -> None:
     try:
         art, err = program_build(ws, script_program(first["tuple"]), cid, timeout_s=int(sb.get("timeout_s", 1800)),
                                  mem_gb=int(sb.get("mem_gb", 16)), workdir=gd / "work" / cid)
-        charged = float(ws.api.spent.get("gpu_seconds", 0.0))
+        charged = _charged(ws, cid)
         measured = float(getattr(ws, "gpu_measured", 0.0)) - m0
     finally:
         ws.api.budget.clear(); ws.api.budget.update(saved_b)      # noqa: E702
@@ -314,7 +336,7 @@ def _rerun_check(run, g: int, gd: Path, ws, rows: list, sb: dict) -> None:
     d0, d1 = first["artifact"].get("digest"), (art or {}).get("digest")
     out.write_text(json.dumps({"script_rerun": {"tuple": first["tuple"], "first": first["cid"], "rerun": cid,
                                                 "digest_first": d0, "digest_rerun": d1, "error": err,
-                                                "bit_identical": bool(d0 and d0 == d1),
+                                                "bit_identical": bool(d0 and d0 == d1), "grid_hash": grid_hash(),
                                                 "first_gpu_seconds_charged": first.get("tool_gpu_seconds"),
                                                 "first_gpu_seconds_measured": first.get("tool_gpu_seconds_measured"),
                                                 "rerun_gpu_seconds_charged": round(charged, 1),

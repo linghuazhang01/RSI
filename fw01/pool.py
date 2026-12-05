@@ -139,7 +139,26 @@ class Pool:
         if len(members) <= K:
             return self._W(means, rule, members)
         subs = list(itertools.combinations(members, K))
-        return float(np.mean([self._W(means, rule, list(s)) for s in subs]))
+        return self._W_subsets(means, rule, subs)
+
+    @staticmethod
+    def _W_subsets(means: dict, rule: str, subs, readout: str = "readout") -> float:
+        """mean over subsets of _W(means, rule, subset), vectorized (audit-02 V2-m2: the calibration speed). Same
+        winner rule as _winner: the strictly positive maximum, ties to the earlier member, NaN (unusable) never
+        selected; no winner -> 0; the same floats in the same order as the per-subset loop (a test checks equality)."""
+        if len(subs) == 0:
+            return float("nan")
+        S = np.asarray(subs, dtype=np.intp)
+        rows = np.arange(S.shape[0])
+        folds = []
+        for s, e in (("sel", "eval"), ("eval", "sel")):
+            G = means[(rule, s)][S]
+            G = np.where(np.isnan(G), -np.inf, G)
+            w = np.argmax(G, axis=1)
+            ok = G[rows, w] > 0
+            val = np.where(ok, means[(readout, e)][S[rows, w]], 0.0)
+            folds.append(val.astype(float))
+        return float(np.mean(0.5 * (folds[0] + folds[1])))
 
     def _Y(self, means: dict, members: list[int], cf: bool = False) -> float:
         """Mean split-gate gain per editing opportunity: Y = 1[Δ_sel,64k > 0]·Δ_eval,64k; unusable = 0.
@@ -156,22 +175,52 @@ class Pool:
         return float(np.mean(ys)) if ys else float("nan")
 
     def _means(self, item_idx: dict | None = None, rows: np.ndarray | None = None) -> dict:
-        """Per-candidate mean differences per (rule, block); item_idx = bootstrap item indices per block."""
-        out = {}
+        """Per-candidate mean differences per (rule, block); item_idx = bootstrap item indices per block. A matrix
+        shared by several keys (fw01/calibrate.py passes one matrix as rule and readout) is averaged once."""
+        out, done = {}, {}
         for key, M in self.D.items():
+            memo = (id(M), key[1])
+            if memo in done:
+                out[key] = done[memo]
+                continue
             X = M if rows is None else M[rows]
             if item_idx is not None:
                 X = X[:, item_idx[key[1]]]
             with np.errstate(invalid="ignore"):
-                out[key] = X.mean(axis=1)
+                out[key] = done[memo] = X.mean(axis=1)
         return out
 
-    def stats(self, means: dict, member_map: dict | None = None) -> dict:
-        """Group means of W_8 (E0, three rules), W_4 (three arms, strict64 and the other rules), Y per arm."""
+    # statistics that can be computed alone (stats(only=...); audit-02 V2-m2: the calibration needs only these, through
+    # the same helpers as the full stats)
+    ONLY = ("W8_E0_strict64", "E0_minus_script_W4", "E0_minus_random_W4")
+
+    def _stat_W8(self, means: dict, rule: str, member_map: dict | None, readout: str = "readout") -> float:
+        """W_8 of E0 under `rule`, mean over the groups (readout "truth" = the true gains, fw01/calibrate.py)."""
+        return float(np.mean([self._W(means, rule, self._members(g, "E0", member_map), readout) for g in self.groups]))
+
+    def _w4_side(self, means: dict, arm: str, member_map: dict | None):
+        """f(g, side) = W_4^64 of `side` in group g for the difference E0 − arm (E0 − random uses the "4r" subsets)."""
+        return (lambda g, a: self._W4(means, "strict64", g, a, member_map,
+                                      "4r" if (a == "E0" and arm == "random") else 4))
+
+    def stats(self, means: dict, member_map: dict | None = None, only: tuple | None = None) -> dict:
+        """Group means of W_8 (E0, three rules), W_4 (three arms, strict64 and the other rules), Y per arm.
+        only = a subset of Pool.ONLY: just those statistics, computed by the same helpers (calibration speed)."""
+        if only is not None:
+            bad = set(only) - set(self.ONLY)
+            if bad:
+                raise ValueError(f"stats(only=...) supports {self.ONLY}, not {sorted(bad)}")
+            out = {}
+            for k in only:
+                if k == "W8_E0_strict64":
+                    out[k] = self._stat_W8(means, "strict64", member_map)
+                else:
+                    arm = k.split("_")[2]
+                    out[k] = self._diff(member_map, arm, self._w4_side(means, arm, member_map))
+            return out
         out = {}
         for rule in RULES:
-            out[f"W8_E0_{rule}"] = float(np.mean([self._W(means, rule, self._members(g, "E0", member_map))
-                                                  for g in self.groups]))
+            out[f"W8_E0_{rule}"] = self._stat_W8(means, rule, member_map)
             for arm in ARMS:
                 out[f"W4_{arm}_{rule}"] = float(np.mean([self._W4(means, rule, g, arm, member_map)
                                                          for g in self.groups if self._members(g, arm, member_map)]
@@ -205,8 +254,7 @@ class Pool:
         # the three-arm differences: per group, over the groups where both arms ran (impl-00 round 2: a budget cut
         # that drops an arm in some groups must not compare E0 over 6 groups with the arm over fewer)
         for arm in ("script", "random"):
-            f = (lambda g, a: self._W4(means, "strict64", g, a, member_map, "4r" if (a == "E0" and arm == "random")
-                                       else 4))
+            f = self._w4_side(means, arm, member_map)
             out[f"E0_minus_{arm}_W4"] = self._diff(member_map, arm, f)
             # the two sides apart (group means over the same common groups), for the small-sample sensitivity
             gs = [g for g in self.groups if self._members(g, arm, member_map) and self._members(g, "E0", member_map)]
@@ -234,14 +282,14 @@ class Pool:
         mm = member_map or {}
         subs = mm.get((g, arm, key), mm.get((g, arm, 4)))
         if subs is not None:
-            return float(np.mean([self._W(means, rule, list(s)) for s in subs]))
+            return self._W_subsets(means, rule, subs)
         mem = self._members(g, arm, member_map)
         if arm != "E0" and len(mem) != 4:
             raise ValueError(f"W_4 of {arm} in group {g} needs exactly 4 members, got {len(mem)}")
         return self._W_K(means, rule, mem, 4)
 
     @staticmethod
-    def _resample_members(base: dict, rng) -> dict:
+    def _resample_members(base: dict, rng, need_w4: bool = True) -> dict:
         """Session resampling of one bootstrap replicate (impl-00 round 2: codex CRITICAL-2, claude N1, agy R2-M1;
         the scheme was chosen by a coverage simulation of five candidates, run_report 偏离设计 #17):
         - script: the 4 locked grid points of a group are fixed, not sampled sessions -> kept as they are;
@@ -273,29 +321,42 @@ class Pool:
                 mm[(g, arm)] = m8
                 if arm != "E0":
                     continue
-                pos = list(itertools.combinations(range(n), 4)) if n > 4 else [tuple(range(n))]
-                dist = [c for c in pos if len({int(i8[p]) for p in c}) == 4] or pos
-                mm[(g, arm, 4)] = [[m8[p] for p in c] for c in dist]
+                if not need_w4 and not mm.get((g, "random")):
+                    continue        # W_8 only and no random draw below: nothing here consumes rng (V2-m2 speed)
+                # the 4-position subsets of m8 with 4 distinct sessions (all of them if none), as index arrays (rows =
+                # subsets; vectorized, V2-m2; the same subsets, order and random stream as the former list version)
+                pos = _positions(n)
+                vals = i8[pos]
+                if pos.shape[1] == 4:
+                    sv = np.sort(vals, axis=1)
+                    keep = np.all(sv[:, 1:] != sv[:, :-1], axis=1)
+                else:
+                    keep = np.zeros(len(pos), dtype=bool)
+                dist = pos[keep] if keep.any() else pos
+                m8a = np.asarray(m8, dtype=np.intp)
+                mm[(g, arm, 4)] = m8a[dist]
                 if mm.get((g, "random")):
                     perm = np.argsort(rng.random((len(dist), 4)), axis=1)
-                    mm[(g, arm, "4r")] = [[m8[c[int(perm[t][i])]] for i in idx4] for t, c in enumerate(dist)]
+                    mm[(g, arm, "4r")] = m8a[np.take_along_axis(dist, perm, axis=1)[:, idx4]]
         return mm
 
     # ------------------------------------------------------------ nested bootstrap (conditional on the 6 screens)
-    def bootstrap(self) -> dict:
+    def bootstrap(self, only: tuple | None = None) -> dict:
         """Within each group resample sessions per arm (_resample_members: E0 and random with replacement, the locked
         script points fixed) and resample P_sel / P_eval items (one draw per replicate, shared by every candidate and
-        the parent); every replicate re-selects winners."""
+        the parent); every replicate re-selects winners. only = stats(only=...) keys (the calibration): the same
+        random stream and the same per-key numbers as the full bootstrap, without the other statistics."""
         rng = np.random.default_rng(self.seed)
         n_s, n_e = len(self.sel_ids), len(self.eval_ids)
-        point = self.stats(self._means())
+        point = self.stats(self._means(), only=only)
         draws = {k: [] for k in point}
         base = {(g, a): self.idx(g, a) for g in self.groups for a in ARMS}
+        need_w4 = only is None or any(k != "W8_E0_strict64" for k in only)
         for _ in range(self.n_boot):
             item_idx = {"sel": rng.integers(0, n_s, n_s), "eval": rng.integers(0, n_e, n_e)}
-            mm = self._resample_members(base, rng)
+            mm = self._resample_members(base, rng, need_w4)
             # resampled sessions are copies of the same candidate: break ties by position, not identity
-            st = self._stats_resampled(self._means(item_idx), mm)
+            st = self._stats_resampled(self._means(item_idx), mm, only)
             for k, v in st.items():
                 draws[k].append(v)
         out = {}
@@ -311,7 +372,8 @@ class Pool:
                       "p_lt0": float(((b >= 0).sum() + 1) / (n + 1)) if n else float("nan"),
                       "p_resolution": (1.0 / (n + 1)) if n else None}
             out[k]["p_two"] = min(1.0, 2 * min(out[k]["p_gt0"], out[k]["p_lt0"]))
-        out.update(self._small_sample_sensitivity(point, draws))
+        if only is None:
+            out.update(self._small_sample_sensitivity(point, draws))
         return out
 
     def _small_sample_sensitivity(self, point: dict, draws: dict) -> dict:
@@ -340,8 +402,13 @@ class Pool:
             out[f"E0_minus_{arm}_W4_small_sample"] = r
         return out
 
-    def _stats_resampled(self, means: dict, member_map: dict) -> dict:
-        return self.stats(means, member_map)
+    def _stats_resampled(self, means: dict, member_map: dict, only: tuple | None = None) -> dict:
+        return self.stats(means, member_map, only=only)
+
+    def group_W8(self, rule: str = "strict64", means: dict | None = None) -> list[float]:
+        """Per-group W_8 of E0 (point estimate), the values per_group() reports and conservative_upper reads."""
+        means = self._means() if means is None else means
+        return [self._W(means, rule, self.idx(g, "E0")) for g in self.groups]
 
     # ------------------------------------------------------------ per-group diagnostics
     def per_group(self) -> list[dict]:
@@ -517,6 +584,16 @@ class Pool:
                         "it with the measured SD"}
 
 
+_POS: dict = {}
+
+
+def _positions(n: int) -> np.ndarray:
+    """itertools.combinations(range(n), 4) as an array (n <= 4: the one row range(n)), cached."""
+    if n not in _POS:
+        _POS[n] = np.array(list(itertools.combinations(range(n), 4)) if n > 4 else [tuple(range(n))], dtype=np.intp)
+    return _POS[n]
+
+
 def _classify(w_orig, w_64) -> str:
     if w_orig is None and w_64 is None:
         return "both_reject"
@@ -563,12 +640,16 @@ def three_arm_family(boot: dict, alpha: float = 0.05, calib: dict | None = None)
     two-sided bootstrap p-values; Y's two differences are secondary readings (reported, not in the family).
     status (audit-01 #1, user 2026-12-05): a Holm rejection is "confirmed" only when the calibration simulation found
     the family's null rejection rate <= CALIB_MAX_ERR for this design (calib["holm_ok"]); otherwise every difference
-    is "exploratory" (point estimate and interval reported, no confirmed difference)."""
+    is "exploratory" (point estimate and interval reported, no confirmed difference).
+    audit-02 R2-4: a row never carries a bare "reject"; raw_reject = the Holm step-down result on the bootstrap p-values,
+    status = the conclusion (confirmed / not rejected / exploratory), confirmed = (status == "confirmed")."""
     fam = {k: boot[k]["p_two"] for k in ("E0_minus_script_W4", "E0_minus_random_W4") if k in boot}
     h = holm(fam, alpha)
     ok = bool(calib and calib.get("holm_ok"))
     for k, v in h.items():
-        v["status"] = ("confirmed" if v["reject"] else "not rejected") if ok else "exploratory"
+        v["raw_reject"] = bool(v.pop("reject"))
+        v["status"] = ("confirmed" if v["raw_reject"] else "not rejected") if ok else "exploratory"
+        v["confirmed"] = v["status"] == "confirmed"
     return {"family": h, "calibrated": ok,
             "calibration_note": None if ok else "no passing calibration for this design: the three-arm differences "
                                                 "are exploratory (no confirmed difference)",
@@ -631,7 +712,8 @@ def decide_branch(W64: dict, delta_D: float, winner_bf_lo1: float | None, confir
     (fw01/calibrate.py) checked against this design, None when missing or not matching.
     - R: nested lower bound > 0 and the winners pass BF-64k (unchanged; the lower bound is conservative).
     - R': not R and at least one confirmed candidate (v2: no longer also needs the upper bound < δ_D, which made the
-      rule non-monotone); mean_small says whether the widest upper bound is < δ_D ("mean small" is written only then).
+      rule non-monotone); mean_small = the widest upper bound is < δ_D AND the calibration passed (Z_ok); an upper
+      bound below δ_D without a passing calibration is written "exploratory, not calibrated" (audit-02 V2-m1).
     - Z_bf_fail: strict lower bound > 0 but BF-64k does not agree (acts as Z, never written as "gain < δ_D").
     - Z: the WIDEST of the three upper bounds < δ_D, nothing confirmed, AND the calibration shows the rule's false-Z
       rate <= CALIB_MAX_ERR; without that calibration the same bounds give U (flag Z_not_calibrated).
@@ -645,9 +727,20 @@ def decide_branch(W64: dict, delta_D: float, winner_bf_lo1: float | None, confir
         return {"branch": "R", "why": f"W8^64 one-sided lower bound {lo1:+.3f} > 0 and the winners pass BF-64k "
                                       f"(lower bound {winner_bf_lo1:+.3f})"}
     if conf_ok:
-        d = {"branch": "R'", "confirmed": [c["cid"] for c in conf_ok], "mean_small": bool(hi < delta_D),
+        # audit-02 V2-m1: "mean small" is a Z-type statement; it needs the calibrated widest upper bound
+        z_cal = bool(calib and calib.get("Z_ok"))
+        small = bool(hi < delta_D and z_cal)
+        if small:
+            txt = "< δ_D: mean small"
+        elif hi < delta_D:
+            txt = "< δ_D: upper bound below δ_D (exploratory, not calibrated)"
+        else:
+            txt = ">= δ_D: mean not shown small"
+        d = {"branch": "R'", "confirmed": [c["cid"] for c in conf_ok], "mean_small": small,
              "why": f"{len(conf_ok)} candidate(s) confirmed on P_dev (strict and BF-64k lower bounds > 0); widest W8^64 "
-                    f"upper bound {hi:+.3f} " + ("< δ_D: mean small" if hi < delta_D else ">= δ_D: mean not shown small")}
+                    f"upper bound {hi:+.3f} " + txt}
+        if hi < delta_D and not z_cal:
+            d["upper_below_delta_uncalibrated"] = True
         if lo1 > 0:
             d["flag"] = "strict_positive_bf_fails"
         return d

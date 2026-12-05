@@ -483,7 +483,7 @@ def test_mock_simple_flow(tmp_path):
     for k in ("screen_results", "screen_output", "output_matrices", "acts", "direction", "unit", "tensor_compute",
               "project_out", "save_edit", "drop_edit", "list_edits", "load_edit"):
         assert tools.get(k), (k, tools)
-    assert (gd / "saved" / "g00_t1_s00" / "best.json").exists()
+    assert (gd / "saved" / "g00_t1_s00" / "best.obj.json").exists()   # audit-02 #12: mock object file
     tr = [json.loads(x) for x in (gd / "editor" / "thread_0.jsonl").read_text().splitlines() if x.strip()]
     sysmsg, user = tr[0]["content"], next(x for x in tr if x.get("role") == "user")["content"]
     assert "there is no api.evaluate" in sysmsg and "evaluated ONCE on the 20 training items" in sysmsg
@@ -1019,7 +1019,7 @@ def test_no_evaluate_tool_and_budget(tmp_path):
     assert Workspace.EXPLORE_NEVER == ("raw_lora",)
     for mode in ("scratch", "edit", "weights"):
         assert "evaluate" not in tools_for_mode(mode, cfg={})
-        assert "level='gate'" in tools_for_mode(mode, cfg={})["compare"]
+        assert "level=None" in tools_for_mode(mode, cfg={})["compare"] and "'gate' when a candidate" in tools_for_mode(mode, cfg={})["compare"]   # audit-02 T-m
     train = TrainData({f"t/{i}": {"messages": [{"role": "user", "content": "q"}], "target": "a", "source": "gold"}
                        for i in range(10)})
     ev = _CountingEv()

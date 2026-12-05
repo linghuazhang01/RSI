@@ -35,6 +35,7 @@ from lora_code.common import (deep_merge, gate_fallback, gold_target,  # noqa: E
                               adapter_rank_budget, gpu_layout, load_records, main_groups, main_server_args,
                               merge_mode, method_mode, prompt_text, read_json, render_messages,
                               role_gpus, server_lora_rank, tools_on_replicas, write_json)
+from lora_code.common import INFRA_RETRIES, failure_class  # noqa: E402  (audit-01 #15)
 
 
 # ============================================================================ servers
@@ -230,6 +231,46 @@ class _ReplicaPhases:
 
 
 # ============================================================================ helpers
+_SESSION_LOCK = threading.Lock()        # gen_XX/fw01_session.json writes
+
+
+def mock_policy(seed: int, g: int, mode: str, *, skill: float, thread: int, editor: str | None = None,
+                tensor_compute: bool = False, paper: bool = False):
+    """The mock editor policy of one session (audit-02 #20): its thread and (E3(c)) its editor model passed
+    explicitly, the skill of that editor (lora_code.mock.make_mock_policy)."""
+    from lora_code import mock as M
+    return M.make_mock_policy(seed, skill=skill, tag=f"g{g}", mode=mode, tensor_compute=tensor_compute, paper=paper,
+                              thread=thread, editor=editor)
+
+
+def requeue_infra_failures(gd: Path) -> list[str]:
+    """audit-01 #15: drop the candidates.jsonl records whose failure class is infra (lora_code.common.failure_class),
+    so inner_search (which skips every recorded cid) runs them again with the same cid and seed. Returns their cids."""
+    p = Path(gd) / "candidates.jsonl"
+    if not p.exists():
+        return []
+    keep, drop = [], []
+    for line in p.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            keep.append(line)
+            continue
+        if failure_class(r.get("error"), r.get("artifact"))[0] == "infra":
+            drop.append(str(r.get("cid")))
+        else:
+            keep.append(line)
+    if drop:
+        tmp = p.with_name(f"candidates.jsonl.requeue{threading.get_ident()}")
+        tmp.write_text("".join(x + "\n" for x in keep))
+        tmp.replace(p)
+        print(f"[lora_code] re-running {len(drop)} candidate(s) that failed for infrastructure reasons: {drop}",
+              flush=True)
+    return drop
+
+
 def limit_ids(ids, n):
     ids = sorted(ids)
     return ids[: int(n)] if n else ids
@@ -442,13 +483,18 @@ class Run:
     # ------------------------------------------------------------------ ids / data
     def fixed_ids(self) -> list:
         """The fixed training set: the screen role of generation 0's draw (simple.screen_n items of the training pool,
-        the eval / test items excluded; rsicore.draws), eval.limit items of it when set (mock / dry runs)."""
+        the eval / test items excluded; rsicore.draws), eval.limit items of it when set (mock runs only: a real run
+        refuses eval.limit, audit-01 #11, because it silently truncates the screen / training set)."""
         from rsicore import draws
         from lora_code.fw01_hooks import screen_ids
+        lim = (self.cfg.get("eval") or {}).get("limit")
+        if lim and not getattr(self.rc, "mock", False):
+            raise RuntimeError(f"eval.limit {lim} in a real run would truncate the fixed set / FW-01 screen; it is for "
+                               "mock runs only (audit-01 #11)")
         own = screen_ids(self.cfg)               # FW-01 E2: the screen group's ids (fw01.screen_ids_file)
         if own is not None:
-            return limit_ids(own, (self.cfg.get("eval") or {}).get("limit"))
-        return limit_ids(draws.ids(self.rc, 0, self.tds, "screen"), (self.cfg.get("eval") or {}).get("limit"))
+            return limit_ids(own, lim)
+        return limit_ids(draws.ids(self.rc, 0, self.tds, "screen"), lim)
 
     def level_ids(self, g: int) -> dict:
         """Every level holds the fixed training set (screen = full = gate: one scoring per model, shared by the
@@ -632,6 +678,9 @@ class Run:
 
         # the programs' budget: GPU-seconds of acts / train_loss (there is no evaluate budget, 2026-11-23)
         budget = {"gpu_seconds": float(cfg.get("budget", {}).get("gpu_seconds", 7200))}
+        from lora_code.fw01_hooks import fw01_cfg as _fwc, sessions_only as _so
+        if _so(cfg):   # audit-02 #10 / audit-01 #5: per-session build budget (Workspace keeps one ledger per session)
+            budget = {"gpu_seconds": float(_fwc(cfg).get("session_build_gpu_seconds", 900))}
         state = {}
 
         def get_ev():
@@ -895,7 +944,6 @@ class Run:
         from rsicore.search import inner_search
 
         from lora_code import diagnostics as D
-        from lora_code import mock as M
         from lora_code.prompts import ContextRenderer, system_prompt, task_text
         from lora_code.prompts import screen_text
         from lora_code.tools import (editor_chat_tools, editor_mock_policy, paper_tools_enabled, program_build,
@@ -907,10 +955,17 @@ class Run:
             # of the current model and a weight store there), in the order of the editor endpoints; the copies load
             # now, one after another, outside any budget (the gate / a resumed generation never load them)
             parent = self.model_path(g)
-            ws.set_devices([{"server": srv,
-                             "hf": None if rc.mock else self.hf(parent, device=f"cuda:{srv.gpu_ids[0]}"),
-                             "store": None if rc.mock else self.store(parent, device=f"cuda:{srv.gpu_ids[0]}")}
-                            for srv in ev.replicas])
+            devs = [{"server": srv, "lock": threading.RLock(),
+                     "hf": None if rc.mock else self.hf(parent, device=f"cuda:{srv.gpu_ids[0]}"),
+                     "store": None if rc.mock else self.store(parent, device=f"cuda:{srv.gpu_ids[0]}")}
+                    for srv in ev.replicas]
+            from lora_code.fw01_hooks import fw01_cfg as _fc
+            if _fc(cfg).get("editor_interleave") and len(devs) > 1:
+                # audit-02 #18: Workspace.dev_index is thread mod len(devs); 2n entries where j -> replica (j // 2) mod n
+                # (the same objects and lock twice) put the E3(c) pair (2k, 2k+1) on one replica's tool GPU, the replica
+                # its editor talks to (fw01_hooks.replica_index)
+                devs = [devs[(j // 2) % len(devs)] for j in range(2 * len(devs))]
+            ws.set_devices(devs)
             ws.warm_devices()
         sc = cfg.get("search", {})
         ss = search_settings(cfg)
@@ -945,33 +1000,71 @@ class Run:
         # mock: with the tensor tool on, thread 1 of a scratch search uses api.tensor_compute (a T-handle vector into
         # rank1 + LoRA factors), so a mock run exercises it end to end (paper + screen tools on: thread 1 uses the
         # paper-style recipe instead)
-        policy = (M.make_mock_policy(rc.seed, skill=self.quality(editor(0) if callable(editor) else editor) or 0.7, tag=f"g{g}", mode=self.mode,
-                                     tensor_compute=self.mode == "scratch" and tensor_compute_enabled(cfg),
-                                     paper=self.mode in ("scratch", "weights") and paper_tools_enabled(cfg)
-                                     and screen_tools_enabled(cfg))
-                  if rc.mock else None)
+        # audit-02 #20 (Codex M10): one mock policy per session, told its thread and its editor model explicitly (the
+        # RP diagnosis follow-up message has no thread tag), with the skill of THAT editor (E3(c): per arm)
+        mock_kw = dict(tensor_compute=self.mode == "scratch" and tensor_compute_enabled(cfg),
+                       paper=self.mode in ("scratch", "weights") and paper_tools_enabled(cfg) and screen_tools_enabled(cfg))
+        swap = callable(editor)                 # E3(c): two editor models interleaved in one launch
         # 2026-11-21: Qwen3 thinking + the tool loop (editor.tool_rounds; 0 = one call per candidate) with run_python
         # on the workspace's exploration api (no raw_lora / GPU tools, no budget spent) and read_record
         # search_history (2026-11-21): every candidate of the earlier generations' searches, besides this step's
         past = {k: self.gdir(k) for k in range(g) if (self.gdir(k) / "candidates.jsonl").exists()}
-        policy, tools = editor_mock_policy(policy, cfg), editor_chat_tools(ws, cfg, past=past)
+        tools = editor_chat_tools(ws, cfg, past=past)
         ekw = editor_kwargs(cfg, server_args=main_server_args(cfg))
+
+        def policy_for(th):
+            if not rc.mock:
+                return None
+            name = editor(th) if swap else editor
+            return editor_mock_policy(mock_policy(rc.seed, g, self.mode, skill=self.quality(name) or 0.7, thread=th,
+                                                  editor=name if swap else None, **mock_kw), cfg)
 
         rcp = rp and FW.recipient_on(cfg)     # E3(c): the same recipient wording for both arms (audit-01 #23)
         diag_kw = ({"diagnosis_first": FW.RECIPIENT_DIAGNOSIS_FIRST if rcp else FW.DIAGNOSIS_FIRST,
                     "diagnosis_done": FW.DIAGNOSIS_DONE} if rp else {})
+        n_rep = len(ev.endpoints)
+        session = self.fw01_session(gd) if FW.fw01_cfg(cfg) else None
 
         def editor_factory(th):
-            return Editor(ev.endpoints[th % len(ev.endpoints)], editor(th) if callable(editor) else editor,
-                          system_prompt=sysmsg, seed=rc.seed + 1000 * g + th,
-                          transcript=gd / "editor" / f"thread_{th}.jsonl", mock_policy=policy, tools=tools, **ekw,
-                          **diag_kw)
+            k = FW.replica_index(cfg, th, n_rep)     # audit-02 #18: E3(c) pairs share a replica
+            name = editor(th) if swap else editor
+            if session is not None:              # per thread: editor model, replica, physical GPU ids
+                reps = list(getattr(ev, "replicas", None) or [])
+                srv = reps[k] if k < len(reps) else None
+                session["threads"][str(th)] = {
+                    "editor": name, "replica": k, "endpoint": ev.endpoints[k],
+                    "gpu_ids": [int(x) for x in (getattr(srv, "gpu_ids", None) or [])] if srv is not None else None,
+                    "tool_device": f"replica {k}" if tools_on_replicas(cfg) else "train GPU"}
+                self.write_fw01_session(gd, session)
+            made[th] = Editor(ev.endpoints[k], name, system_prompt=sysmsg, seed=rc.seed + 1000 * g + th,
+                              transcript=gd / "editor" / f"thread_{th}.jsonl", mock_policy=policy_for(th), tools=tools,
+                              **ekw, **diag_kw)
+            return made[th]
+        made: dict = {}
 
         sb = cfg.get("sandbox", {})
+        attempts: dict[str, int] = {}
 
         def build(program, cid):
-            return program_build(ws, program, cid, timeout_s=int(sb.get("timeout_s", 1800)),
-                                 mem_gb=int(sb.get("mem_gb", 16)), workdir=gd / "work" / cid)
+            # audit-01 #15: an infrastructure failure is retried with the same cid and program (INFRA_RETRIES times);
+            # a program failure, no submission or an exhausted budget is the candidate's result
+            for k in range(1 + INFRA_RETRIES):
+                art, err = program_build(ws, program, cid, timeout_s=int(sb.get("timeout_s", 1800)),
+                                         mem_gb=int(sb.get("mem_gb", 16)), workdir=gd / "work" / cid)
+                attempts[cid] = k + 1
+                if failure_class(err, art)[0] != "infra" or k == INFRA_RETRIES:
+                    return art, err
+                print(f"[lora_code] {cid}: infrastructure failure, build attempt {k + 2}/{1 + INFRA_RETRIES}: "
+                      f"{str(err).splitlines()[0][:200]}", flush=True)
+
+        SESSION_KEYS = ("explore_gpu_s", "build_gpu_s", "budget_exhausted")
+
+        def failed_cost(cid):
+            # audit-02 #10 (moderator 2026-12-05): a failed candidate's record keeps its session's budget use too
+            # (rsicore.search merges this into Candidate.cost of failed builds; built ones carry it in the artifact)
+            rec = ws.session_record(cid) if hasattr(ws, "session_record") else {}
+            return {k: rec[k] for k in SESSION_KEYS if k in rec}
+        build.failed_cost = failed_cost
 
         # every built candidate gets ONE evaluation on the fixed training set (decoding.gate) paired vs the current
         # model, whose records are computed once per generation (gate_reference = its screen records); the result is
@@ -1006,10 +1099,60 @@ class Run:
             sd = self.reference_screen(gd, ev)
             ws.screen = sd
             ctx.screen_text = screen_text(sd["summary"], rp=rp, recipient=rcp)
+        if session is not None and FW.screen_ids(cfg) is not None:
+            # audit-01 #11: the screen whitelist bound by hash (ids + item texts); a relaunch on another screen fails
+            # item texts = the processed records (lora_code.common.load_records: prompt, reference), so the scoring
+            # side recomputes the same hash from the same file
+            bind = FW.screen_binding(cfg, load_records(self.tds, FW.screen_ids(cfg)),
+                                     strict=not getattr(rc, "mock", False))   # mock: items_missing, no hard fail
+            old = session.get("screen")
+            if old and {k: old.get(k) for k in ("ids_sha256", "items_sha256")} != \
+                    {k: bind.get(k) for k in ("ids_sha256", "items_sha256")}:
+                raise RuntimeError(f"fw01 screen changed since this generation started: recorded {old}, now {bind} "
+                                   "(audit-01 #11)")
+            session["screen"] = bind
+            self.write_fw01_session(gd, session)
+        # audit-01 #15: candidates recorded with an infrastructure failure are run again (inner_search skips every
+        # recorded cid); the editor transcript does not replay such a failure either (rsicore.editor)
+        requeued = requeue_infra_failures(gd)
+        if session is not None and requeued:
+            session.setdefault("requeued", []).append({"ts": time.strftime("%F %T"), "cids": requeued})
+            self.write_fw01_session(gd, session)
         from lora_code.fw01_hooks import sessions_only as _fw01_sessions_only
-        return inner_search(rc, g, editor_factory=editor_factory, render_context=ctx, build_fn=build, screen_fn=screen,
-                            threads=ss["threads"], steps=ss["steps"], max_candidates=ss["max_candidates"],
-                            parallel=parallel, phases=phases, isolate=_fw01_sessions_only(cfg))
+        ranked = inner_search(rc, g, editor_factory=editor_factory, render_context=ctx, build_fn=build, screen_fn=screen,
+                              threads=ss["threads"], steps=ss["steps"], max_candidates=ss["max_candidates"],
+                              parallel=parallel, phases=phases, isolate=_fw01_sessions_only(cfg))
+        if session is not None:                  # the failure class of every candidate (audit-01 #15)
+            for c in ranked:
+                cls, why = failure_class(c.error, c.artifact)
+                prev = (session.get("candidates") or {}).get(c.cid) or {}
+                ed = made.get(c.thread)          # one proposal per session (steps 1): the editor's last stats are its
+                st = getattr(ed, "last_stats", None) if (ed is not None and ss["steps"] == 1) else None
+                budget = {k: (c.artifact if c.error is None and c.artifact else c.cost or {}).get(k, prev.get(k))
+                          for k in SESSION_KEYS}
+                session.setdefault("candidates", {})[c.cid] = {
+                    "failure_class": cls, "detail": why, "thread": c.thread, **budget,
+                    "build_attempts": attempts.get(c.cid, prev.get("build_attempts")),
+                    "editor_infra_retries": ((st or {}).get("infra_retries", 0) if isinstance(st, dict)
+                                             else prev.get("editor_infra_retries"))}
+            self.write_fw01_session(gd, session)
+        return ranked
+
+    # ------------------------------------------------------------------ FW-01 session record
+    @staticmethod
+    def fw01_session(gd: Path) -> dict:
+        """gen_XX/fw01_session.json (FW-01 runs): screen = fw01_hooks.screen_binding (audit-01 #11), threads = per
+        editor session {editor, replica, endpoint, gpu_ids, tool_device} (audit-02 #18), candidates = per cid
+        {failure_class, detail, thread, build_attempts, editor_infra_retries} (audit-01 #15), requeued = cids re-run
+        after an infrastructure failure."""
+        rec = read_json(gd / "fw01_session.json") or {}
+        rec.setdefault("threads", {})
+        return rec
+
+    @staticmethod
+    def write_fw01_session(gd: Path, rec: dict) -> None:
+        with _SESSION_LOCK:
+            write_json(gd / "fw01_session.json", rec)
 
     def fw01_editor(self, ev, default: str):
         """FW-01 E3(c) editor switch (lora_code/fw01_hooks.py). Returns the editor's served name, or a function
@@ -1102,8 +1245,24 @@ class Run:
         {prompt, reference, messages}}}, "summary": screen_view.summary}. gen_XX/reference_screen.json keeps the
         summary for later generations (search_history, archive)."""
         from rsicore import screen_view as SV
+        from rsicore.evaluate import incomplete_reason
         ev.run(None, "screen")
         recs = ev.full_records(None, "screen")
+        # audit-02 #19: the RP screen summary and the script arm's wrong / right groups read only complete records;
+        # an item still missing or incomplete after rsicore.evaluate's retries stops the generation (rerun retries)
+        n_exp = int((ev.level_decoding("screen") or {}).get("n") or 0) or None
+        bad = []
+        for ds, want in sorted((ev.ids.get("screen") or {}).items()):
+            rs = recs.get(ds)
+            if rs is None:
+                bad.append(f"{ds}: no records")
+                continue
+            got = {str(r.get("id")) for r in rs}
+            bad += [f"{ds}/{i}: no record" for i in sorted({str(x) for x in want} - got)]
+            bad += [f"{ds}/{r.get('id')}: {incomplete_reason(r, n_exp)}" for r in rs if incomplete_reason(r, n_exp)]
+        if bad:
+            raise RuntimeError(f"the current model's screen is incomplete ({len(bad)} item(s), e.g. {bad[:5]}): the "
+                               "screen tools and the script arm need every item complete (audit-02 #19)")
         items = {}
         for ds, rs in recs.items():
             items[ds] = {}
@@ -1350,6 +1509,8 @@ def main(argv=None):
     lrank = server_lora_rank(cfg)                                                # fail fast: adapter rank <= 512
     from lora_code.fw01_hooks import fw01_config_checks, rp_config_checks, rp_on
     bad = fw01_config_checks(cfg) + (rp_config_checks(cfg) if rp_on(cfg) and not rc.mock else [])
+    if (cfg.get("eval") or {}).get("limit") and not rc.mock:                      # audit-01 #11: mock runs only
+        bad.append(f"eval.limit {cfg['eval']['limit']} truncates the fixed set / FW-01 screen: mock runs only")
     if bad:                                                                        # FW-01 settings (fail fast)
         print("[lora_code] " + "; ".join(bad), flush=True)
         return 1

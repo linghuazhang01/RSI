@@ -57,7 +57,13 @@ def orig(s: dict, cap: int) -> float:
         return float(s.get("correct") or 0)
     te = s.get("think_end")
     if te is not None and int(te) <= int(cap):
-        return float((s.get("orig") or {}).get(str(int(cap))) or 0)
+        # fw01.gen stores a grade for every cap in the job's orig_caps whose cut falls after </think>; a missing key
+        # means this cap was never materialised (wrong cap, older records), not a zero (audit-02 #16 / M17)
+        o = s.get("orig") or {}
+        if str(int(cap)) not in o:
+            raise KeyError(f"sample j={s.get('j')}: orig reading at cap {cap} not materialised (thinking closed at "
+                           f"{te}; caps stored: {sorted(o)})")
+        return float(o[str(int(cap))] or 0)
     return 0.0
 
 
@@ -146,9 +152,9 @@ def summary(recs: dict, caps=(K16, K32, K64), ids=None, bf_cap: int = K64) -> di
 def pass_at_k(samples: list[dict], cap: int, k: int = 4) -> float:
     """Unbiased pass@k (strict at cap) from n >= k samples: 1 − C(n − c, k) / C(n, k)."""
     n = len(samples)
+    if n < k:            # C-m4: an item with fewer samples than k has no unbiased pass@k; never a silent value
+        raise ValueError(f"pass@{k} needs at least {k} samples, got {n}")
     c = sum(1 for s in samples if strict(s, cap) > 0)
-    if n < k:
-        return float(c > 0)
     if n - c < k:
         return 1.0
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
@@ -341,7 +347,7 @@ def cross_seed_test(m42: dict, m43: dict, H: int = K64, level: float = 0.95, aa_
     column and at H in the wide one, parent = seed 42 (a pure-release 'edit'). Pass = Δ_H 95% CI contains 0,
     (shrink − Δ_tight) 95% CI contains 0, BF difference 95% CI contains 0. A/A (same caps): Δ_16k, Δ_H and
     L_42 − L_AA 99% CIs contain 0. Argument m43 = the A/A seed's records."""
-    pseudo = Pair(cand=m43, parent=m42, tight=K16, cand_tight=K32, H=H)
+    pseudo = Pair(cand=m43, parent=m42, tight=K16, cand_tight=K32, H=H, bf_cap=bf_cap)   # C-m4: bf_cap through
     dT, dH = pseudo.d(K16), pseudo.d(H)
     # shrink from the recovery path L_parent − L_cand (agy MINOR-5: dT − dH made the check an identity that never
     # exercised recovery()); per item it must equal dT − dH, which is reported as a code check
@@ -351,7 +357,7 @@ def cross_seed_test(m42: dict, m43: dict, H: int = K64, level: float = 0.95, aa_
                       "bf": ci(matrix(m43, pseudo.ids, bf_cap, "bf") - matrix(m42, pseudo.ids, bf_cap, "bf"), level,
                                n_boot, seed),
                       "cells": pseudo.cells()}}
-    aa = Pair(cand=m43, parent=m42, tight=K16, H=H)
+    aa = Pair(cand=m43, parent=m42, tight=K16, H=H, bf_cap=bf_cap)
     out["aa"] = {"delta_16k": ci(aa.d(K16), aa_level, n_boot, seed), "delta_H": ci(aa.d(H), aa_level, n_boot, seed),
                  "L42_minus_L43": ci(aa.recovery("parent") - aa.recovery("cand"), aa_level, n_boot, seed),
                  "cells": aa.cells()}

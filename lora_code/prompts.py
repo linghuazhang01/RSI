@@ -18,7 +18,8 @@ import json
 
 from .tools import tensor_compute_enabled, tools_for_mode
 
-SYSTEM_PROMPT = """You are {who}. You improve a language model by writing Python programs that {action} \
+# audit-01 #26: the note example cites an SVD / activation statistic, not a gradient one (there is no gradient tool)
+SYSTEM_PROMPT ="""You are {who}. You improve a language model by writing Python programs that {action} \
 ({what}). {whose}
 
 Each turn, reply with a short plan and exactly ONE ```python code block defining
@@ -53,9 +54,9 @@ Rules
   error fails the whole candidate. Check lengths before indexing and the structure before unpacking; wrap
   optional steps in try/except and fall back to what you already built.
 - note (optional, at most 600 characters, plain text): which modules this candidate changes and WHY those (the
-  evidence that picked them: a diagnostic, an activation or gradient statistic, a probe result), then what you tried
-  and rejected, with the numbers that decided it (e.g. "down_proj layers 10-14, rank 4: largest gradient norm on the
-  failed problems; rejected: o_proj layers 20-24, train_loss +0.03 at scale 0.5 and +0.01 at -0.5"). The history
+  evidence that picked them: a diagnostic, an SVD or activation statistic, a probe result), then what you tried
+  and rejected, with the numbers that decided it (e.g. "down_proj layers 10-14, rank 4: largest wrong-vs-right
+  activation shift; rejected: o_proj layers 20-24, train_loss +0.03 at scale 0.5 and +0.01 at -0.5"). The history
   table already lists the modules and parameters; the note is for the reasons. Every later session sees it, so a
   good note keeps them from repeating your failed ideas.
 - {strategies}
@@ -163,12 +164,20 @@ TENSOR_STRATEGY_W = (" api.tensor_compute(code, tensors, edit=None) runs your ow
 # gate per candidate (2026-11-21; the only flow since 2026-11-23): no api.evaluate
 BUDGET_GATE = """Budgets for this generation: there is no api.evaluate. Every {unit} you return gets ONE gate evaluation
   automatically (see Gate below); nothing else is scored, so judge your constructions with the free tools."""
+BUDGET_SESSION = "Budgets for this session (every session has its own):"
 
 SCREEN_STRATEGY = (" The training items were answered by YOU (the current model) {n} time(s) each with\n  "
                    "the scoring decoding (the summary is in every message): api.screen_results(filter='wrong' | "
                    "'unstable' | 'right')\n  lists every item with its prompt, gold answer, your extracted answers "
                    "and scores, and api.screen_output(id, sample)\n  pages one full answer, thinking included (both "
                    "free). Find what you get wrong and why before you edit.")
+# E3(c) recipient template of SCREEN_STRATEGY (audit-02 R2-5 / V2-M3; lora_code.fw01_hooks.check_recipient)
+SCREEN_STRATEGY_RECIPIENT = (" The training items were answered by the recipient model (the current model) {n} time(s) "
+                             "each with\n  the scoring decoding (the summary is in every message): "
+                             "api.screen_results(filter='wrong' | 'unstable' | 'right')\n  lists every item with its "
+                             "prompt, gold answer, the recipient's extracted answers and scores, and "
+                             "api.screen_output(id, sample)\n  pages one full answer, thinking included (both free). "
+                             "Find what the recipient gets wrong and why before you edit.")
 
 PAPER_RECIPE = (" A recipe from the model-editing literature: collect activations on your OWN answers for two groups\n  "
                 "of training items (e.g. a = api.acts(module=m, ids=wrong_ids, source='own'), b = the same on "
@@ -181,30 +190,60 @@ PAPER_RECIPE = (" A recipe from the model-editing literature: collect activation
                 "api.load_edit(name='best')['{key}']}}).")
 
 
+# the screen block (2026-11-21): head, failing-items header, footer. The format fields are numbers / counts only; the
+# failing items (prompt, gold, answers) are appended after the templates are chosen and checked (audit-02 R2-5)
+SCREEN_HEAD = ("Your own answers on the {n_items} training items (the fixed set every candidate is evaluated on; you "
+               "= the current model, {n} sampled answer(s) per item with the scoring decoding): accuracy avg@{n} "
+               "{accuracy}; items by number of correct samples {counts}; truncation rate {trunc}{cut}.")
+SCREEN_FAIL_HEAD = "\nA few items you do not always get right:\n"
+SCREEN_FOOT = ("\nEvery item and your full outputs: api.screen_results(filter=...) / api.screen_output(id, sample) "
+               "(free, also in run_python).")
+# E3(c) recipient templates (RP form: the RP_SCREEN_OLD -> RP_SCREEN_NEW rewrite already applied)
+RECIPIENT_SCREEN_HEAD = ("The recipient model's answers on the {n_items} training items (the recipient = the current "
+                         "model, {n} sampled answer(s) per item with the scoring decoding): accuracy avg@{n} "
+                         "{accuracy}; items by number of correct samples {counts}; truncation rate {trunc}{cut}.")
+RECIPIENT_SCREEN_FAIL_HEAD = "\nA few items the recipient does not always get right:\n"
+RECIPIENT_SCREEN_FOOT = ("\nEvery item and the recipient's full outputs: api.screen_results(filter=...) / "
+                         "api.screen_output(id, sample) (free, also in run_python).")
+
+
+def _cut_text(sm: dict) -> str:
+    """audit-01 #17: the length cuts split by the sample's true state (screen_view.cut_state: still thinking vs
+    answering, under the qwen3 reasoning parser or without one), and finished samples with no extracted answer. A
+    summary written before the split (no cut_thinking key) shows the truncation rate only."""
+    if sm.get("cut_thinking") is None:
+        return ""
+    s = (f" (samples cut at the token limit: {sm.get('cut_thinking')} while still thinking, "
+         f"{sm.get('cut_answer')} while answering)")
+    if sm.get("stopped_no_answer") is not None:
+        s += f"; finished samples without an extracted answer: {sm.get('stopped_no_answer')}"
+    return s
+
+
 def screen_text(summary: dict | None, rp: bool = False, recipient: bool = False) -> str:
     """The per-step context block about the current model's own screen answers (2026-11-21): accuracy avg@n, the
-    distribution of correct samples per item, truncation and a few failing items (screen_view.summary)."""
+    distribution of correct samples per item, truncation (in thinking / while answering) and a few failing items with
+    their finish states and character lengths (screen_view.summary). recipient (E3(c)): the recipient templates,
+    checked before the failing items are inserted."""
     sm = summary or {}
     if not sm.get("n_items"):
         return ""
+    if recipient and not rp:
+        raise ValueError("the recipient screen wording needs the RP interface (fw01.interface rp)")
     n = sm.get("samples_per_item") or 1
-    out = (f"Your own answers on the {sm['n_items']} training items (the fixed set every candidate is evaluated on; you "
-           f"= the current model, {n} sampled answer(s) per item with the scoring decoding): accuracy avg@{n} "
-           f"{sm.get('accuracy')}; "
-           f"items by number of correct samples {json.dumps(sm.get('correct_counts'))}; truncation rate "
-           f"{sm.get('truncation_rate')} (thinking cut at the token limit: {sm.get('truncated_thinking')} samples).")
-    if sm.get("failing"):
-        out += "\nA few items you do not always get right:\n" + "\n".join(
-            json.dumps(r, ensure_ascii=False, default=str)[:1500] for r in sm["failing"])
-    out += ("\nEvery item and your full outputs: api.screen_results(filter=...) / api.screen_output(id, sample) "
-            "(free, also in run_python).")
-    if rp:                                   # FW-01 RP interface: candidates are scored elsewhere
+    head, fail_head, foot = ((RECIPIENT_SCREEN_HEAD, RECIPIENT_SCREEN_FAIL_HEAD, RECIPIENT_SCREEN_FOOT) if recipient
+                             else (SCREEN_HEAD, SCREEN_FAIL_HEAD, SCREEN_FOOT))
+    if recipient:                            # templates only: an item text never trips the check (audit-02 R2-5)
+        from .fw01_hooks import check_recipient
+        check_recipient(head + fail_head + foot, "screen block")
+    elif rp:                                 # FW-01 RP interface: candidates are scored elsewhere
         from .fw01_hooks import RP_SCREEN_NEW, RP_SCREEN_OLD, must_replace
-        out = must_replace(out, RP_SCREEN_OLD, RP_SCREEN_NEW)
-        if recipient:                        # E3(c): the recipient wording (fw01_hooks.recipient)
-            from .fw01_hooks import recipient as _recipient
-            out = _recipient(out)
-    return out
+        head = must_replace(head, RP_SCREEN_OLD, RP_SCREEN_NEW)
+    out = head.format(n_items=sm["n_items"], n=n, accuracy=sm.get("accuracy"),
+                      counts=json.dumps(sm.get("correct_counts")), trunc=sm.get("truncation_rate"), cut=_cut_text(sm))
+    if sm.get("failing"):
+        out += fail_head + "\n".join(json.dumps(r, ensure_ascii=False, default=str)[:1500] for r in sm["failing"])
+    return out + foot
 
 
 def _points(x: float) -> str:
@@ -255,11 +294,16 @@ def system_prompt(cfg: dict, *, budget: dict, mode: str = "scratch", gate_n: int
     if mode == "weights":
         who = ("the model being edited: the weight edit you write will be applied to YOUR OWN weights if it passes a "
                "fixed gate, and the edited model becomes the next editor")
-    from .fw01_hooks import rp_on
+    from .fw01_hooks import recipient_on, rp_on
     rp = rp_on(cfg)                          # FW-01: the RP editor interface (lora_code/fw01_hooks.py)
+    rcp = recipient_on(cfg)                  # E3(c): the recipient templates (audit-02 R2-5), both arms the same
+    if rcp and not rp:
+        raise ValueError("fw01.recipient_prompt needs fw01.interface rp")
     if rp:
-        from .fw01_hooks import RP_WHO
-        who = RP_WHO
+        from .fw01_hooks import RECIPIENT_WHO, RECIPIENT_WHOSE, RP_WHO
+        who = RECIPIENT_WHO if rcp else RP_WHO
+        if rcp:
+            whose = RECIPIENT_WHOSE
     tools = "\n".join(f"- {d}" for d in tools_for_mode(mode, cfg=cfg).values())
     wc = cfg.get("weights", {}) or {}
     mm = wc.get("max_modules")
@@ -282,20 +326,25 @@ def system_prompt(cfg: dict, *, budget: dict, mode: str = "scratch", gate_n: int
         text["what"] = text["what"].replace("{tensor_what}", ", dense additions computed by api.tensor_compute (any "
                                             "tensor, any rank)" if tc_on else "")
     text["budget_text"] = BUDGET_GATE.format(unit=text["unit"])   # no api.evaluate, one gate evaluation each
+    from .fw01_hooks import sessions_only as _so
+    if _so(cfg):        # audit-02 #10 / moderator 2026-12-05: isolated runs have a per-session build budget
+        text["budget_text"] = text["budget_text"].replace("Budgets for this generation:", BUDGET_SESSION, 1)
     text["gate"] = gate_text(cfg, gate_n=gate_n, raw_fallback=raw_fallback)
     # the current model's answers on the fixed training set readable when the screen tools are on (2026-11-21)
     text["data_access"] = DATA_ACCESS_SCREEN if "screen_results" in have else DATA_ACCESS
     if rp:                                   # FW-01 RP interface: hidden held-out scoring, BF rule, keep rule
         from rsicore.config import stage_decoding
-        from .fw01_hooks import RP_BUDGET, RP_DATA_ACCESS, RP_SCORING
+        from .fw01_hooks import RECIPIENT_DATA_ACCESS, RECIPIENT_SCORING, RP_BUDGET, RP_DATA_ACCESS, RP_SCORING
         gd = stage_decoding(cfg, "gate") or {}
         text["budget_text"] = RP_BUDGET.format(unit=text["unit"])
-        text["gate"] = RP_SCORING.format(n=int(gd.get("n") or 1), max_tokens=int(gd.get("max_tokens") or 16384))
-        text["data_access"] = RP_DATA_ACCESS
+        text["gate"] = (RECIPIENT_SCORING if rcp else RP_SCORING).format(
+            n=int(gd.get("n") or 1), max_tokens=int(gd.get("max_tokens") or 16384))
+        text["data_access"] = RECIPIENT_DATA_ACCESS if rcp else RP_DATA_ACCESS
     from .tools import paper_tools_enabled, screen_tools_enabled
     if screen_tools_enabled(cfg) and "screen_results" in have:
         from rsicore.config import stage_decoding
-        text["strategies"] += SCREEN_STRATEGY.format(n=int((stage_decoding(cfg, "screen") or {}).get("n") or 1))
+        text["strategies"] += (SCREEN_STRATEGY_RECIPIENT if rcp else SCREEN_STRATEGY).format(
+            n=int((stage_decoding(cfg, "screen") or {}).get("n") or 1))
     if paper_tools_enabled(cfg) and "project_out" in have and not rp:   # RP interface: no recipe (PP §2.2)
         text["strategies"] += PAPER_RECIPE.format(key="edit" if mode == "weights" else "lora",
                                                   tc=" / tensor_compute(vectors=[...])" if tc_on else "")
@@ -308,17 +357,22 @@ def system_prompt(cfg: dict, *, budget: dict, mode: str = "scratch", gate_n: int
             " (changes to non-linear tensors need method.mode weights)")
         text["tensor_vectors"] = TENSOR_VECTORS
         from .tools import lora_kind
+        kind = lora_kind(mode, cfg)
+        loras = TENSOR_LORAS.get(kind, "")
+        if rcp and kind == "merge":          # E3(c): the recipient template (audit-02 R2-5)
+            from .fw01_hooks import RECIPIENT_TENSOR_LORAS_MERGE
+            loras = RECIPIENT_TENSOR_LORAS_MERGE
         text["strategies"] += (TENSOR_STRATEGY_W if mode == "weights" else TENSOR_STRATEGY).format(
-            max_tensors=int(tcs["max_tensors"]), timeout_s=int(tcs["timeout_s"]),
-            loras=TENSOR_LORAS.get(lora_kind(mode, cfg), "").format())
+            max_tensors=int(tcs["max_tensors"]), timeout_s=int(tcs["timeout_s"]), loras=loras.format())
     out = SYSTEM_PROMPT.format(who=who, whose=whose, timeout_s=cfg.get("sandbox", {}).get("timeout_s", 1800),
                                gpu_seconds=float(budget.get("gpu_seconds", 7200)), tools=tools, **text)
     out = _with_tool_protocol(out, cfg, mode=mode)
     if rp:
-        from .fw01_hooks import recipient, recipient_on, rp_system
+        from .fw01_hooks import rp_system
         out = rp_system(out)
-        if recipient_on(cfg):                # E3(c) editor swap: the same recipient wording for both arms
-            out = recipient(out)
+        if rcp:                              # E3(c): every part above is a recipient template; the system prompt
+            from .fw01_hooks import check_recipient   # holds no item text, so the whole of it is checked
+            check_recipient(out, "system prompt")
     return out
 
 
@@ -327,9 +381,7 @@ TOOL_PROTOCOL = """Before answering you may call functions for up to {rounds} ro
 function calls{calls}):
 - run_python(code) runs exploratory code in the program sandbox with the same `api` (look at modules, diagnostics, \
 SVDs, train items, earlier candidates, compare, try constructions and inspect them). Not available there: \
-{missing}; only your final program's result is evaluated, and exploring spends none of the budgets below{gpu_note}.
-- read_record(cid, part) returns the full program or the full feedback of a candidate listed in the latest \
-message{history_read}.{history}
+{missing}; only your final program's result is evaluated, and {explore_budget}.{read_record}{history}
 {persist}
 
 When you are done, reply WITHOUT a function call: a short plan and exactly ONE ```python code block defining"""
@@ -340,6 +392,13 @@ PERSIST_NONE = ("Nothing persists between run_python calls or into your final pr
 PERSIST_SESSION = ("Your run_python calls share ONE Python session for this candidate: variables, imports and handles "
                    "persist from call to call (a timeout or crash restarts the session and loses them). Your final "
                    "program runs separately: it must build what it returns{saved}.")
+# audit-01 #22 / moderator 2026-12-05: the read_record line only when the tool is registered (an isolated run without
+# history has none, lora_code.tools.editor_chat_tools), and the exploration budget stated as it is
+READ_RECORD_LINE = ("\n- read_record(cid, part) returns the full program or the full feedback of a candidate listed in "
+                    "the latest message{history_read}.")
+EXPLORE_FREE = "exploring spends none of the budgets below"
+EXPLORE_GPU = ("exploring spends none of your final program's budget below; the GPU tools there spend their own "
+               "exploration budget of {secs:.0f} GPU-seconds per session")
 HISTORY_READ = " or of any earlier candidate that search_history lists"
 HISTORY_LINE = ("\n- search_history(gen, sort, offset) lists every candidate already tried (this generation's and the "
                 "earlier generations') with what it changed (module types; per type the layers, rank and ||dW||/||W0||, or the weight-edit ops), its note, its target gain, "
@@ -439,9 +498,20 @@ def _with_tool_protocol(text: str, cfg: dict, *, mode: str) -> str:
     missing = [n for n in Workspace.EXPLORE_NEVER + (() if gpu else Workspace.GPU_TOOLS) if n in have]
     miss = (", ".join(f"api.{n}" for n in missing) or "(none)") + \
         (" (the handle 'RAW' still works)" if "raw_lora" in missing else "")
-    note = (f" (the GPU tools there have their own exploration budget of {float(s['explore'].get('gpu_seconds') or 0):.0f}"
-            " GPU-seconds per session)") if gpu else ""
+    xsecs = float(s['explore'].get('gpu_seconds') or 0)
     hist = bool(s.get("history_tool", True))
+    from .fw01_hooks import rp_on, sessions_only
+    if not gpu:
+        explore_budget = EXPLORE_FREE
+    elif rp_on(cfg):    # pre-registered RP wording (E2 / E0_cost), kept verbatim: it already names the own budget
+        explore_budget = (EXPLORE_FREE + f" (the GPU tools there have their own exploration budget of {xsecs:.0f}"
+                          " GPU-seconds per session)")
+    else:               # moderator 2026-12-05: with explore.gpu_tools exploring does spend a (separate) budget
+        explore_budget = EXPLORE_GPU.format(secs=xsecs)
+    # audit-01 #22: an isolated run (fw01.sessions_only) without history registers no read_record
+    # (lora_code.tools.editor_chat_tools); sessions_only runs are generation 0, so there is no past either
+    rr = "" if (sessions_only(cfg) and not hist) else READ_RECORD_LINE.format(
+        history_read=HISTORY_READ if hist else "")
     from .tools import explore_persistent
     if explore_persistent(cfg):              # editor.explore.persistent (2026-11-21)
         persist = PERSIST_SESSION.format(saved=", or load what you saved with api.save_edit(handle, name) via "
@@ -450,8 +520,7 @@ def _with_tool_protocol(text: str, cfg: dict, *, mode: str) -> str:
         persist = PERSIST_NONE
     calls = int(s.get("max_tool_calls") or 0)       # 0 / null = no tool-call cap (rsicore.editor, 2026-11-26)
     para = TOOL_PROTOCOL.format(rounds=rounds, calls=f"; at most {calls} calls in all" if calls else "", missing=miss,
-                                gpu_note=note,
-                                history_read=HISTORY_READ if hist else "", history=HISTORY_LINE if hist else "",
+                                explore_budget=explore_budget, read_record=rr, history=HISTORY_LINE if hist else "",
                                 persist=persist)
     assert REPLY_LINE in text
     return text.replace(REPLY_LINE, para, 1)
@@ -515,6 +584,8 @@ class ContextRenderer:
             s = must_replace(s, *RP_BUDGET_LINE)
         if b.get("gpu_seconds") is not None:
             s += f", {b.get('gpu_seconds_left'):g} of {b['gpu_seconds']:g} GPU-seconds"
+            if b.get("per_session") and not self.rp:   # moderator 2026-12-05 (RP wording kept, see run_report)
+                s += " of this session's own budget"
         s += "."
         prog = sorted(float((c.artifact or {}).get("seconds")) for c in history if (c.artifact or {}).get("seconds") is not None)
         scr = sorted(float(c.cost["screen_s"]) for c in history if isinstance(c.cost, dict) and c.cost.get("screen_s"))

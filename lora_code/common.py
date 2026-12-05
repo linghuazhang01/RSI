@@ -280,3 +280,45 @@ def replica_memory(args: list, cfg: dict) -> list[str]:
         j = args.index("--gpu-memory-utilization")
         args[j + 1] = str(round(float(args[j + 1]) * float(gib) / old, 3))
     return args
+
+
+# ----------------------------------------------------------------------------- candidate failure classes
+# audit-01 #15 (Codex A8): an infrastructure failure (server error / timeout / lost GPU) says nothing about the editor
+# and is retried with the same cid and seed; program failures, no submission and an exhausted budget are candidate
+# results. INFRA_MARK prefixes rsicore.editor's infrastructure EditorReplyErrors (rsicore.editor.INFRA_MARK).
+FAILURE_CLASSES = ("ok", "infra", "program", "no_submission", "budget_exhausted")
+# lora_code.tools.BUDGET_EXHAUSTED (audit-02 #10): the build marks a candidate that ran out of its GPU budget
+BUDGET_EXHAUSTED_PREFIX = "budget exhausted (candidate outcome): "
+INFRA_RETRIES = 2              # extra attempts (same cid, same program / seed) after an infrastructure failure
+INFRA_MARK = "[infra]"
+_INFRA_TEXT = ("cuda out of memory", "outofmemoryerror", "cuda error", "connection refused", "connectionerror",
+               "connection reset", "remotedisconnected", "broken pipe", "parent closed the channel", "http 500",
+               "http 502", "http 503", "http 504", "bad gateway", "service unavailable", "editor chat failed",
+               "nccl", "device-side assert", "no space left on device")
+
+
+def failure_class(error: str | None, artifact: dict | None = None) -> tuple[str, str]:
+    """(class, detail) of one candidate record (rsicore.search Candidate error / artifact). Classes: ok (built, a
+    change); no_submission (no program, an empty or context-rejected reply, or {"lora": None}: detail "kept");
+    budget_exhausted (the BUDGET_EXHAUSTED prefix or BudgetExceeded: a candidate outcome, never infra / retried); infra (INFRA_MARK editor errors, our own build code raising, or a
+    program that died of a server / GPU / channel failure); program (anything else the program did: its exception, a
+    timeout of the program's wall clock, a bad return value, failed checks)."""
+    if not error:
+        if artifact is not None and (artifact.get("keep") or not artifact.get("modules")):
+            return "no_submission", "kept"
+        return ("ok", "") if artifact is not None else ("no_submission", "no artifact")
+    e = str(error)
+    head, low = e.split("\n", 1)[0], e.lower()
+    if e.startswith(BUDGET_EXHAUSTED_PREFIX):     # moderator 2026-12-05: checked first, never infra
+        return "budget_exhausted", head[:200]
+    if INFRA_MARK in head:
+        return "infra", head[:200]
+    if head.startswith(("editor failed", "no ```python block", "no program")):
+        return "no_submission", head[:200]
+    if head.startswith("build_fn raised"):
+        return "infra", head[:200]
+    if "budgetexceeded" in low or "budget '" in low:
+        return "budget_exhausted", head[:200]
+    if head.startswith("program failed") and any(k in low for k in _INFRA_TEXT):
+        return "infra", head[:200]
+    return "program", head[:200]

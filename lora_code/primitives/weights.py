@@ -210,7 +210,8 @@ class WeightStore:
 
     def svd(self, short: str, k: int = 16):
         """Top-k singular triplets of W (U [out,k], S [k], V [in,k]); exact for small matrices,
-        randomized (torch.svd_lowrank, 6 power iterations) otherwise; cached on disk per model."""
+        randomized (_rand_svd: torch.svd_lowrank's algorithm with a local seeded generator, 6 power iterations)
+        otherwise; cached on disk per model."""
         cache = None if self.cache_dir is None else self.cache_dir / f"svd_{self.fingerprint}" / f"{short}.k{k}.pt"
         if cache is not None and cache.exists():
             return _top_svd(None, k, cache)
@@ -280,6 +281,20 @@ class OverlayStore:
                         self.base.cache_dir / f"svd_{self.base.fingerprint}_{self._digest(short)}" / f"{short}.k{k}.pt")
 
 
+def _rand_svd(w, q: int, niter: int, seed: int = 0):
+    """Randomized SVD (Halko et al.; the algorithm of torch.svd_lowrank) with a LOCAL torch.Generator, so it neither
+    resets nor reads the process-global RNG that concurrent tool threads share (audit-02 #13). -> (U, S, V)."""
+    import torch
+    g = torch.Generator(device=w.device).manual_seed(int(seed))
+    R = torch.randn(w.shape[1], q, generator=g, device=w.device, dtype=w.dtype)
+    Q = torch.linalg.qr(w @ R).Q
+    for _ in range(int(niter)):
+        Q = torch.linalg.qr(w.mT @ Q).Q
+        Q = torch.linalg.qr(w @ Q).Q
+    Ub, S, Vh = torch.linalg.svd(Q.mT @ w, full_matrices=False)
+    return Q @ Ub, S, Vh.mT
+
+
 def _top_svd(w, k: int, cache):
     """Top-k singular triplets (U [out,k], S [k], V [in,k]) of w, cached at `cache` (a .pt path) when given."""
     import torch
@@ -291,8 +306,7 @@ def _top_svd(w, k: int, cache):
         U, S, Vh = torch.linalg.svd(w, full_matrices=False)
         U, S, V = U[:, :k], S[:k], Vh[:k].T
     else:
-        torch.manual_seed(0)
-        U, S, V = torch.svd_lowrank(w, q=min(m, k + 16), niter=6)
+        U, S, V = _rand_svd(w, q=min(m, k + 16), niter=6, seed=0)
         U, S, V = U[:, :k], S[:k], V[:, :k]
     U, S, V = U.float().cpu().contiguous(), S.float().cpu().contiguous(), V.float().cpu().contiguous()
     if cache is not None:

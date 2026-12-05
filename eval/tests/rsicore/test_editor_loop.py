@@ -676,19 +676,21 @@ def test_reply_timeout_forces_final_turn_without_retry(tmp_path, fake, monkeypat
     assert ed.propose("m") == "DRAFT = 1\n" and ed.last_stats["stop"] == "fallback"
     assert seen[-1] == ("none", 3600) and "timed out" in ed.last_stats["error"]
     # final turn times out without a fallback -> EditorReplyError (not a fatal RuntimeError), recorded as failed
+    # (infra_retries=0 here: the live retries of an infrastructure failure are tested in lora_code/tests)
     seen = _timeout_post(monkeypatch, [False, True])
     srv = fake([tool_turn(), {"content": f"```python\n{NEXT}```"}])
-    ed = mk(tmp_path, srv, FakeTools(), name="f.jsonl", tool_rounds=1)
+    ed = mk(tmp_path, srv, FakeTools(), name="f.jsonl", tool_rounds=1, infra_retries=0)
     with pytest.raises(EditorReplyError, match="timed out"):
         ed.propose("m0", ctx={"cid": "s0"})
     assert len(seen) == 2 and ed.propose("m1", ctx={"cid": "s1"}) == NEXT
     tr = lines(tmp_path / "f.jsonl")
     assert [(l["p"], bool(l.get("failed"))) for l in tr if l.get("final")] == [(0, True), (1, False)]
     assert [m["content"] for m in ed._prompt_history() if m["role"] == "user"] == ["m1"]
-    ed2 = mk(tmp_path, fake([]), FakeTools(), name="f.jsonl", tool_rounds=1)     # restart: replays both
-    with pytest.raises(EditorReplyError, match="timed out"):
-        ed2.propose("m0", ctx={"cid": "s0"})
-    assert ed2.propose("m1", ctx={"cid": "s1"}) == NEXT and ed2.n_calls == 0
+    # restart (audit-01 #15): the recorded timeout is an infrastructure failure and is NOT replayed: m0 runs live
+    seen = _timeout_post(monkeypatch, [])
+    ed2 = mk(tmp_path, fake([tool_turn(), {"content": f"```python\n{NEXT}```"}]), FakeTools(), name="f.jsonl",
+             tool_rounds=1)
+    assert ed2.propose("m0", ctx={"cid": "s0"}) == NEXT and ed2.n_calls == 2
 
 
 def test_final_turn_context_error_uses_fallback(tmp_path, fake):

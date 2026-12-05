@@ -11,8 +11,8 @@ One Editor per thread (its own history). One proposal = one call of propose():
     the code is the last ```python block of the reply ("" if none) -- the behaviour before 2026-11-21.
   * otherwise the tool loop (2026-11-21): the model may call the chat tools (rsicore.chat_tools: run_python,
     read_record, search_history) for up to tool_rounds turns ("round" = one model turn with tool calls, however many parallel
-    calls), then one forced final turn with tool_choice "none" (a notice is appended to the last tool message,
-    never a new user message). The proposal ends with a reply WITHOUT tool calls that holds a ```python block.
+    calls), then one forced final turn with tool_choice "none" (a notice is appended to the last tool message, or
+    to the proposal's last user message when the loop is still empty; never a new user message). The proposal ends with a reply WITHOUT tool calls that holds a ```python block.
     Empty / cut-at-length / unparsed "<tool_call>" replies get up to 2 nudges during the tool rounds and one
     more on the forced final turn (still tool_choice "none"). A final program that check_program rejects
     (2026-11-22: syntax error, no def main(api), skeleton / `...` placeholders, no return value, names bound
@@ -50,7 +50,8 @@ Transcript (jsonl, format 2): a system line {"role": "system", ..., "format": 2}
   {p, role: assistant, final: true, content, reasoning, code, usage, finish_reason, stats}
   {p, role: assistant, final: true, failed: true, code: "", error}  (EditorReplyError: not in the history)
 On construction the transcript is reloaded. propose() with the same user message as the next COMPLETE recorded
-proposal replays it (collapsed history, recorded code and stats; a failed one raises EditorReplyError again)
+proposal replays it (collapsed history, recorded code and stats; a failed one raises EditorReplyError again, except
+an infrastructure failure -- INFRA_MARK, a final-turn timeout -- which is never replayed and runs live, audit-01 #15)
 without calling the model or any tool; a different message drops the rest of the record; a trailing
 incomplete proposal (crash inside the loop) is discarded and run again live; the file is rewritten at the
 first live proposal. Resume (search skips the cids it already recorded): when ctx carries a cid, the leading
@@ -234,7 +235,27 @@ def check_program(code: str, *, names: bool = True) -> str | None:
 
 class EditorReplyError(RuntimeError):
     """The editor could not produce a reply for this proposal (context errors even after compaction and the
-    forced final turn). search records an empty candidate with this error and continues."""
+    forced final turn). search records an empty candidate with this error and continues. A message starting with
+    INFRA_MARK is an infrastructure failure (the final turn timed out): retried live up to infra_retries times and
+    never replayed from the transcript (audit-01 #15)."""
+
+
+INFRA_MARK = "[infra]"          # = lora_code.common.INFRA_MARK (the failure-class marker)
+
+
+def _infra_failure(msg) -> bool:
+    return str(msg or "").startswith(INFRA_MARK)
+
+
+def _policy_hook(policy, name: str):
+    """A mock policy's optional hook (e.g. .diagnosis), also through wrappers that keep the policy as .inner."""
+    seen = 0
+    while policy is not None and seen < 8:
+        fn = getattr(policy, name, None)
+        if callable(fn):
+            return fn
+        policy, seen = getattr(policy, "inner", None), seen + 1
+    return None
 
 
 class _ContextError(Exception):
@@ -255,6 +276,8 @@ def extract_python(text: str) -> str:
     text = _THINK.sub("", text or "")
     if "</think>" in text:
         text = text.split("</think>", 1)[1]
+    if "<think>" in text:           # audit-02 #22 (agy P-M7): an unclosed thinking block is never the program
+        text = text.split("<think>", 1)[0]
     blocks = _BLOCK.findall(text)
     return blocks[-1].strip("\n") + "\n" if blocks else ""
 
@@ -374,7 +397,10 @@ class Editor:
                  context_tokens: int | None = None, tool_result_chars: int = 6000, compact_at: float = 0.6,
                  keep_tool_rounds: int = 8, keep_reasoning_rounds: int = 2, reasoning_passback: str = "think_tag",
                  history_keep: int | None = None, clock=None, diagnosis_first: str | None = None,
-                 diagnosis_done: str | None = None):
+                 diagnosis_done: str | None = None, infra_retries: int = 2):
+        # infra_retries (audit-01 #15): live re-runs of a proposal whose EditorReplyError is an infrastructure failure
+        # (INFRA_MARK: the final turn timed out), same user message and seed
+        self.infra_retries = max(0, int(infra_retries or 0))
         # diagnosis_first (2026-12-05, FW-01 RP interface): the first request of every proposal goes out without
         # tools (tool_choice none) with this text appended to the user message; its reply stays in the proposal's
         # context, followed by diagnosis_done, and the tool loop starts after it. Not a tool round.
@@ -656,6 +682,11 @@ class Editor:
         cid = (ctx or {}).get("cid")
         if self._replay:
             self._skip_recorded(cid)
+        # audit-01 #15: a recorded infrastructure failure of this message is not replayed (it says nothing about the
+        # editor): it is consumed as a failed attempt and the proposal runs again (or the recorded retry replays)
+        while (self._replay and self._replay[0]["user"] == user_msg and self._replay[0].get("failed")
+               and _infra_failure((self._replay[0]["final"] or {}).get("error"))):
+            self._consume(self._replay.pop(0))
         if self._replay:
             rec = self._replay[0]
             if rec["user"] == user_msg:
@@ -671,6 +702,20 @@ class Editor:
         if self._stale:                 # file may hold unconsumed / torn lines: rewrite to the live history
             self._write_all()
             self._stale = False
+        attempt = 0
+        while True:
+            try:
+                code = self._propose_live(user_msg, ctx, cid)
+            except EditorReplyError as e:
+                if attempt < self.infra_retries and _infra_failure(e):
+                    attempt += 1        # same message, same seed (audit-01 #15)
+                    continue
+                raise
+            if attempt and isinstance(self.last_stats, dict):
+                self.last_stats["infra_retries"] = attempt
+            return code
+
+    def _propose_live(self, user_msg: str, ctx: dict | None, cid) -> str:
         p = self._n
         lines = []
 
@@ -743,10 +788,14 @@ class Editor:
 
         if self.diagnosis_first:
             dbase = base[:-1] + [dict(base[-1], content=str(base[-1]["content"]) + "\n\n" + self.diagnosis_first)]
+            mock_diag = _policy_hook(self.mock_policy, "diagnosis")   # audit-02 P-m5: the mock writes a diagnosis
             try:
-                r = (self._mock_reply(dbase, p, 0, True) if self.mock_policy is not None else
-                     self._http_reply(dbase, force=True, max_tokens=self.turn_max_tokens,
-                                      timeout=float(self.timeout_s), retry_timeout=False))
+                if self.mock_policy is not None and mock_diag is not None:
+                    r = _Reply(str(mock_diag([dict(m) for m in dbase]) or ""), None, [], "stop", {"mock": True})
+                else:
+                    r = (self._mock_reply(dbase, p, 0, True) if self.mock_policy is not None else
+                         self._http_reply(dbase, force=True, max_tokens=self.turn_max_tokens,
+                                          timeout=float(self.timeout_s), retry_timeout=False))
             except (_ContextError, _ReplyTimeout) as e:
                 # the proposal continues with the tool loop; the failure goes into the candidate's cost record
                 st["diagnosis"] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
@@ -770,8 +819,15 @@ class Editor:
                                    "tool_call_text": ("<tool_call" in txt) or ("<function" in txt)}
                 emit({"p": p, "role": "event", "kind": "diagnosis",
                       "detail": {"content": r.content, "reasoning": r.reasoning, "finish": r.finish}})
+                done = self.diagnosis_done or "Continue."
+                if not txt.strip():
+                    # audit-01 #20 (agy B-M3): an empty diagnosis is not acknowledged as recorded
+                    why = "cut at the token limit" if r.finish == "length" else "empty"
+                    done = (f"No diagnosis was recorded (your reply was {why}). "
+                            + done.replace("Diagnosis recorded. ", ""))
+                    st["diagnosis"]["acknowledged"] = False
                 base = dbase + [{"role": "assistant", "content": r.content or ""},
-                                {"role": "user", "content": self.diagnosis_done or "Continue."}]
+                                {"role": "user", "content": done}]
 
         def elapsed():
             return self.clock() - t0
@@ -813,8 +869,11 @@ class Editor:
                 tgt = next((e for e in reversed(loop) if e["t"] in ("tool", "nuser")), None)
                 if tgt is not None:
                     tgt["notice"] = notice
+                else:                   # audit-01 #20: nothing in the loop yet -> the proposal's last user message
+                    base = base[:-1] + [dict(base[-1], content=str(base[-1]["content"]) + notice)]
                 emit({"p": p, "role": "event", "kind": "forced_final",
-                      "detail": {"reason": forced_by, "rounds": st["rounds"], "notice": notice if tgt else None}})
+                      "detail": {"reason": forced_by, "rounds": st["rounds"], "notice": notice,
+                                 "on": "loop" if tgt is not None else "user_message"}})
             cap = self.max_tokens if final else self.turn_max_tokens
             msgs = base + self._render(loop)
             mt = cap
@@ -859,7 +918,7 @@ class Editor:
                 if not final:
                     forced_by = "timeout"
                     continue
-                return give_up(f"editor reply timed out after {timeout:.0f}s on the final turn: {e}")
+                return give_up(f"{INFRA_MARK} editor reply timed out after {timeout:.0f}s on the final turn: {e}")
             self.n_calls += 1
             st["model_calls"] += 1
             u = r.usage or {}

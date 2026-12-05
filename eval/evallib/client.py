@@ -19,6 +19,36 @@ import httpx
 from .common import CACHE_DIR
 
 
+# audit-02 #19 (Codex M11, agy P-M6): finish states of a complete choice; anything else (None, "abort", "error") is an
+# incomplete reply
+FINISH_OK = ("stop", "length", "tool_calls")
+
+
+def response_problem(resp, payload: dict) -> str | None:
+    """Why an HTTP-200 chat completion is not a complete reply to `payload` (None = complete): exactly payload["n"]
+    (default 1) choices with indices 0..n-1, each with a message and an allowed finish_reason. An incomplete reply is
+    retried like a server error and never cached."""
+    if not isinstance(resp, dict):
+        return "reply is not a JSON object"
+    chs = resp.get("choices")
+    if not isinstance(chs, list) or not chs:
+        return "no choices"
+    n = int(payload.get("n") or 1)
+    if len(chs) != n:
+        return f"{len(chs)} of {n} choices"
+    if not all(isinstance(c, dict) for c in chs):
+        return "a choice that is not an object"
+    idx = sorted(c.get("index", k) for k, c in enumerate(chs))
+    if idx != list(range(n)):
+        return f"choice indices {idx[:8]}"
+    for c in chs:
+        if not isinstance(c.get("message"), dict):
+            return "a choice without a message"
+        if c.get("finish_reason") not in FINISH_OK:
+            return f"finish_reason {c.get('finish_reason')!r}"
+    return None
+
+
 def cache_key(payload: dict, tag: str) -> str:
     blob = json.dumps({"payload": payload, "tag": tag}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode()).hexdigest()
@@ -50,8 +80,10 @@ class ChatClient:
         k = cache_key(payload, self.cache_tag)
         cp = self._cache_path(k)
         if self.use_cache and cp.exists():
-            self.stats["cache_hits"] += 1
-            return json.loads(cp.read_text())
+            cached = json.loads(cp.read_text())
+            if response_problem(cached, payload) is None:      # an incomplete cached reply is fetched again
+                self.stats["cache_hits"] += 1
+                return cached
         async with self.sem:
             delay = 1.0
             last_err = None
@@ -61,17 +93,23 @@ class ChatClient:
                     r = await client.post(self.url, json=payload, headers=self.headers, timeout=self.timeout)
                     if r.status_code == 200:
                         resp = r.json()
-                        resp["_latency_s"] = round(time.time() - t0, 3)
-                        self.stats["requests"] += 1
-                        if self.use_cache:
-                            cp.parent.mkdir(parents=True, exist_ok=True)
-                            tmp = cp.with_suffix(".tmp")
-                            tmp.write_text(json.dumps(resp, ensure_ascii=False))
-                            tmp.replace(cp)
-                        return resp
-                    last_err = f"HTTP {r.status_code}: {r.text[:500]}"
-                    if r.status_code < 500 and r.status_code not in (408, 409, 429):
-                        break  # client error: do not retry
+                        why = response_problem(resp, payload)
+                        if why is None:
+                            resp["_latency_s"] = round(time.time() - t0, 3)
+                            self.stats["requests"] += 1
+                            if self.use_cache:
+                                cp.parent.mkdir(parents=True, exist_ok=True)
+                                tmp = cp.with_suffix(f".tmp{os.getpid()}")
+                                tmp.write_text(json.dumps(resp, ensure_ascii=False))
+                                tmp.replace(cp)
+                            return resp
+                        # HTTP 200 but empty / partial (audit-02 #19): retried; a failure if it persists
+                        self.stats["incomplete"] = self.stats.get("incomplete", 0) + 1
+                        last_err = f"incomplete reply: {why}"
+                    else:
+                        last_err = f"HTTP {r.status_code}: {r.text[:500]}"
+                        if r.status_code < 500 and r.status_code not in (408, 409, 429):
+                            break  # client error: do not retry
                 except (httpx.HTTPError, json.JSONDecodeError) as e:
                     last_err = f"{type(e).__name__}: {e}"
                 if attempt < self.retries:
@@ -97,7 +135,8 @@ def choice_view(resp: dict) -> list[dict]:
     if "_error" in resp:
         return []
     out = []
-    for ch in resp.get("choices", []):
+    chs = [c for c in resp.get("choices") or [] if isinstance(c, dict)]
+    for ch in sorted(chs, key=lambda c: c.get("index", 0)):     # sample k = choice index k (audit-02 #19)
         m = ch.get("message") or {}
         out.append({
             "content": m.get("content") or "",

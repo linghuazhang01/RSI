@@ -12,8 +12,9 @@ pilot     reads the pilot's run directory READ-ONLY: the locked run_config.yaml 
           sample that hit max_tokens scores 0; the truncation split "cut in thinking" / "cut while answering"), gives
           each option's high-cap interval [a, a + p] (a = strict accuracy, p = truncation rate) and classifies every
           generation as "certainly the same winner" / "possibly a different winner" / "records incomplete" (keeping the
-          parent counts as an option). It also checks which FW-01 ids appear anywhere in the editor transcripts and
-          evaluation records (history exposure) and hashes the pilot's training set.
+          parent counts as an option). History exposure of the FW-01 ids in three categories (appeared in an
+          evaluation / sent to the editor / editor log missing); only complete editor logs prove non-exposure.
+          --test KEY=DIR reads the MERGED simple_math_test.jsonl under DIR (shards _part<k>/ skipped).
 null      pseudo-candidates from E2's M_0 records (16 samples per item, seed blocks 0..3): per replicate and item,
           2 random blocks are the parent (8 samples; the first is the aligned view) and each pseudo-candidate draws 4
           samples from the other 2 blocks, so a pseudo-candidate never shares a sample with the parent's view
@@ -27,7 +28,6 @@ simulate  constructed inputs (small-and-certain positive; all-zero over-selectio
 from __future__ import annotations
 
 import argparse
-import glob
 import hashlib
 import json
 import random
@@ -72,7 +72,10 @@ def _as_list(v, n):
 
 def sample_states(r: dict) -> list[dict]:
     """Per sample of one stored record: score as stored (orig, already normalised by rsicore.evaluate), finish, and
-    whether a length cut happened inside thinking (no reasoning, no </think> in the output) or while answering."""
+    whether a length cut happened inside thinking or while answering. The test reads the qwen3 reasoning parser's
+    split (fw01.gen.cut_in_thinking, audit-01 #3): an unterminated thinking is filed under `reasoning` with an empty
+    answer, so "no reasoning" (the old test) called nearly every thinking cut a cut while answering."""
+    from fw01.gen import cut_in_thinking
     ss = r.get("sample_scores") or ([r.get("score")] if r.get("score") is not None else [])
     n = len(ss)
     fr = _as_list(r.get("finish_reason"), n)
@@ -80,7 +83,7 @@ def sample_states(r: dict) -> list[dict]:
     out = []
     for i in range(n):
         cut = fr[i] == "length"
-        in_think = cut and not reas[i] and "</think>" not in str(outs[i] or "")
+        in_think = cut and cut_in_thinking(outs[i], reas[i])
         out.append({"orig": float(ss[i] or 0), "finish": fr[i], "cut": cut, "cut_thinking": in_think,
                     "cut_answer": cut and not in_think, "strict": 0.0 if cut else float(ss[i] or 0)})
     return out
@@ -110,6 +113,24 @@ def gen_records(gd: Path) -> dict:
     return out
 
 
+SHARD_RE = re.compile(r"^_part\d+$")
+
+
+def merged_test_file(d: Path, name: str = "simple_math_test.jsonl") -> Path:
+    """The merged test-500 record file under d (audit-01 #2). rsicore.evaluate writes per-replica shards to
+    out_dir/_part{i}/ and the merged file to out_dir/, and keeps the shards; "_" sorts before "s", so the old
+    sorted(glob)[0] read a shard. Shards are skipped; zero or several merged files are refused (no silent pick)."""
+    allf = sorted(Path(d).glob(f"**/{name}"))
+    merged = [f for f in allf if not any(SHARD_RE.match(p) for p in f.relative_to(d).parts[:-1])]
+    if len(merged) == 1:
+        return merged[0]
+    if not merged:
+        raise SystemExit(f"{d}: no merged {name} (found {len(allf)} shard file(s) only: "
+                         f"{[str(x) for x in allf[:4]]}); point --test at the evaluation directory with the merged file")
+    raise SystemExit(f"{d}: {len(merged)} merged {name} files, ambiguous: {[str(x) for x in merged[:6]]}; "
+                     "point --test at the one evaluation directory")
+
+
 def winner_class(options: dict, winner: str | None) -> str:
     """options = {name: [lo, hi]} incl. 'parent'. Certain = the recorded choice's lower bound exceeds every other
     option's upper bound; else possible switch."""
@@ -120,10 +141,78 @@ def winner_class(options: dict, winner: str | None) -> str:
         else "possibly_different_winner"
 
 
+def _transcript_ids(f: Path) -> tuple[set, bool]:
+    """(ids in an editor transcript, every line parsed). A transcript line holds the messages exchanged with the
+    editor (system / user / tool results / the editor's replies): an id in it was sent to the editor."""
+    ids, ok = set(), True
+    try:
+        for line in f.read_text(errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                json.loads(line)
+            except json.JSONDecodeError:
+                ok = False
+            ids |= set(ID_RE.findall(line))
+    except OSError:
+        return set(), False
+    return ids, ok
+
+
+def exposure(run_dir: Path, protocol: dict) -> dict:
+    """History exposure of the FW-01 ids in the pilot, three categories kept apart (audit-01 #12):
+    appeared_in_evaluation = the id is in an evaluation / gate / candidate record of a generation (it was answered,
+    which by itself is not exposure to the editor); sent_to_editor = the id is in an editor transcript (it was in a
+    message the editor received or wrote); log_missing = generations whose editor transcripts are absent or damaged
+    (one complete thread_<t>.jsonl per session thread, protocol search.threads). Non-exposure of a role is proven
+    only when every generation that ran sessions has complete transcripts AND none of them contains a role id."""
+    from fw01 import splits as S
+    threads = protocol.get("search.threads")
+    sent, evaluated, gens = set(), set(), []
+    for gd in sorted(run_dir.glob("gen_*")):
+        ran = any((gd / x).exists() for x in ("candidates.jsonl", "gate.json", "editor"))
+        tr = sorted((gd / "editor").glob("thread_*.jsonl")) if (gd / "editor").exists() else []
+        damaged = []
+        for f in tr:
+            ids, ok = _transcript_ids(f)
+            sent |= ids
+            if not ok:
+                damaged.append(f.name)
+        for f in gd.glob("**/*.json*"):
+            if f.parent == gd / "editor" or not f.is_file():
+                continue
+            try:
+                evaluated |= set(ID_RE.findall(f.read_text(errors="ignore")))
+            except OSError:
+                continue
+        if not ran:
+            continue
+        complete = (threads is not None and len(tr) == int(threads) and not damaged)
+        gens.append({"gen": gd.name, "transcripts": len(tr), "expected": threads, "damaged": damaged,
+                     "complete": bool(complete)})
+    missing = [g["gen"] for g in gens if not g["complete"]]
+    covered = bool(gens) and not missing
+    roles = dict(S.load()["roles"])
+    roles["panel_test"] = S.panel_test_ids()
+
+    def cat(ids):
+        v = set(ids)
+        s = len(v & sent)
+        return {"n": len(v), "appeared_in_evaluation": len(v & evaluated), "sent_to_editor": s,
+                # ids not seen in the logs we have, but the logs are incomplete: neither exposed nor cleared
+                "log_missing_unverified": 0 if covered else len(v - sent),
+                "non_exposure_proven": bool(covered and s == 0)}
+    return {"generations": gens, "generations_with_sessions": len(gens), "log_missing_generations": missing,
+            "coverage_complete": covered, "threads_expected": threads,
+            "ids_sent_to_editor": len(sent), "ids_appeared_in_evaluation": len(evaluated),
+            "roles": {r: cat(v) for r, v in roles.items()},
+            # kept for the old report readers: overlap = sent to the editor (the exposure that matters)
+            "overlap": {r: len(set(v) & sent) for r, v in roles.items()}}
+
+
 def pilot(run_dir: Path, out: Path, tests: dict) -> dict:
     import yaml
 
-    from fw01 import splits as S
     rep = {"run_dir": str(run_dir), "read_only": True}
     lock = yaml.safe_load((run_dir / "run_config.yaml").read_text()) if (run_dir / "run_config.yaml").exists() else {}
     cfg = (lock or {}).get("paper_cfg") or {}
@@ -178,30 +267,18 @@ def pilot(run_dir: Path, out: Path, tests: dict) -> dict:
     # endpoints on the test 500 (author-seen scores): Δ_hi ∈ [Δ_16k − p_0, Δ_16k + p_end] (strict accuracies)
     ep = {}
     for key, d in tests.items():
-        fs = sorted(Path(d).glob("**/simple_math_test.jsonl"))
-        if fs:
-            ep[key] = {"path": str(fs[0]), **file_summary(read_records(fs[0]))}
+        f = merged_test_file(Path(d))
+        ep[key] = {"path": str(f), **file_summary(read_records(f))}
     if "m0" in ep and "m_end" in ep:
         a0, p0, a1, p1 = ep["m0"]["strict"], ep["m0"]["trunc"], ep["m_end"]["strict"], ep["m_end"]["trunc"]
         ep["delta_16k_strict"] = a1 - a0
         ep["delta_16k_orig"] = ep["m_end"]["orig"] - ep["m0"]["orig"]
         ep["delta_hi_bounds"] = [a1 - (a0 + p0), (a1 + p1) - a0]
     rep["endpoints_test"] = ep
-    # history exposure: FW ids appearing in transcripts / tool logs / evaluation records of the pilot
-    seen, scanned = set(), 0
-    for f in list(run_dir.glob("gen_*/editor/*.jsonl")) + list(run_dir.glob("gen_*/**/*.json*")):
-        try:
-            seen |= set(ID_RE.findall(f.read_text(errors="ignore")))
-            scanned += 1
-        except OSError:
-            continue
-    roles = S.load()["roles"]
-    rep["exposure"] = {"files_scanned": scanned, "ids_seen": len(seen),
-                       "overlap": {r: len(set(v) & seen) for r, v in roles.items()},
-                       "panel_test_overlap": len(set(S.panel_test_ids()) & seen),
-                       "transcripts_found": bool(list(run_dir.glob("gen_*/editor/*.jsonl")))}
-    if not rep["exposure"]["transcripts_found"]:
-        rep["exposure"]["note"] = "no editor transcripts: P_dev is marked 历史暴露未核实 (02 E0 decision rule)"
+    rep["exposure"] = exposure(run_dir, rep["protocol"])
+    if not rep["exposure"]["coverage_complete"]:
+        rep["exposure"]["note"] = ("editor logs incomplete: non-exposure is NOT proven; P_dev is marked "
+                                   "历史暴露未核实 (02 E0 decision rule)")
     out.mkdir(parents=True, exist_ok=True)
     (out / "pilot_reconcile.json").write_text(json.dumps(rep, indent=1, default=str))
     print(json.dumps({"generations": [(g["gen"], g["accepted"], g["class"]) for g in gens],
@@ -289,7 +366,7 @@ def null(dirs: list[Path], out: Path, reps: int, boot_reps: int, n_boot: int, de
                                   calib={"Z_ok": True}, any_pass=_any_pass(pool))["branch"]
             branches[br] = branches.get(br, 0) + 1
             fam = PL.three_arm_family(b)["family"]
-            holm_any.append(int(any(v["reject"] for v in fam.values())))
+            holm_any.append(int(any(v["raw_reject"] for v in fam.values())))
 
     def q(v):
         a = np.asarray(v, dtype=float)

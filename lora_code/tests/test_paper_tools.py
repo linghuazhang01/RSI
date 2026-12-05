@@ -75,7 +75,7 @@ def test_settings_and_tool_surface():
     for mode in ("scratch", "weights", "edit"):
         t = tools_for_mode(mode, cfg=simple)
         assert new <= set(t) and "evaluate" not in t and "source='own'" in t["acts"]
-        assert "vectors=None" in t["tensor_compute"] and "level='gate'" in t["compare"]
+        assert "vectors=None" in t["tensor_compute"] and "'gate' when a candidate" in t["compare"]   # audit-02 T-m
     bare = tools_for_mode("scratch", cfg=dict(simple, search={}, tools={}))   # absent keys: paper + screen tools on
     assert new <= set(bare) and "evaluate" not in bare
     t = tools_for_mode("scratch", cfg=dict(simple, tools={"paper_tools": False}))
@@ -193,7 +193,7 @@ def test_save_load_scoped_to_candidate(tmp_path):
     with pytest.raises(ValueError):
         _call(ws, "save_edit", handle=lo, name="../x")
     ws.end_program("g00_t0_s00~x")
-    assert (tmp_path / "saved" / "g00_t0_s00" / "best.json").exists()
+    assert (tmp_path / "saved" / "g00_t0_s00" / "best.obj.json").exists()   # audit-02 #12
     ws.begin_program("g00_t0_s00")                       # its final program (a later thread / process step)
     got = _call(ws, "load_edit", name="best")
     assert ws._get(got["lora"]).modules() == [mod] and ws._get(got["lora"]).max_rank() == 1
@@ -234,7 +234,7 @@ def test_persistent_explore_api(tmp_path):
     assert ws._time_left() == pytest.approx(30, abs=2)
     assert api.call("inspect", {"lora": h})["modules"] == 0          # the handle persists across calls
     api.call("save_edit", {"handle": h, "name": "keep"})
-    assert (tmp_path / "saved" / "g00_t0_s00" / "keep.json").exists()
+    assert (tmp_path / "saved" / "g00_t0_s00" / "keep.obj.json").exists()   # audit-02 #12
     cleanup()
     with pytest.raises(KeyError):
         ws._get(h)

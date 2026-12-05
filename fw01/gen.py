@@ -22,6 +22,12 @@ sample cut inside thinking and grades one cut after </think>; `orig` reproduces 
 Output (DIR): records.jsonl (one line per item: {"id", "samples": [...]}, ladder schema, see fw01.ladder), meta.json,
 tokens/*.jsonl.gz (prompt / completion token ids, --keep-tokens), errors.jsonl. Resumable: finished (item, block)
 pairs are skipped; BF is (re)done for any triggered sample that lacks it.
+Retained per sample (audit-02 #16): the native answer text (`answer_text`, the server's split), the decoded answer
+region of every cut reading (`orig_text`), the forced answer (`bf_text`, `bf_finish`), the stop state (`state`: stop /
+cut_thinking / cut_answer) and, with spec split_check (E0 smoke), the text comparison of the server split with the
+ids (`split_check`). Identity: job_lock.json (resume must match: items, decoding, BF protocol, grader version and the
+serving runtime = vLLM version + effective launch flags + VLLM_* env) and manifest.json (one entry per launch:
+generation code / runtime and scoring code / grader, kept apart).
 """
 from __future__ import annotations
 
@@ -101,6 +107,37 @@ def grade_answer_only(text: str | None, reference) -> int:
 BF_INJECT = "\n</think>\n\n"     # RP's BF injection (Paper_Plan.md §2.5 L308, SPEC:134-140), tokenised by the server
 
 
+def cut_in_thinking(content: str | None, reasoning: str | None) -> bool:
+    """A max_tokens cut happened while the model was still thinking, judged from the server's split (audit-01 #3).
+    Under vLLM's qwen3 reasoning parser an unterminated thinking is filed under `reasoning` and `content` is empty;
+    without a parser (or an older one) the whole text, without </think>, comes back as `content` and `reasoning` is
+    empty. The old test `not reasoning and "</think>" not in content` only covered the second case and called every
+    qwen3-parser thinking cut a cut 'while answering'. Here: no </think> in the content AND (no answer text, or no
+    reasoning at all)."""
+    c, r = str(content or ""), str(reasoning or "")
+    return "</think>" not in c and (not c.strip() or not r.strip())
+
+
+SPECIAL_TEXT = ("<|im_end|>", "<|endoftext|>", "<|im_start|>")
+
+
+def norm_answer(text: str | None) -> str:
+    """Answer text normalised for the split check (audit-02 #17): chat special tokens removed, whitespace collapsed
+    (the reasoning parser strips the newlines after </think>; /detokenize keeps the EOS token's text)."""
+    t = str(text or "")
+    for sp in SPECIAL_TEXT:
+        t = t.replace(sp, "")
+    return " ".join(t.split())
+
+
+def stop_state(fin: str | None, te, thinking: bool) -> str:
+    """'stop' (natural stop) | 'cut_thinking' (max_tokens with the thinking still open) | 'cut_answer' (max_tokens
+    after </think>, or with thinking off) -- from the token ids, not from the server's text split."""
+    if fin == "stop":
+        return "stop"
+    return "cut_thinking" if (thinking and te is None) else "cut_answer"
+
+
 # ---------------------------------------------------------------- HTTP
 class Endpoint:
     """One server. Its semaphore is created per event loop: callers may run several asyncio.run() passes over the same
@@ -162,6 +199,15 @@ class Tok:
             self.close_ids[model] = list(r["tokens"])
         return self.close_ids[model]
 
+    async def open(self, client, ep: Endpoint, model: str) -> list[int]:
+        """Token ids of "<think>" (thinking off must not open a thinking block either, audit-02 #17)."""
+        key = "open:" + model
+        if key not in self.close_ids:
+            r = await post(client, ep.base + "/tokenize", {"model": model, "prompt": "<think>",
+                                                         "add_special_tokens": False}, timeout=60)
+            self.close_ids[key] = list(r["tokens"])
+        return self.close_ids[key]
+
     @staticmethod
     async def text(client, ep: Endpoint, model: str, ids: list[int]) -> str:
         r = await post(client, ep.base + "/detokenize", {"model": model, "tokens": ids}, timeout=300)
@@ -214,13 +260,117 @@ def model_fingerprint(path, mock: bool = False) -> str:
             for chunk in iter(lambda: f.read(1 << 24), b""):
                 h.update(chunk)
     fp = h.hexdigest()[:16]
-    known[key] = fp
-    try:
+    try:      # atomic (round-2 C-m4): re-read, merge, write a unique temp file, replace -- never a half-written cache
         cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(known, indent=1))
+        try:
+            known = json.loads(cache.read_text()) if cache.exists() else {}
+        except (OSError, json.JSONDecodeError):
+            known = {}
+        known[key] = fp
+        tmp = cache.with_name(f"{cache.name}.{os.getpid()}.{random.randrange(1 << 30)}.tmp")
+        tmp.write_text(json.dumps(known, indent=1))
+        os.replace(tmp, cache)
     except OSError:
         pass
     return fp
+
+
+# ---------------------------------------------------------------- runtime / code identity (audit-02 #16, M17)
+_VLLM_VERSION: dict = {}
+
+
+def vllm_version() -> str:
+    """vLLM version of the serving stack: the package in this interpreter, else `<vllm> --version` of the binary the
+    servers are launched with (rsicore.servers._vllm_cmd, honours RSI_VLLM). Raises when neither works."""
+    if "v" in _VLLM_VERSION:
+        return _VLLM_VERSION["v"]
+    import importlib.metadata as md
+    try:
+        v = md.version("vllm")
+    except md.PackageNotFoundError:
+        import subprocess
+        from rsicore.servers import _vllm_cmd
+        try:
+            r = subprocess.run(_vllm_cmd() + ["--version"], capture_output=True, text=True, timeout=300)
+            v = (r.stdout.strip().splitlines() or [""])[-1].strip()
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f"cannot determine the vLLM version ({e}); the job lock needs it") from None
+        if r.returncode != 0 or not v:
+            raise RuntimeError(f"cannot determine the vLLM version: {r.stderr[-400:]}")
+    _VLLM_VERSION["v"] = v
+    return v
+
+
+# launch flags that do not change what a request decodes to: where the server listens, and how many adapters it
+# keeps resident (E2 scoring loads more adapters per replica as groups are added; the parent's records must resume)
+_VOLATILE_FLAGS = {"--port": 1, "--host": 1, "--max-loras": 1}
+
+
+def effective_args(cmd: list[str]) -> list[str]:
+    """A vLLM launch command reduced to the flags that define the decoding path (binary path, port, host and
+    --max-loras dropped)."""
+    cmd = [str(x) for x in cmd]
+    if "serve" in cmd:
+        cmd = cmd[cmd.index("serve"):]
+    out, skip = [], 0
+    for x in cmd:
+        if skip:
+            skip -= 1
+            continue
+        k = x.split("=", 1)[0]
+        if k in _VOLATILE_FLAGS:
+            skip = 0 if "=" in x else _VOLATILE_FLAGS[k]
+            continue
+        out.append(x)
+    return out
+
+
+def runtime_identity(servers, mock: bool = False) -> dict:
+    """Serving runtime of a launch for the job lock: the vLLM version, the effective launch arguments (one entry per
+    distinct replica command; replicas differ only in port and GPU) and the VLLM_* environment. Resume compares it,
+    so records generated under another vLLM or other flags are never mixed with new ones (audit-02 #16 / M17)."""
+    if mock:
+        return {"mock": True}
+    if not servers:
+        raise RuntimeError("runtime_identity: no servers (a real job needs the launch it runs on)")
+    args = sorted({json.dumps(effective_args(s.command())) for s in servers})
+    env = {k: v for k, v in sorted(os.environ.items()) if k.startswith("VLLM_") and k != "VLLM_PORT"}
+    if any(getattr(s, "enable_lora", False) for s in servers):
+        env.setdefault("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "True")     # set by VLLMServer.start
+    return {"vllm": vllm_version(), "args": [json.loads(a) for a in args], "env": env}
+
+
+def external_runtime(urls: list[str]) -> dict:
+    """Runtime identity of servers this process did not launch (CLI --endpoint): their /version answers. Launch flags
+    are unknown here and are marked so; a resume must hit servers that report the same."""
+    import httpx
+    vers = []
+    for u in urls:
+        base = u.rstrip("/")[:-3] if u.rstrip("/").endswith("/v1") else u.rstrip("/")
+        try:
+            vers.append(str(httpx.get(base + "/version", timeout=30, trust_env=False).json().get("version")))
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"{u}/version: {e}; cannot identify the serving runtime") from None
+    return {"vllm": sorted(set(vers)), "args": "external server: launch flags not known to fw01.gen"}
+
+
+CODE_PARTS = {"fw01": "fw01/*.py", "grading": ("eval/evallib/graders/basic.py", "eval/evallib/common.py"),
+              "serving": ("eval/rsicore/servers.py",), "adapter_export": ("lora_code/primitives/lora.py",
+                                                                           "lora_code/primitives/naming.py")}
+
+
+def code_manifest() -> dict:
+    """sha256 (16 hex) per code component a record depends on: the fw01 package, the grading code, the server
+    launcher and the PEFT export (audit-02 #16: code_hash() used to scan fw01/*.py only)."""
+    out = {}
+    for name, pat in CODE_PARTS.items():
+        files = sorted((REPO / "fw01").glob("*.py")) if name == "fw01" else [REPO / p for p in pat]
+        h = hashlib.sha256()
+        for p in files:
+            h.update(str(p.relative_to(REPO)).encode())
+            h.update(p.read_bytes() if p.exists() else b"<missing>")
+        out[name] = h.hexdigest()[:16]
+    return out
 
 
 # ---------------------------------------------------------------- one job
@@ -238,6 +388,17 @@ class Job:
                                 | {self.cap})
         self.bf_caps = sorted({int(c) for c in spec.get("bf", []) if int(c) <= self.cap})
         self.keep_tokens = bool(spec.get("keep_tokens", True))
+        if self.bf_caps and not self.keep_tokens:       # the BF pass continues from the kept token ids (C-m4)
+            raise SystemExit(f"{spec.get('out')}: BF at {self.bf_caps} needs the token ids; do not pass "
+                             "--no-keep-tokens / keep_tokens: false with --bf")
+        # E0 split check (audit-02 #17): decode the answer region of every native completion from its token ids and
+        # compare it with the server's own reasoning / content split (smoke calibration runs only: one /detokenize
+        # per sample)
+        self.split_check = bool(spec.get("split_check"))
+        self.mock = bool(spec.get("mock"))
+        if not self.mock and not spec.get("runtime"):
+            raise SystemExit(f"{spec.get('out')}: a real job needs spec['runtime'] (fw01.gen.runtime_identity of its "
+                             "servers) for the job lock (audit-02 #16)")
         # endpoint affinity: indices into the endpoint list that may serve this job (a LoRA adapter is loaded only on
         # its own replica; None = any endpoint, e.g. the base model)
         self.ep_idx = [int(x) for x in spec["endpoints"]] if spec.get("endpoints") is not None else None
@@ -258,11 +419,36 @@ class Job:
                           "dataset": spec.get("dataset"), "pool": spec.get("pool", "pool"),
                           "mock": bool(spec.get("mock")), "identity": spec.get("identity"),
                           "items": items_hash(self.ids, items),
-                          "bf_protocol": {"inject": BF_INJECT, "room": LD.BF_ROOM, "trigger_offset": LD.BF_ROOM}}
+                          "bf_protocol": {"inject": BF_INJECT, "room": LD.BF_ROOM, "trigger_offset": LD.BF_ROOM},
+                          # audit-02 #16: the serving runtime (vLLM version, effective launch flags, VLLM_* env)
+                          "runtime": spec.get("runtime") or {"mock": True},
+                          "split_check": self.split_check, "keep_tokens": self.keep_tokens}
         self._check_lock()
+        self._manifest(spec)
         self.recs = self._load()
         if self.keep_tokens and not spec.get("mock"):
             self._repair_tokens()
+
+    def _manifest(self, spec: dict):
+        """manifest.json: one entry per launch on this directory, generation and scoring identity kept apart
+        (audit-02 #16): generation = runtime + code that produces the token streams and the BF continuations;
+        scoring = grader version + grading code. The lock (resume) checks the runtime and the grader; the manifest
+        also records the code hashes, so a resume under changed fw01 code is visible in the records."""
+        p = self.out / "manifest.json"
+        try:
+            hist = json.loads(p.read_text()) if p.exists() else []
+        except (OSError, json.JSONDecodeError):
+            hist = []
+        code = code_manifest()
+        hist.append({"started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                     "generation": {"runtime": self.lock_info["runtime"], "code": {k: code[k] for k in
+                                                                                    ("fw01", "serving",
+                                                                                     "adapter_export")},
+                                    "identity": spec.get("identity"), "model": self.model},
+                     "scoring": {"grader": self.lock_info["grader"], "code": code["grading"]}})
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(hist, indent=1, default=str))
+        os.replace(tmp, p)
 
     def _repair_tokens(self):
         """Resume safety for the token files (impl-00 round 1, agy MAJOR-4). A process killed while appending a gzip
@@ -303,6 +489,7 @@ class Job:
         if dropped:
             print(f"[fw01.gen] {self.out}: {dropped} block(s) without readable token ids are regenerated",
                   file=sys.stderr)
+            self.compact()          # persisted now (C-m4), not only at the end of the run
 
     def _check_lock(self):
         p = self.out / "job_lock.json"
@@ -370,7 +557,7 @@ class Job:
     def compact(self):
         """Rewrite records.jsonl with one line per item (resume appends)."""
         p = self.out / "records.jsonl"
-        tmp = p.with_suffix(".tmp")
+        tmp = p.with_name("records.jsonl.compact.tmp")
         with open(tmp, "w") as f:
             for i in self.ids:
                 if i in self.recs:
@@ -394,6 +581,7 @@ async def gen_block(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, bloc
     if job.keep_tokens and job.bf_caps and prompt_ids is None:      # fail now, not hours later in the BF pass
         raise RuntimeError("server did not return prompt_token_ids (needed for the BF continuation)")
     thinking = bool(job.dec.get("thinking", True))
+    opener = None if thinking else await tok.open(client, ep, job.tok_model)
     samples, toks = [], []
     chs = sorted(r["choices"], key=lambda c: c.get("index", 0))
     if [c.get("index") for c in chs] != list(range(BLOCK_N)):
@@ -422,6 +610,10 @@ async def gen_block(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, bloc
             dec = await Tok.text(client, ep, job.tok_model, ids)
             s["misroute_text_matches_ids"] = dec.strip() == reasoning.strip()
         s["legacy"] = {"orig": {}}       # the pre-2026-12-05 grader on the same texts (A-1 reproduction only)
+        # the native answer region as the server split it (audit-02 #16 / M17: kept with the record, so every grade
+        # can be re-derived; the cut answer regions and the BF continuations are kept below)
+        s["answer_text"] = answer
+        s["orig_text"] = {}
         if fin == "stop":
             s["correct"] = grade(answer, it["reference"])
             s["legacy"]["correct"] = grade_legacy(answer, it["reference"])
@@ -432,21 +624,44 @@ async def gen_block(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, bloc
             if te >= c:                        # closed exactly at the cap: an empty answer region (claude r2 N4)
                 s["orig"][str(c)] = 0
                 s["legacy"]["orig"][str(c)] = 0
+                s["orig_text"][str(c)] = ""
                 continue
             # the original scorer grades the answer text after </think>; decode exactly that region (impl-00 #4)
             text = await Tok.text(client, ep, job.tok_model, ids[te:c])
             s["orig"][str(c)] = grade(text, it["reference"])
             s["legacy"]["orig"][str(c)] = grade_legacy(text, it["reference"])
+            s["orig_text"][str(c)] = text
+        st = stop_state(fin, te, thinking)
+        s["state"] = st
         if fin == "length":
             # what the original 16k scorer gives this sample from the server's own split (eval/rsicore/evaluate.py
-            # _normalise: cut while thinking -> 0 when there is no reasoning and no </think> in the output; else the
-            # graded content). Every native length sample, closed or not (impl-00 round 2, codex #5)
-            cut_thinking = thinking and not reasoning and "</think>" not in content
-            s["orig_server"] = 0 if cut_thinking else grade(answer, it["reference"])
-            s["legacy"]["orig_server"] = 0 if cut_thinking else grade_legacy(answer, it["reference"])
+            # _normalise: a cut inside the thinking scores 0; else the content is graded). Every native length sample,
+            # closed or not (impl-00 round 2, codex #5). The thinking test reads the qwen3 parser's split correctly
+            # (audit-01 #3: an unterminated thinking is in `reasoning` with an empty `content`)
+            ct = thinking and cut_in_thinking(content, reasoning)
+            s["orig_server"] = 0 if ct else grade(answer, it["reference"])
+            s["legacy"]["orig_server"] = 0 if ct else grade_legacy(answer, it["reference"])
             s["orig_server_closed"] = te is not None
+            s["server_cut_thinking"] = bool(ct)
+        if job.split_check:
+            # audit-02 #17: on THIS native completion, the answer region decoded from the token ids (after </think>;
+            # the whole completion with thinking off) must equal the server's answer text, in every stop state; a
+            # thinking cut must leave the server's answer text empty
+            if st == "cut_thinking":
+                ours = ""
+            elif te is None:            # thinking on, stopped without ever closing </think>
+                ours = ""
+            elif fin == "length" and str(n_tok) in s["orig_text"]:
+                ours = s["orig_text"][str(n_tok)]
+            else:
+                ours = await Tok.text(client, ep, job.tok_model, ids[te:]) if te < n_tok else ""
+            s["split_check"] = {"state": st, "match": norm_answer(ours) == norm_answer(answer),
+                                "server_says_thinking_cut": bool(fin == "length" and thinking
+                                                                 and cut_in_thinking(content, reasoning)),
+                                "ids_text": ours if norm_answer(ours) != norm_answer(answer) else None}
         if not thinking:
             s["think_tag"] = find_sub(ids, close) is not None    # thinking off must never emit </think> (smoke)
+            s["think_open_tag"] = find_sub(ids, opener) is not None   # ... nor open a thinking block
         s["chars"] = {"content": len(content), "reasoning": len(reasoning)}
         samples.append(s)
         if job.keep_tokens:
@@ -488,6 +703,10 @@ async def bf_one(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, j: int,
             if int(s["j"]) == j:
                 s.setdefault("bf", {})[str(cap)] = v
                 s.setdefault("bf_tokens", {})[str(cap)] = int(r.get("usage", {}).get("completion_tokens", 0))
+                # the forced answer itself (audit-02 #16 / M17: BF used to keep only its grade and length)
+                s.setdefault("bf_text", {})[str(cap)] = text
+                s.setdefault("bf_finish", {})[str(cap)] = ch.get("finish_reason")
+                s.setdefault("legacy", {}).setdefault("bf", {})[str(cap)] = grade_legacy(text, it["reference"])
     await job.save(item_id)
 
 
@@ -542,6 +761,7 @@ async def run_jobs(jobs: list[Job], endpoints: list[Endpoint], timeout: float, m
         for job in jobs:
             (job.out / "tokens").mkdir(exist_ok=True)
         await asyncio.gather(*(one(*t) for t in tasks))
+        t_gen = time.time() - t0
         # BF pass (needs the token ids of the triggered samples)
         bf_tasks = []
         for job in jobs:
@@ -568,8 +788,16 @@ async def run_jobs(jobs: list[Job], endpoints: list[Endpoint], timeout: float, m
         await asyncio.gather(*(bone(*t) for t in bf_tasks))
         for job in jobs:
             job.compact()
-            job.meta.update(seconds=round(time.time() - t0, 1), endpoints=[e.url for e in endpoints],
+            # generation-pass and BF-pass wall times apart, and how many blocks this pass generated / lost, so a unit
+            # price excludes BF and failed requests (C-m4, fw01.smoke)
+            left = set(job.todo())
+            n_ok = sum(1 for (j_, i, b) in tasks if j_ is job and (i, b) not in left)
+            job.meta.update(seconds=round(time.time() - t0, 1), gen_seconds=round(t_gen, 1),
+                            bf_seconds=round(time.time() - t0 - t_gen, 1), blocks_generated=n_ok,
+                            blocks_failed=sum(1 for e in errs if e["job"] == job.model and "block" in e),
+                            endpoints=[e.url for e in endpoints],
                             finished=time.strftime("%Y-%m-%dT%H:%M:%S"), code=code_hash(),
+                            code_manifest=code_manifest(), runtime=job.lock_info["runtime"],
                             incomplete=len(job.todo()), bf_missing=len(job.bf_todo()))
             (job.out / "meta.json").write_text(json.dumps(job.meta, indent=1))
             if errs:
@@ -581,10 +809,8 @@ async def run_jobs(jobs: list[Job], endpoints: list[Endpoint], timeout: float, m
 
 
 def code_hash() -> str:
-    h = hashlib.sha256()
-    for p in sorted((REPO / "fw01").glob("*.py")):
-        h.update(p.read_bytes())
-    return h.hexdigest()[:16]
+    """One hash over code_manifest(): fw01, grading code, server launcher, PEFT export (audit-02 #16)."""
+    return hashlib.sha256(json.dumps(code_manifest(), sort_keys=True).encode()).hexdigest()[:16]
 
 
 # ---------------------------------------------------------------- mock (no server): a plausible length / accuracy model
@@ -611,6 +837,8 @@ def mock_jobs(jobs: list[Job]) -> list:
                 te = None if loop else int(n * 0.85)
                 if te is not None and te > n_tok:
                     te = None
+                if not job.dec.get("thinking", True):
+                    te = 0                     # thinking off: the whole completion is the answer (as gen_block)
                 u_corr, u_orig, u_bf = rng.random(), rng.random(), rng.random()   # drawn whatever the cap
                 corr = int(u_corr < min(max(p_item + skill, 0), 1)) if fin else None
                 s = {"j": BLOCK_N * b + k, "n_tok": n_tok, "finish": "stop" if fin else "length",
@@ -624,7 +852,10 @@ def mock_jobs(jobs: list[Job]) -> list:
                 if not fin and te is not None and te <= job.cap:
                     s["orig_server"] = s["orig"][str(job.cap)]
                 if not job.dec.get("thinking", True):
-                    s["think_end"], s["think_tag"] = 0, False
+                    s["think_end"], s["think_tag"], s["think_open_tag"] = 0, False, False
+                s["state"] = stop_state(s["finish"], s["think_end"], bool(job.dec.get("thinking", True)))
+                if job.split_check:          # mock: no server text to compare; recorded as such
+                    s["split_check"] = {"state": s["state"], "match": True, "mock": True}
                 for c in job.bf_caps:
                     if LD.bf_triggered(s, c):
                         s["bf"][str(c)] = int(u_bf < 0.3)
@@ -632,7 +863,8 @@ def mock_jobs(jobs: list[Job]) -> list:
             rec = job.recs.setdefault(i, {"id": i, "samples": []})
             rec["samples"] = [x for x in rec["samples"] if int(x["j"]) // BLOCK_N != b] + samples
         job.compact()
-        job.meta.update(mock=True, code=code_hash(), incomplete=0, bf_missing=0)
+        job.meta.update(mock=True, code=code_hash(), incomplete=0, bf_missing=0, gen_seconds=0.0, bf_seconds=0.0,
+                        blocks_generated=len(job.ids) * len(job.blocks), blocks_failed=0)
         (job.out / "meta.json").write_text(json.dumps(job.meta, indent=1))
     return []
 
@@ -701,6 +933,8 @@ def main(argv=None):
     ap.add_argument("--timeout", type=float, default=4 * 3600)
     ap.add_argument("--mock", action="store_true")
     a = ap.parse_args(argv)
+    if a.no_keep_tokens and a.bf:
+        ap.error("--no-keep-tokens cannot be combined with --bf: the BF pass continues from the kept token ids")
     if a.spec:
         spec = json.loads(Path(a.spec).read_text())
         endpoints, specs = spec.get("endpoints", a.endpoint), spec["jobs"]
@@ -714,6 +948,9 @@ def main(argv=None):
                   "orig_caps": [int(c) for c in a.orig_caps.split(",") if c],
                   "bf": [int(c) for c in a.bf.split(",") if c], "keep_tokens": not a.no_keep_tokens}]
         endpoints = a.endpoint
+    if not a.mock:          # servers this CLI did not start: identified by their /version (audit-02 #16)
+        rt = external_runtime(endpoints) if endpoints else None
+        specs = [dict(s, runtime=s.get("runtime") or rt) for s in specs]
     jobs = build_jobs(specs, mock=a.mock)
     eps = [Endpoint(u, a.concurrency) for u in endpoints]
     if not eps and not a.mock:

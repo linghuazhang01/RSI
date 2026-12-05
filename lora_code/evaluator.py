@@ -174,8 +174,13 @@ class Evaluator:
                 from .primitives.lora import save_peft
                 path = self.out_dir / "adapters" / name
                 if not (path / "adapter_model.safetensors").exists():
+                    # audit-02 #2 (moderator 2026-12-05): the served-dtype norm re-check at lora.norm_cap_tau when the
+                    # candidate itself is served; not for C_g (+) delta composites or full adapters (C_g), whose norm
+                    # is a sum of accepted deltas and not bound by the per-candidate cap
+                    lc = self.cfg.get("lora", {}) or {}
+                    tau = float(lc.get("norm_cap_tau", 0.1)) if (not full and serve is lora) else None
                     save_peft(serve, path, self.store, base_model=str(getattr(self.store, "model_dir", "")),
-                              dtype=self.cfg.get("lora", {}).get("save_dtype", "bfloat16"))
+                              dtype=lc.get("save_dtype", "bfloat16"), tau=tau)
             self._paths[name] = path
             return path
 
@@ -282,8 +287,12 @@ class Evaluator:
                 recs = [_compact(r) for r in er.records]
                 scored = [r["score"] for r in recs if r["score"] is not None]
                 m, ci = mean_ci(scored, seed=self.rc.seed)
+                sm = er.summary if isinstance(er.summary, dict) else {}
                 got = {"score": m, "ci": ci, "n": len(recs), "n_scored": len(scored), "records": recs,
-                       "status": (er.summary or {}).get("status") if isinstance(er.summary, dict) else None}
+                       "status": sm.get("status"),
+                       # audit-02 #19: items that stayed incomplete after the retries (score None, never 0)
+                       "status_counts": sm.get("status_counts"),
+                       "n_incomplete": sum(1 for r in recs if r.get("status") in ("incomplete", "generation_failed"))}
                 if dec is not None:
                     got["decoding"] = dict(dec)
                 write_json(cache, got)

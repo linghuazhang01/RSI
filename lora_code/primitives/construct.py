@@ -25,13 +25,16 @@ def rank1(lora, short: str, u, v, s: float, *, shape=None) -> int:
 
 
 def from_direction(lora, short: str, direction, key, alpha: float, *, shape=None) -> int:
-    """Activation-steering as a weight edit: ΔW = α · d̂ k̂ᵀ / ||k||, so that ΔW k = α d̂ for the typical
-    input k (e.g. the mean input activation from acts()). `direction` lives in the output space."""
+    """Activation-steering as a weight edit: ΔW = α · d̂ kᵀ / ||k||², so that ΔW k = α d̂ for the typical
+    input k (e.g. the mean input activation from acts()). `direction` lives in the output space and is
+    UNIT-NORMALISED first (only its direction matters; α sets the size); `key` is used as given (not normalised).
+    A zero / non-finite direction or key raises ValueError (audit-02 #6)."""
+    import math
     d = _unit(direction)
     k = key.float().flatten()
     kn = float(k.norm())
-    if kn <= 0:
-        raise ValueError("zero key vector")
+    if not math.isfinite(kn) or kn <= 0:
+        raise ValueError(f"zero / non-finite key vector (norm {kn})")
     if shape is not None and (d.numel() != shape[0] or k.numel() != shape[1]):
         raise ValueError(f"from_direction on {short}: direction {d.numel()} (need {shape[0]}), key {k.numel()} (need {shape[1]})")
     lora.add(short, (k / kn / kn)[None, :], (d * float(alpha))[:, None])

@@ -31,7 +31,8 @@ class DatasetsTest(unittest.TestCase):
             return ["b", "a", "c"]
         with patch("rsicore.draws.ids", side_effect=fake_ids), \
                 patch("rsicore.draws.gate_ids", side_effect=lambda *a: self.fail("the eval set is not read")):
-            ids = Run(self.rc, {"eval": {"limit": 2}}).level_ids(3)
+            # eval.limit is for mock runs only (audit-01 #11: a real run refuses it)
+            ids = Run(SimpleNamespace(**vars(self.rc), mock=True), {"eval": {"limit": 2}}).level_ids(3)
             self.assertEqual(run.gate_level(), {"simple_math_pool": ["a", "b", "c"]})
         self.assertEqual(ids, {lv: {"simple_math_pool": ["a", "b"]} for lv in ("screen", "full", "gate")})
         self.assertEqual(set(seen), {(0, "simple_math_pool", "screen")})          # generation 0's draw, always

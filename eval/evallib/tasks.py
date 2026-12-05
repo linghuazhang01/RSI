@@ -56,6 +56,8 @@ class Task:
     def make_record(self, item, uid, choices, scores, parsed, metrics, status=None):
         valid = [s for s in scores if s is not None]
         n = len(choices)
+        if not choices and status in (None, "pending_sandbox", "needs_judge"):
+            status = "generation_failed"   # an infrastructure failure, never a graded answer (audit-02 #19)
         rec = {
             "id": item["id"], "unit_id": uid, "task": self.name, "dataset": self.dataset,
             "pool": item["split_pool"],
@@ -69,7 +71,10 @@ class Task:
             "status": status or ("ok" if choices else "generation_failed"),
         }
         if not choices:
-            rec["score"] = 0.0  # failed generation counts as wrong (recorded in status)
+            # audit-02 #19 (Codex M11, agy P-M6): a failed generation (server error, timeout, empty or partial HTTP-200
+            # reply after the client's retries) is NOT a wrong answer: score None (pending), status generation_failed;
+            # rsicore.evaluate.score retries such items and then marks them incomplete
+            rec["score"] = None
         return rec
 
     # --- oracle

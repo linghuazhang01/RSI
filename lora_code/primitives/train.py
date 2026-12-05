@@ -49,9 +49,12 @@ _LOAD_LOCK = threading.Lock()     # one from_pretrained at a time in this proces
 class HFModel:
     def __init__(self, model_dir, store, *, device: str = "cuda:0", dtype: str = "bfloat16", max_len: int = 4096,
                  grad_checkpointing: bool = True, seed: int = 42, devices: list[str] | None = None,
-                 micro_batch: int | None = None):
+                 micro_batch: int | None = None, allow_byte_tokenizer: bool = False):
         """devices: several GPUs -> the model is split across them layer by layer (device_map); inputs go to
-        `device` (= the first one). One GPU (default): the whole model on `device`."""
+        `device` (= the first one). One GPU (default): the whole model on `device`.
+        allow_byte_tokenizer: tiny test models without tokenizer files may fall back to _ByteTokenizer; otherwise a
+        tokenizer that fails to load raises (audit-02 #3: no silent fallback on real runs)."""
+        self.allow_byte_tokenizer = bool(allow_byte_tokenizer)
         self.model_dir = str(model_dir)
         self.store = store
         self.device = device
@@ -128,9 +131,20 @@ class HFModel:
                 if not ids or max(ids) >= vocab:
                     raise ValueError("unusable tokenizer")
                 self._tok = tok
-            except Exception:  # noqa: BLE001  (tests: tiny model without tokenizer files)
+            except Exception as e:  # noqa: BLE001  (tests: tiny model without tokenizer files)
+                if not self.allow_byte_tokenizer:      # audit-02 #3
+                    raise RuntimeError(f"tokenizer of {self.model_dir} failed to load: {type(e).__name__}: {e}") from e
                 self._tok = _ByteTokenizer(cfg)
         return self._tok
+
+    def pad_id(self) -> int:
+        """Padding token id (the value never matters: padded positions are masked out everywhere)."""
+        tok = self.tokenizer
+        for k in ("pad_token_id", "eos_token_id"):
+            v = getattr(tok, k, None)
+            if isinstance(v, int) and v >= 0:
+                return v
+        return 0
 
     def _enc(self, text: str) -> list[int]:
         tok = self.tokenizer
@@ -382,20 +396,27 @@ class HFModel:
 
         return self._timed(run)
 
+    ACTS_MAX_TOKENS = 1024          # each text is cut to its first min(max_len, 1024) tokens (acts / act_ratio)
+
     def acts(self, texts, modules, k: int = 4, batch_size: int = 4) -> dict:
         """Per module: mean input / output vectors, mean norms and the top-k principal directions of the
-        input second moment (uncentred), from forward passes over `texts` (all tokens)."""
+        input second moment (uncentred), from forward passes over `texts`: the first min(max_len, 1,024) tokens of
+        EACH text (a longer text is truncated), padding excluded (audit-02 #3: only attention-mask positions enter
+        the means, norms, second moment and the token count). k >= 1 (capped at the input size)."""
         import torch
+        if int(k) < 1:
+            raise ValueError(f"acts: k must be >= 1, got {k}")
 
         def run():
             stats = {m: {"n": 0, "sx": None, "sy": None, "nx": 0.0, "ny": 0.0, "G": None} for m in modules}
+            cur = {"mask": None}
             hs = []
             for m in modules:
                 mod = self.module(m)
 
                 def hook(_mod, inp, out, m=m):
-                    x = inp[0].detach().float().reshape(-1, inp[0].shape[-1])
-                    y = out.detach().float().reshape(-1, out.shape[-1])
+                    x = _masked(inp[0], cur["mask"])
+                    y = _masked(out, cur["mask"])
                     st = stats[m]
                     st["n"] += x.shape[0]
                     st["sx"] = x.sum(0) if st["sx"] is None else st["sx"] + x.sum(0)
@@ -409,28 +430,35 @@ class HFModel:
             try:
                 with torch.no_grad():
                     for ids, att in self._text_batches(texts, batch_size):
+                        cur["mask"] = att
                         self.model(input_ids=ids, attention_mask=att)
             finally:
+                cur["mask"] = None
                 for h in hs:
                     h.remove()
             out = {}
             for m, st in stats.items():
-                n = max(st["n"], 1)
+                if st["n"] <= 0 or st["G"] is None:
+                    raise ValueError(f"acts: no tokens reached {m}")
+                n = st["n"]
                 G = st["G"] / n
+                kk = min(int(k), G.shape[0])
                 ev, evec = torch.linalg.eigh(G)
-                top = torch.flip(evec[:, -k:], dims=[1]).T.cpu()
+                top = torch.flip(evec[:, -kk:], dims=[1]).T.cpu()
                 out[m] = {"in_mean": (st["sx"] / n).cpu(), "out_mean": (st["sy"] / n).cpu(),
                           "in_norm": st["nx"] / n, "out_norm": st["ny"] / n,
-                          "pcs": top, "pc_var": torch.flip(ev[-k:], dims=[0]).cpu().tolist(), "tokens": n}
+                          "pcs": top, "pc_var": torch.flip(ev[-kk:], dims=[0]).cpu().tolist(), "tokens": n}
             return out
         return self._timed(run)
 
     def act_ratio(self, texts, lora, batch_size: int = 4) -> dict:
-        """Mean over tokens of ||ΔW h|| / ||W h|| for every module of `lora` (TaDA activation ratio)."""
+        """Mean over tokens of ||ΔW h|| / ||W h|| for every module of `lora` (TaDA activation ratio); the same
+        tokens as acts (first min(max_len, 1,024) of each text, padding excluded, audit-02 #3)."""
         import torch
 
         def run():
             acc = {m: [0.0, 0] for m in lora.modules()}
+            cur = {"mask": None}
             hs = []
             for m in lora.modules():
                 A, B = lora.factors[m]
@@ -438,8 +466,8 @@ class HFModel:
                 A_, B_ = A.to(dev).float(), B.to(dev).float()
 
                 def hook(_mod, inp, out, m=m, A_=A_, B_=B_):
-                    x = inp[0].detach().float().reshape(-1, inp[0].shape[-1])
-                    y = out.detach().float().reshape(-1, out.shape[-1])
+                    x = _masked(inp[0], cur["mask"])
+                    y = _masked(out, cur["mask"])
                     d = (x @ A_.T) @ B_.T
                     r = d.norm(dim=1) / y.norm(dim=1).clamp_min(1e-6)
                     acc[m][0] += float(r.sum())
@@ -448,26 +476,47 @@ class HFModel:
             try:
                 with torch.no_grad():
                     for ids, att in self._text_batches(texts, batch_size):
+                        cur["mask"] = att
                         self.model(input_ids=ids, attention_mask=att)
             finally:
+                cur["mask"] = None
                 for h in hs:
                     h.remove()
             return {m: s / max(n, 1) for m, (s, n) in acc.items()}
         return self._timed(run)
 
     def _text_batches(self, texts, batch_size):
+        """(input_ids, attention_mask) batches, right-padded with pad_id() (masked out); each text cut to its first
+        min(max_len, ACTS_MAX_TOKENS) tokens; empty texts are skipped (no tokens to count); no text with a token
+        at all -> ValueError."""
         import torch
         batch_size = self._bs(batch_size)
-        for i in range(0, len(texts), batch_size):
-            chunk = texts[i:i + batch_size]
-            enc = [self._enc(t)[: min(self.max_len, 1024)] or [0] for t in chunk]
-            L = max(len(e) for e in enc)
-            ids = torch.zeros((len(enc), L), dtype=torch.long)
-            att = torch.zeros((len(enc), L), dtype=torch.long)
-            for j, e in enumerate(enc):
+        cut = min(int(self.max_len), self.ACTS_MAX_TOKENS)
+        enc = [e for e in (self._enc(t)[:cut] for t in texts) if e]
+        if not enc:
+            raise ValueError("no tokens: every text is empty")
+        pad = self.pad_id()
+        for i in range(0, len(enc), batch_size):
+            chunk = enc[i:i + batch_size]
+            L = max(len(e) for e in chunk)
+            ids = torch.full((len(chunk), L), pad, dtype=torch.long)
+            att = torch.zeros((len(chunk), L), dtype=torch.long)
+            for j, e in enumerate(chunk):
                 ids[j, :len(e)] = torch.tensor(e)
                 att[j, :len(e)] = 1
             yield ids.to(self.device), att.to(self.device)
+
+
+def _masked(t, mask):
+    """Rows of a hooked activation t [batch, seq, d] at attention-mask positions -> [n_valid, d] (fp32)."""
+    x = t.detach().float()
+    if mask is None:
+        return x.reshape(-1, x.shape[-1])
+    m = mask.to(x.device).reshape(-1).bool()
+    x = x.reshape(-1, x.shape[-1])
+    if x.shape[0] != m.numel():
+        raise RuntimeError(f"activation has {x.shape[0]} positions, attention mask {m.numel()}: cannot mask padding")
+    return x[m]
 
 
 class _ByteTokenizer:

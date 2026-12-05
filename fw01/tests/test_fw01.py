@@ -57,8 +57,14 @@ def _rand_recs(rng, ids, n=4, skill=0.6, scale=12000, cap=LD.K64):
         for j in range(n):
             L = int(rng.lognormvariate(0, 0.7) * scale)
             fin = L <= cap
-            ss.append(smp(j, min(L, cap), "stop" if fin else "length", int(min(L, cap) * 0.8) if fin else None,
-                          int(rng.random() < skill) if fin else None, bf={} if fin else {"65536": int(rng.random() < .3)}))
+            te = int(min(L, cap) * 0.8) if fin else None
+            # the cut grade at every cap reached after </think> and before the end (fw01.gen materialises these;
+            # ladder.orig raises on a missing one since audit-02 #16)
+            orig = {str(c): int(rng.random() < skill) for c in (LD.K16, LD.K32, LD.K64, 122880)
+                    if te is not None and te <= c < L}
+            ss.append(smp(j, min(L, cap), "stop" if fin else "length", te,
+                          int(rng.random() < skill) if fin else None, orig=orig,
+                          bf={} if fin else {"65536": int(rng.random() < .3)}))
         out[i] = ss
     return out
 
@@ -300,22 +306,34 @@ def test_conservative_upper_and_three_arm_status():
 
 def test_calibration_runs_real_code_and_binds_design(tmp_path):
     from fw01 import calibrate as CAL
-    cands = [{"group": g, "arm": a, "name": f"g{g}{a}{k}", "usable": True}
+    cands = [{"group": g, "arm": a, "name": f"g{g}{a}{k}", "order": k, "usable": True}
              for g in (1, 2) for a, n in (("E0", 8), ("script", 4), ("random", 4)) for k in range(n)]
     (tmp_path / "candidates.json").write_text(json.dumps({"candidates": cands}))
-    rep = CAL.calibrate(tmp_path, tmp_path / "cal.json", reps=3, n_boot=50, workers=1, theta=0.55, su=10.0,
-                        se_grid=[20.0])
+    spec = CAL.default_spec()          # a tiny spec for the test (the real check requires the default one)
+    spec["Z"].update(kinds=["normal"], normal={"se": [20.0], "su": [10.0]}, hetero={"sg": [], "se": 5.0, "su": 10.0})
+    spec["boundary"].update(kinds=[], normal=[])
+    spec["holm"].update(kinds=["null"], normal=[[20.0, 10.0]])
+    spec["truth"].update(m_normal=400, steps=12)
+    rep = CAL.calibrate(tmp_path, tmp_path / "cal.json", reps=3, n_boot=50, workers=1, spec=spec, n_sel=250,
+                        n_eval=250)
     assert {c["check"] for c in rep["cells"]} == {"Z", "holm"} and all(c["n"] == 3 for c in rep["cells"])
     for c in rep["cells"]:
         if c["check"] == "Z":
-            assert abs(c["theta_check"] - 0.55) < 0.05            # the shift hits the target population W_8
-    pool = CAL.synthetic_pool(rep["design"], "null", 0.0, 20, 20, 10.0, 20.0, 50, np.random.default_rng(0), True)
-    ok, why = CAL.check_calibration(rep, pool, 50)
+            # the shift hits the target W_8 truth within Monte Carlo error (solve and check: independent seeds)
+            assert abs(c["theta_check"] - 0.55) < 4 * 1.5 * c["theta_check_se"]
+    pool = PL.Pool.from_matrices(CAL._cands(rep["design"], PL.ARMS), {}, [f"s{i}" for i in range(250)],
+                                 [f"e{i}" for i in range(250)])
+    ok, why = CAL.check_calibration(rep, pool, 50, spec=spec, min_reps=3)
     assert ok is not None and why is None
-    assert CAL.check_calibration(rep, pool, 51)[0] is None                    # n_boot must match
-    assert CAL.check_calibration(dict(rep, rule_version="old"), pool, 50)[0] is None
+    assert CAL.check_calibration(rep, pool, 51, spec=spec, min_reps=3)[0] is None     # n_boot must match
+    assert CAL.check_calibration(dict(rep, rule_version="old"), pool, 50, spec=spec, min_reps=3)[0] is None
+    assert CAL.check_calibration(rep, pool, 50, min_reps=3)[0] is None                # not the pre-registered spec
+    assert CAL.check_calibration(rep, pool, 50, spec=spec)[0] is None                 # reps < 1000 (non-mock)
+    # audit-02 R2-2: a calibration made for another panel size is no longer accepted
+    small = PL.Pool.from_matrices(pool.cands, {}, [f"s{i}" for i in range(20)], [f"e{i}" for i in range(20)])
+    assert "n_sel" in CAL.check_calibration(rep, small, 50, spec=spec, min_reps=3)[1]
     pool.cands = [c for c in pool.cands if not (c["group"] == 2 and c["arm"] == "random")]
-    assert "design" in CAL.check_calibration(rep, pool, 50)[1]           # the budget cut changes the design
+    assert "design" in CAL.check_calibration(rep, pool, 50, spec=spec, min_reps=3)[1]   # the budget cut
 
 
 def test_two_column_size_column_and_improvement_bound():
@@ -382,7 +400,10 @@ def test_script_program_follows_paper_program_sampling():
     assert 'ids=wrong, source="own", sample=0' in prog and 'ids=right, source="own", sample="all"' in prog
     assert f"if rel <= {AR.TAU}" in prog and AR.SCRIPT_GPU_S == 1500
     assert not AR._infra("sandbox checks failed: rel norm 0.2 > 0.1")
-    assert AR._infra("program failed: TimeoutError: timed out after 1800 s")
+    # audit-01 #15: the same classes as E_0 candidates: the program's own timeout and budget exhaustion are candidate
+    # outcomes; server / GPU failures are infrastructure
+    assert not AR._infra("program failed: TimeoutError: timed out after 1800 s")
+    assert AR._infra("program failed: RuntimeError: CUDA error: device-side assert triggered")
 
 
 @pytest.mark.skipif(not HAVE_DATA, reason="simple_data / data/splits not present")
@@ -514,7 +535,9 @@ def test_token_files_repaired_on_resume(tmp_path):
     are regenerated."""
     import gzip
     out = tmp_path / "j"
-    spec = {"model": "m", "ids": ["a", "b"], "out": str(out), "cap": LD.K64, "blocks": [0], "bf": [LD.K64]}
+    # a real (non-mock) job needs its serving runtime for the lock since audit-02 #16
+    spec = {"model": "m", "ids": ["a", "b"], "out": str(out), "cap": LD.K64, "blocks": [0], "bf": [LD.K64],
+            "runtime": {"vllm": "test", "args": []}}
     G.Job(spec, {"a": {}, "b": {}})                            # a fresh directory: writes its job_lock.json
     (out / "tokens").mkdir(parents=True, exist_ok=True)
     good = [{"id": "a", "j": j, "prompt": [1] if j == 0 else None, "completion": [5, 6]} for j in range(4)]
@@ -657,8 +680,8 @@ def test_e3c_recipient_wording_both_arms_and_e2_unchanged():
     assert s3.startswith("The recipient model's answers") and "the recipient = the current model" in s3
     assert screen_text(sm, rp=True).startswith("Your own answers")                  # E2 unchanged
     assert "RECIPIENT model's score" in FW.RECIPIENT_DIAGNOSIS_FIRST
-    with pytest.raises(ValueError):
-        FW.recipient("an upstream text that still says YOUR OWN weights in new words: YOUR OWN")
+    with pytest.raises(ValueError):                 # audit-02 R2-5: templates are checked, no word replacement
+        FW.check_recipient("an upstream text that still says YOUR OWN weights in new words: YOUR OWN")
     bad = copy.deepcopy(e3)
     bad["fw01"]["recipient_prompt"] = False
     assert any("recipient_prompt" in m for m in FW.fw01_config_checks(bad))

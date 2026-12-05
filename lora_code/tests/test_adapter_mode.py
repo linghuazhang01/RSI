@@ -160,6 +160,11 @@ def test_evaluator_composes_deltas_real(store, tmp_path):
     for m in MODS[:2]:
         assert torch.allclose(par.delta(m), C.delta(m), atol=1e-6)
     ev2 = _ev(tmp_path / "no_base", store, mock=False)               # no base (merge mode): registered as is
+    # moderator 2026-12-05 (audit-02 #2): a served candidate is re-checked at lora.norm_cap_tau (default 0.1); this
+    # random D is above it, so it is refused, and registered with the cap raised
+    with pytest.raises(ValueError, match="tau"):
+        ev2.register(D, "cand")
+    ev2.cfg["lora"]["norm_cap_tau"] = 1.0
     p2, _ = load_peft(ev2.register(D, "cand"))
     assert set(p2.modules()) == set(D.modules()) and ev2.compose(D) is D
     ev2.set_base(None, budget=1)                                     # empty C: the budget still applies

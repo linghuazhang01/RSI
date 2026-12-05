@@ -536,7 +536,52 @@ def mock_diagnostics(store: MockStore, stack: list, seed: int = 42) -> dict:
 
 # ============================================================================ mock editor policy
 def make_mock_policy(seed: int, skill: float = 0.7, tag: str = "main", mode: str = "scratch",
-                     tensor_compute: bool = False, paper: bool = False):
+                     tensor_compute: bool = False, paper: bool = False, thread: int | None = None,
+                     editor: str | None = None):
+    """thread / editor (audit-02 #20, Codex M10): the session's thread and the editor model's served name, passed
+    explicitly by the caller (one policy per session): the RP flow's later user messages (the diagnosis turn's
+    follow-up) carry no "[thread=K step=S]" tag, so a parsed thread collapsed to 0; an editor name also salts the
+    choices and heads the program, so the two E3(c) arms take distinct mock paths. The policy's .diagnosis(history)
+    writes a non-empty mock diagnosis for the RP first turn (agy P-m5; rsicore.editor uses it)."""
+    choose = _make_mock_chooser(seed, skill=skill, tag=tag, mode=mode, tensor_compute=tensor_compute, paper=paper,
+                                thread=thread, editor=editor)
+
+    def policy(history):
+        prog = choose(history)
+        return f"# mock editor model: {editor}\n{prog}" if editor else prog
+
+    def diagnosis(history):
+        th, _, _ = _thread_step(history, thread)
+        return (f"Mock diagnosis (session thread {th}, editor {editor or 'default'}): (a) truncation at the token limit "
+                "about 20% of the lost points, (b) looping 10%, (c) finished but wrong 60%, (d) format 10%. "
+                "Hypotheses: 1) late MLP down_proj layers carry the wrong-answer direction (check with acts on wrong vs "
+                "right screen items); 2) a few attention output projections dominate the update norm (check with svd).")
+    policy.diagnosis = diagnosis
+    policy.thread, policy.editor = thread, editor
+    return policy
+
+
+def _thread_step(history, thread: int | None = None) -> tuple[int, int, str]:
+    """(thread, step, tagged message): from the LATEST user message that carries "[thread=K step=S]" (the RP
+    diagnosis follow-up and nudges carry none); an explicit thread wins over the parsed one."""
+    last = ""
+    for msg in reversed(history or []):
+        if msg.get("role") == "user" and re.search(r"\[thread=\d+ step=\d+\]", str(msg.get("content") or "")):
+            last = msg.get("content", "")
+            break
+    else:
+        for msg in reversed(history or []):
+            if msg.get("role") == "user":
+                last = msg.get("content", "")
+                break
+    m = re.search(r"\[thread=(\d+) step=(\d+)\]", last)
+    th, st = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    return (int(thread) if thread is not None else th), st, last
+
+
+def _make_mock_chooser(seed: int, skill: float = 0.7, tag: str = "main", mode: str = "scratch",
+                       tensor_compute: bool = False, paper: bool = False, thread: int | None = None,
+                       editor: str | None = None):
     """Return policy(history) -> program text. Choices vary with (thread, step) parsed from the last user
     message ("[thread=K step=S]"); a higher `skill` (the editor model's mock quality) picks better
     hyper-parameters and protective operators more often. mode (method.mode): edit = edits of the raw LoRA
@@ -550,14 +595,8 @@ def make_mock_policy(seed: int, skill: float = 0.7, tag: str = "main", mode: str
     templates have no branch for them, 2026-11-23)."""
 
     def policy(history):
-        last = ""
-        for msg in reversed(history or []):
-            if msg.get("role") == "user":
-                last = msg.get("content", "")
-                break
-        m = re.search(r"\[thread=(\d+) step=(\d+)\]", last)
-        th, st = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
-        rng = random.Random(f"{seed}:{tag}:{th}:{st}:{len(last) // 500}")
+        th, st, last = _thread_step(history, thread)
+        rng = random.Random(f"{seed}:{tag}:{th}:{st}:{len(last) // 500}" + (f":{editor}" if editor else ""))
         good = rng.random() < skill
         if mode == "edit":
             recipe = EDIT_RECIPES[(th * 3 + st + rng.randrange(len(EDIT_RECIPES))) % len(EDIT_RECIPES)]

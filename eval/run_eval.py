@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # our own package (wor
 
 import yaml  # noqa: E402
 
-from evallib.client import ChatClient, choice_view  # noqa: E402
+from evallib.client import ChatClient, choice_view, response_problem  # noqa: E402
 from evallib.common import EVAL_DIR, load_items, strip_thinking  # noqa: E402
 from evallib.summary import summarize, update_summary  # noqa: E402
 from evallib.tasks import load_tasks  # noqa: E402
@@ -179,10 +179,16 @@ def main(argv=None):
             if not a.quiet:
                 print(f"[{tname}] pool={a.pool} items={len(items)} stage={stage} requests={len(reqs)} model={served}")
             resps = asyncio.run(client.run_all([p for _, _, p in reqs], progress=not a.quiet))
-            for (iid, uid, _), resp in zip(reqs, resps):
-                if "_error" in resp:
-                    errors.append({"id": iid, "unit": uid, "error": resp["_error"]})
-                outputs[iid][uid] = choice_view(resp)
+            if len(resps) != len(reqs):
+                raise RuntimeError(f"[{tname}] {len(resps)} replies for {len(reqs)} requests")
+            for (iid, uid, payload), resp in zip(reqs, resps):
+                # audit-02 #19: an empty / partial HTTP-200 reply is an error too (never graded as a wrong answer)
+                why = resp.get("_error") or response_problem(resp, payload)
+                if why:
+                    errors.append({"id": iid, "unit": uid, "error": why})
+                    outputs[iid][uid] = []
+                else:
+                    outputs[iid][uid] = choice_view(resp)
         gen_s = time.time() - t0
 
         records = []
@@ -205,6 +211,8 @@ def main(argv=None):
             else:
                 key = (lambda r: r["id"].split("/", 1)[1]) if task.cfg["grader"] == "livecodebench" else (lambda r: r["id"])
                 for r in records:
+                    if r.get("status") == "generation_failed":   # no samples: stays pending (audit-02 #19)
+                        continue
                     res = per.get(key(r), [])
                     r["sample_scores"] = [float(x["plus"]) for x in res]
                     r["metrics"] = res
@@ -224,6 +232,7 @@ def main(argv=None):
             "pool": a.pool, "model": a.model, "lora": a.lora, "served_model_name": served, "endpoint": a.endpoint,
             "decoding": dec, "generation_seconds": round(gen_s, 1), "client_stats": client.stats,
             "n_generation_errors": len(errors), "generation_errors_sample": errors[:5],
+            "n_generation_failed": sum(1 for r in records if r.get("status") == "generation_failed"),
             "limit": a.limit, "ids_file": a.ids_file, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "versions": {p: _ver(p) for p in ("math-verify", "bfcl-eval", "ifbench", "httpx")},
         })

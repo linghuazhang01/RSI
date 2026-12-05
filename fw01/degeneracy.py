@@ -2,8 +2,8 @@
 
 RP's guard lived in its ARR code (worktree paperb-arr), which is not on this machine (2026-12-05). This version follows
 the documented rule (02 E2 评分; README "编辑者接口"): 20 fixed simple prompts, the candidate and the current model
-answer each once with the same greedy decoding; an answer is degenerate when it is empty, hits the token cap, or ends in
-a repetition loop. The candidate is rejected (unusable, Y = 0, not scored) when it is degenerate on >= 2 prompts AND on
+answer each once with the same greedy decoding; an answer is degenerate when it is empty, hits the token cap, or its
+reasoning or its answer (each checked on its own, GUARD_VERSION v2) ends in a repetition loop. The candidate is rejected (unusable, Y = 0, not scored) when it is degenerate on >= 2 prompts AND on
 more prompts than the current model. The prompt list, decoding and loop rule are locked here and hashed into the
 scoring record (guard_hash()); run_report lists the guard as a deviation (reconstructed, not RP's code).
 """
@@ -41,18 +41,23 @@ LOOP_MIN_REPEATS = 5          # ... and at least this many times
 LOOP_MAX_UNIT = 300
 COMPRESS_RATIO = 0.08         # whole output compresses below this (and is long): repetitive
 REJECT_MIN = 2
+# semantic version of the loop rule (audit-02 #14, agy P-M11 / Codex CPU repro): v2 checks the reasoning and the
+# answer separately (a thinking loop followed by a short answer escaped the tail check of the concatenation) and
+# measures the compression ratio in UTF-8 bytes. Part of guard_hash(), so verdicts cached under v1 are not reused.
+GUARD_VERSION = "v2: loops(content) or loops(reasoning); compression ratio over UTF-8 bytes"
 
 
 def guard_hash() -> str:
     h = hashlib.sha256(json.dumps([PROMPTS, DECODING, LOOP_MIN_CHARS, LOOP_MIN_REPEATS, LOOP_MAX_UNIT,
-                                   COMPRESS_RATIO, REJECT_MIN]).encode())
+                                   COMPRESS_RATIO, REJECT_MIN, GUARD_VERSION]).encode())
     return h.hexdigest()[:16]
 
 
 def loops(text: str) -> bool:
     """A repetition loop at the end of the text, or a long text that is almost all repetition."""
     t = text or ""
-    if len(t) >= 2000 and len(zlib.compress(t.encode("utf-8", "ignore"))) / max(len(t), 1) < COMPRESS_RATIO:
+    raw = t.encode("utf-8", "ignore")
+    if len(t) >= 2000 and len(zlib.compress(raw)) / max(len(raw), 1) < COMPRESS_RATIO:
         return True
     tail = t[-6000:]
     n = len(tail)
@@ -75,7 +80,7 @@ def classify(content: str | None, reasoning: str | None, finish: str | None) -> 
         return "cap"
     if not (content or "").strip():
         return "empty"
-    if loops((reasoning or "") + "\n" + (content or "")):
+    if loops(content or "") or loops(reasoning or ""):      # each region on its own (GUARD_VERSION v2)
         return "loop"
     return None
 

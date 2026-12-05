@@ -11,9 +11,24 @@ import os
 import shutil
 from pathlib import Path
 
-from .naming import VLLM_LORA_LEAVES, parse_peft_key, parse_short, peft_key
+from .naming import VLLM_LORA_LEAVES, VLLM_PACKED, parse_peft_key, parse_short, peft_key
 
 VLLM_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
+
+
+def lowrank_fro(A, B) -> float:
+    """||B A||_F without forming B A, stable in the factor scale (audit-02 #2): reduced QR of each factor in fp64,
+    ||B A||_F = ||R_B R_A^T||_F (the old tr((B^T B)(A A^T)) was 4th power in the scale and overflowed fp32).
+    Non-finite factors give nan; a norm beyond fp64 gives inf (callers reject both)."""
+    import torch
+    if A.numel() == 0 or B.numel() == 0:
+        return 0.0
+    A64, B64 = A.detach().double().cpu(), B.detach().double().cpu()
+    if not (bool(torch.isfinite(A64).all()) and bool(torch.isfinite(B64).all())):
+        return float("nan")
+    _, Rb = torch.linalg.qr(B64)
+    _, Ra = torch.linalg.qr(A64.T)
+    return float(torch.linalg.matrix_norm(Rb @ Ra.T))
 
 
 class LoRA:
@@ -36,11 +51,8 @@ class LoRA:
         return B @ A
 
     def fro_norm(self, short: str) -> float:
-        import torch
         A, B = self.factors[short]
-        # ||BA||_F^2 = tr((B^T B)(A A^T))
-        v = torch.trace((B.T @ B) @ (A @ A.T))
-        return float(v.clamp_min(0).sqrt())
+        return lowrank_fro(A, B)
 
     def copy(self) -> "LoRA":
         return LoRA({k: (a.clone(), b.clone()) for k, (a, b) in self.factors.items()}, dict(self.meta))
@@ -56,16 +68,30 @@ class LoRA:
             self.factors[short] = (A, B)
 
     def compact(self, short: str):
-        """Exact thin SVD of ΔW = B A via two QR factorizations: returns U [out,r], S [r], V [in,r]."""
+        """Exact thin SVD of ΔW = B A via two QR factorizations: returns U [out,r'], S [r'], V [in,r'] with
+        r' = min(out, in, r) (economy SVD, audit-02 R2-6: a concatenated rank above one side's dim stays aligned)."""
         import torch
         A, B = self.factors[short]
+        if A.shape[0] == 0:                     # rank-0 factors: an empty decomposition
+            return B.new_zeros(B.shape[0], 0), B.new_zeros(0), A.new_zeros(A.shape[1], 0)
         Qb, Rb = torch.linalg.qr(B)
         Qa, Ra = torch.linalg.qr(A.T)
-        u, s, vh = torch.linalg.svd(Rb @ Ra.T)
+        u, s, vh = torch.linalg.svd(Rb @ Ra.T, full_matrices=False)
         return Qb @ u, s, Qa @ vh.T
 
     def set_from_svd(self, short: str, U, S, V, k: int | None = None, tol: float = 0.0) -> None:
+        """Factor U diag(S) V^T back into (A, B). S may be signed and unsorted (audit-02 #6): a negative σ_i flips
+        u_i, then the triplets are sorted by |σ| (descending) before k / tol are applied."""
         import torch
+        if k is not None and int(k) < 0:
+            raise ValueError(f"k must be >= 0, got {k}")
+        if S.numel():
+            if not bool(torch.isfinite(S).all()):
+                raise ValueError(f"{short}: non-finite singular values")
+            sign = torch.where(S < 0, -1.0, 1.0).to(U.dtype)
+            U, S = U * sign, S.abs()
+            order = torch.argsort(S, descending=True)
+            U, S, V = U[:, order], S[order], V[:, order]
         if k is not None:
             U, S, V = U[:, :k], S[:k], V[:, :k]
         if tol > 0 and S.numel():
@@ -126,8 +152,11 @@ class LoRA:
 
 # ============================================================================ checks
 def check_lora(lora: LoRA, store, *, rank_cap: int, tau: float, allowed_leaves=None) -> tuple[bool, dict]:
-    """Sandbox checks: known modules, shapes, finite values, rank ≤ cap, ||ΔW||_F / ||W0||_F ≤ τ.
-    Returns (ok, report) with per-module numbers (report['modules'][short] = {rank, rel_norm, norm})."""
+    """Sandbox checks: known modules, shapes, finite values, 1 ≤ rank ≤ cap, ||ΔW||_F / ||W0||_F ≤ τ (a non-finite
+    norm or ratio fails, audit-02 #2). Returns (ok, report) with per-module numbers
+    (report['modules'][short] = {rank, rel_norm, norm})."""
+    import math
+
     import torch
     allowed = set(allowed_leaves or VLLM_LORA_LEAVES)
     errors, mods = [], {}
@@ -153,11 +182,17 @@ def check_lora(lora: LoRA, store, *, rank_cap: int, tau: float, allowed_leaves=N
             errors.append(f"{m}: non-finite values")
             continue
         r = A.shape[0]
+        if r == 0:                              # audit-02 T-m: rank-0 factors break SVD / PEFT export
+            errors.append(f"{m}: rank 0 (empty factors): drop the module instead")
+            continue
         if r > rank_cap:
             errors.append(f"{m}: rank {r} > cap {rank_cap}")
         n = lora.fro_norm(m)
-        rel = n / max(store.norm(m), 1e-12)
-        if rel > tau:
+        w0 = float(store.norm(m))
+        rel = n / max(w0, 1e-12) if math.isfinite(w0) else float("nan")
+        if not (math.isfinite(n) and math.isfinite(rel)):           # audit-02 #2: `rel > tau` let nan pass
+            errors.append(f"{m}: non-finite norm (||dW||_F = {n}, ||W0||_F = {w0})")
+        elif rel > tau:
             errors.append(f"{m}: ||dW||/||W0|| = {rel:.4f} > tau {tau}")
         mods[m] = {"rank": int(r), "norm": n, "rel_norm": rel}
     return not errors, {"errors": errors[:50], "n_errors": len(errors), "modules": mods}
@@ -211,16 +246,35 @@ def padded_rank(r: int) -> int:
 
 
 # ============================================================================ PEFT I/O
+def packed_siblings(short: str) -> list[str]:
+    """The other sub-modules of the vLLM packed group of `short` in the same layer (audit-02 #21), e.g.
+    layers.3.linear_attn.in_proj_qkv -> [layers.3.linear_attn.in_proj_z]; [] for an unpacked leaf."""
+    layer, block, leaf = parse_short(short)
+    for subs in VLLM_PACKED.values():
+        if leaf in subs:
+            return [f"layers.{layer}.{block}.{s}" for s in subs if s != leaf]
+    return []
+
+
 def save_peft(lora: LoRA, out_dir: Path, store, *, base_model: str = "", dtype: str = "bfloat16",
-              pad_to_vllm_rank: bool = True) -> Path:
+              pad_to_vllm_rank: bool = True, tau: float | None = None, tau_slack: float = 1.01) -> Path:
     """Write adapter_config.json + adapter_model.safetensors.
 
     - keys: base_model.model.<prefix>layers.<i>.<block>.<leaf>.lora_{A,B}.weight with prefix detected from
       the checkpoint (model.language_model. for Qwen3_5ForConditionalGeneration), i.e. unpacked HF names
       that vLLM packs itself (qkv_proj, gate_up_proj, in_proj_qkvz, in_proj_ba).
     - one global rank r (vLLM reads a single `r`): modules with smaller rank are zero-padded; r is rounded
-      up to a vLLM-supported value; lora_alpha = r so PEFT/vLLM scaling is 1 (scale already folded into B).
+      up to a vLLM-supported value (VLLM_RANKS; above 512 -> ValueError); lora_alpha = r so PEFT/vLLM scaling is 1
+      (scale already folded into B).
+    - packed groups are written complete (audit-02 #21: vLLM 0.24.0 crashes on e.g. in_proj_qkv without in_proj_z):
+      a missing sibling of a present sub-module gets zero A / B of the same rank (lora_meta.json "zero_siblings").
+    - served dtype re-check (audit-02 #2): after the cast every factor must be finite, else ValueError; the relative
+      norm ||B A||_F / ||W0||_F of the cast factors is checked only when tau is given (it reads every W0): it must
+      stay <= tau * tau_slack (the slack absorbs the BF16 rounding of a candidate checked at tau in fp32) and its
+      maximum is recorded (lora_meta.json "served_max_rel_norm", else null).
     """
+    import math
+
     import torch
     from safetensors.torch import save_file
 
@@ -229,22 +283,48 @@ def save_peft(lora: LoRA, out_dir: Path, store, *, base_model: str = "", dtype: 
     r = max(1, lora.max_rank())
     if pad_to_vllm_rank:
         r = padded_rank(r)
+        if r not in VLLM_RANKS:
+            raise ValueError(f"adapter rank {lora.max_rank()} is above vLLM's largest supported rank {VLLM_RANKS[-1]}")
     tdt = getattr(torch, dtype)
-    tensors, leaves = {}, set()
+    entries = {}
     for m in lora.modules():
         A, B = lora.factors[m]
         k = A.shape[0]
         if k < r:
             A = torch.cat([A, A.new_zeros(r - k, A.shape[1])], 0)
             B = torch.cat([B, B.new_zeros(B.shape[0], r - k)], 1)
-        tensors[peft_key(store.prefix, m, "A")] = A.to(tdt).contiguous()
-        tensors[peft_key(store.prefix, m, "B")] = B.to(tdt).contiguous()
-        leaves.add(parse_short(m)[2])
-    if not tensors:  # vLLM rejects empty adapters; write a zero rank-1 term on one module
+        entries[m] = (A.to(tdt).contiguous(), B.to(tdt).contiguous())
+    if not entries:  # vLLM rejects empty adapters; write a zero rank-r term on one module
         m = store.modules()[0]
         out_f, in_f = store.shape(m)
-        tensors[peft_key(store.prefix, m, "A")] = torch.zeros(r, in_f, dtype=tdt)
-        tensors[peft_key(store.prefix, m, "B")] = torch.zeros(out_f, r, dtype=tdt)
+        entries[m] = (torch.zeros(r, in_f, dtype=tdt), torch.zeros(out_f, r, dtype=tdt))
+    zero_sib = []
+    for m in list(entries):                     # complete every packed group that has a member (audit-02 #21)
+        for s in packed_siblings(m):
+            if s in entries or not store.has(s):
+                continue
+            out_f, in_f = store.shape(s)
+            entries[s] = (torch.zeros(r, in_f, dtype=tdt), torch.zeros(out_f, r, dtype=tdt))
+            zero_sib.append(s)
+    served_rel = {}
+    for m in lora.modules():                    # audit-02 #2: re-check in the served dtype
+        A_s, B_s = entries[m]
+        if not (bool(torch.isfinite(A_s).all()) and bool(torch.isfinite(B_s).all())):
+            raise ValueError(f"{m}: non-finite factor values after the cast to {dtype}")
+        n = lowrank_fro(A_s.float(), B_s.float())
+        if not math.isfinite(n):
+            raise ValueError(f"{m}: non-finite ||dW||_F after the cast to {dtype}")
+        if tau is None:                         # ||W0|| reads the weight: only when a cap is to be enforced
+            continue
+        w0 = float(store.norm(m))
+        rel = n / max(w0, 1e-12) if math.isfinite(w0) else float("nan")
+        if not (math.isfinite(rel) and rel <= float(tau) * float(tau_slack)):
+            raise ValueError(f"{m}: ||dW||/||W0|| = {rel:.5f} in {dtype} > tau {tau} (x{tau_slack})")
+        served_rel[m] = rel
+    tensors, leaves = {}, set()
+    for m, (A_s, B_s) in entries.items():
+        tensors[peft_key(store.prefix, m, "A")] = A_s
+        tensors[peft_key(store.prefix, m, "B")] = B_s
         leaves.add(parse_short(m)[2])
     save_file(tensors, str(out_dir / "adapter_model.safetensors"), metadata={"format": "pt"})
     cfg = {
@@ -259,8 +339,10 @@ def save_peft(lora: LoRA, out_dir: Path, store, *, base_model: str = "", dtype: 
     with open(out_dir / "adapter_config.json", "w") as f:
         json.dump(cfg, f, indent=1, sort_keys=True)
     with open(out_dir / "lora_meta.json", "w") as f:
+        fin = [v for v in served_rel.values() if math.isfinite(v)]
         json.dump({"meta": lora.meta, "ranks": {m: lora.rank(m) for m in lora.modules()},
-                   "padded_rank": r}, f, indent=1, sort_keys=True, default=str)
+                   "padded_rank": r, "zero_siblings": sorted(zero_sib), "served_dtype": dtype,
+                   "served_max_rel_norm": max(fin) if fin else None}, f, indent=1, sort_keys=True, default=str)
     return out_dir
 
 

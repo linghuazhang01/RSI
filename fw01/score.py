@@ -1,7 +1,9 @@
 """FW-01 offline scoring of editor candidates (E2; E3(c)'s two candidates; the B_max confirmation).
 
-    python -I fw01/score.py collect --runs RUN_DIR [RUN_DIR ...] --out SCORE_DIR
+    python -I fw01/score.py collect --runs RUN_DIR [RUN_DIR ...] --out SCORE_DIR [--phase e0_cost|e2|e3c]
     python -I fw01/score.py run     --out SCORE_DIR --gpus 0,1,2,3,4,5,6 [--model qwen3.8-27b] [--mock]
+    (collect locks the identity -- phase, groups, screen ids + item-text hashes, base model path + fingerprint, mode,
+    adapter digests -- in candidates.json; run / confirm verify it; --model is only a check, audit-01 #11)
     python -I fw01/score.py run     --out SCORE_DIR --guard-only ...       # degeneracy guard only (E3(c) V)
     python -I fw01/score.py confirm --out SCORE_DIR --gpus 0,...,6        # the frozen confirm_list.json (analyze e2)
     python -I fw01/score.py cost    --out SCORE_DIR --gpu-hours OUT/gpu_hours.tsv   # stop rule: extrapolate 6 groups
@@ -36,6 +38,8 @@ for p in (REPO, REPO / "eval"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+from fw01 import arms as AR  # noqa: E402
+from fw01 import degeneracy as DG  # noqa: E402
 from fw01 import gen as G  # noqa: E402
 from fw01 import splits as S  # noqa: E402
 
@@ -51,14 +55,135 @@ SEED = 42
 
 # ---------------------------------------------------------------- collect
 def _read_jsonl(p: Path) -> list:
-    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+    """JSON lines; a truncated LAST line (a writer killed mid-line, audit-01 #27) is skipped, any other bad line
+    raises."""
+    if not p.exists():
+        return []
+    lines = [x for x in p.read_text().splitlines() if x.strip()]
+    out = []
+    for n, x in enumerate(lines):
+        try:
+            out.append(json.loads(x))
+        except json.JSONDecodeError:
+            if n == len(lines) - 1:
+                print(f"[fw01.score] {p}: skipping a truncated last line", file=sys.stderr)
+                continue
+            raise
+    return out
 
 
-def collect(run_dirs: list[Path], out: Path) -> list[dict]:
+# ---------------------------------------------------------------- run identity (audit-01 #11)
+
+PHASES = ("e0_cost", "e2", "e3c")
+
+
+def infer_phase(fw: dict) -> str:
+    """Which FW-01 session config a run used (fw01/configs/*.yaml): E3(c) swaps the editor, the E0 cost run builds
+    one rechecked script point, everything else is an E2 screen group."""
+    arms = fw.get("arms") or {}
+    if fw.get("editor_adapter"):
+        return "e3c"
+    if arms.get("rerun_check") or arms.get("script_tags"):
+        return "e0_cost"
+    return "e2"
+
+
+def screen_identity(ids_file: str | None, mock: bool) -> dict:
+    """The screen a run's editors read: the ids file, the sha256 of its sorted ids and of the item texts, computed
+    with the SAME function the session launch records them with (lora_code.fw01_hooks.screen_binding: ids_sha256 over
+    the sorted ids, items_sha256 over [id, prompt, reference] of data/processed/simple_math_pool), so the two can be
+    compared; plus the hash of the chat messages as the model saw them (fw01.gen.items_hash, items_sha256_messages).
+    Mock without the processed data: the text hashes are recorded as unavailable."""
+    if not ids_file:
+        raise SystemExit("fw01.screen_ids_file not set in the run config: the screen is not identified")
+    path = Path(ids_file)
+    if not path.is_absolute():
+        path = REPO / path
+    ids = sorted(json.loads(path.read_text()))
+    out = {"file": str(ids_file), "n": len(ids), "ids_sha256": S.sha(ids), "items_sha256": None}
+    try:
+        from lora_code import fw01_hooks as FW
+        from lora_code.common import load_records
+        bind = getattr(FW, "screen_binding", None)
+        if bind is not None:
+            b = bind({"fw01": {"screen_ids_file": str(path)}}, load_records("simple_math_pool", ids))
+            if b.get("ids_sha256") != out["ids_sha256"]:
+                raise SystemExit(f"screen {ids_file}: ids hash formula differs from fw01_hooks.screen_binding")
+            out["items_sha256"] = b.get("items_sha256")
+        out["items_sha256_messages"] = G.items_hash(ids, G.load_items("simple_math_pool", ids))
+    except (OSError, ImportError, KeyError, ValueError) as e:
+        if not mock:
+            raise SystemExit(f"screen {ids_file}: item texts not readable ({e}); cannot lock the screen") from None
+        out["items_sha256"] = out["items_sha256_messages"] = None
+        out["note"] = f"mock: item texts not hashed ({type(e).__name__}: {str(e)[:120]})"
+    except SystemExit as e:
+        if not mock or "formula" in str(e):
+            raise
+        out["items_sha256"] = out["items_sha256_messages"] = None
+        out["note"] = f"mock: item texts not hashed ({str(e)[:120]})"
+    return out
+
+
+SCREEN_HASH_KEYS = ("screen_sha256", "screen_ids_sha256", "screen_hash", "screen_items_sha256", "screen_items_hash")
+
+
+def _find_screen_hashes(obj, found: dict, where: str):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in SCREEN_HASH_KEYS and isinstance(v, str):
+                found[f"{where}:{k}"] = v
+            else:
+                _find_screen_hashes(v, found, where)
+    elif isinstance(obj, list):
+        for v in obj:
+            _find_screen_hashes(v, found, where)
+
+
+def session_screen_hashes(rd: Path, fw: dict) -> dict:
+    """Screen hashes the session launch itself recorded: gen_XX/fw01_session.json "screen" {ids_sha256,
+    items_sha256} (lora_code.run, audit-01 #11), and any SCREEN_HASH_KEYS entry in the run config's fw01 block,
+    gen_00/*.json or state.json. {where: (kind, value)}, kind = ids | items | any."""
+    found: dict = {}
+    for p in sorted(rd.glob("gen_*/fw01_session.json")):
+        try:
+            scr = (json.loads(p.read_text()) or {}).get("screen") or {}
+        except (OSError, json.JSONDecodeError):
+            continue
+        for k, kind in (("ids_sha256", "ids"), ("items_sha256", "items")):
+            if isinstance(scr.get(k), str):
+                found[f"{p.parent.name}/fw01_session.json:screen.{k}"] = (kind, scr[k])
+    other: dict = {}
+    _find_screen_hashes(fw, other, "run_config.fw01")
+    for p in sorted((rd / "gen_00").glob("*.json")) + [rd / "state.json"]:
+        if p.exists() and p.name != "fw01_session.json":
+            try:
+                _find_screen_hashes(json.loads(p.read_text()), other, p.name)
+            except (OSError, json.JSONDecodeError):
+                continue
+    found.update({k: ("any", v) for k, v in other.items()})
+    return found
+
+
+def _hash_matches(rec: tuple, ours: dict) -> bool | None:
+    """True / False, or None when the recorded hash is of a kind we could not compute (mock without data)."""
+    kind, v = rec
+    v = v.strip().lower()
+    if kind == "ids":
+        return v == ours.get("ids_sha256")
+    if kind == "items":
+        return None if ours.get("items_sha256") is None else v == ours["items_sha256"]
+    return any(h and (h.startswith(v) or v.startswith(h)) for h in (ours.get("ids_sha256"), ours.get("items_sha256"),
+                                                                     ours.get("items_sha256_messages")))
+
+
+def collect(run_dirs: list[Path], out: Path, phase: str | None = None) -> list[dict]:
     """One row per candidate of the sessions-only runs: E_0 (gen_00/candidates.jsonl) and the baselines
-    (gen_00/fw01_arms.jsonl). A row is buildable when it has a non-empty saved LoRA."""
+    (gen_00/fw01_arms.jsonl). A row is buildable when it has a non-empty saved LoRA. The identity of what is scored
+    is locked in candidates.json (audit-01 #11): phase, group, screen ids and item-text hash per group, base model
+    (path + content fingerprint), mode, and each candidate's adapter digest as the session recorded it; fw01/score.py
+    run / confirm verify it before generating anything."""
     import yaml
-    rows, models, expected = [], set(), {}
+    rows, models, expected, phases, modes, screens = [], set(), {}, set(), set(), {}
     for rd in run_dirs:
         lock = yaml.safe_load((rd / "run_config.yaml").read_text())
         cfg = lock.get("paper_cfg") or {}
@@ -70,6 +195,31 @@ def collect(run_dirs: list[Path], out: Path) -> list[dict]:
             raise SystemExit(f"{rd}: not a fw01 sessions-only run")
         group = int((fw.get("arms") or {}).get("group") or fw.get("group") or 0)
         models.add(str(lock.get("model_path")))
+        ph = infer_phase(fw)
+        if phase and ph != phase:
+            raise SystemExit(f"{rd}: a {ph} run, collected as --phase {phase}")
+        phases.add(ph)
+        modes.add(bool(lock.get("mock")))
+        sid = screen_identity(fw.get("screen_ids_file"), bool(lock.get("mock")))
+        rec = session_screen_hashes(rd, fw)
+        verdict = {k: _hash_matches(v, sid) for k, v in rec.items()}
+        bad = {k: rec[k][1] for k, ok in verdict.items() if ok is False}
+        if bad:
+            raise SystemExit(f"{rd}: the session recorded screen hash(es) {bad}, the ids file "
+                             f"{fw.get('screen_ids_file')} hashes to {sid}; the screen changed after the sessions")
+        if not lock.get("mock"):     # real runs: the launch must have bound the screen with its item texts
+            for sp in sorted(rd.glob("gen_*/fw01_session.json")):
+                scr = (json.loads(sp.read_text()) or {}).get("screen") or {}
+                if scr.get("items_missing") or not scr.get("items_sha256"):
+                    raise SystemExit(f"{sp}: the session launch did not hash every screen item text "
+                                     f"(items_missing={scr.get('items_missing')}); not a valid real run")
+            if not any(v[0] == "items" for v in rec.values()):
+                raise SystemExit(f"{rd}: no session-recorded screen item hash (gen_*/fw01_session.json screen)")
+        # verified when present; its absence is recorded (sessions launched before the record existed)
+        sid["session_recorded"] = {k: v for k, v in verdict.items()} or "none recorded by the session launch"
+        if str(group) in screens and screens[str(group)]["ids_sha256"] != sid["ids_sha256"]:
+            raise SystemExit(f"group {group}: two runs with different screens")
+        screens[str(group)] = sid
         ss = cfg.get("search") or {}
         arms = fw.get("arms") or {}
         exp = {"E0": int(ss.get("threads", 8)) * int(ss.get("steps", 1))}
@@ -90,12 +240,20 @@ def collect(run_dirs: list[Path], out: Path) -> list[dict]:
             rows.append({"name": f"g{group}_{r['cid']}", "group": group, "arm": "E0", "cid": r["cid"],
                          "order": int(r.get("thread", 0)) * 100 + int(r.get("step", 0)), "run_dir": str(rd),
                          "path": art.get("path"), "modules": int(art.get("modules") or 0),
-                         "error": r.get("error"), "cost": r.get("cost") or {}})
+                         "error": r.get("error"), "cost": r.get("cost") or {}, "art_digest": art.get("digest")})
         for k, r in enumerate(_read_jsonl(gd / "fw01_arms.jsonl")):
             art = r.get("artifact") or {}
+            if r.get("arm") == "script" and r.get("grid_hash") != AR.grid_hash():
+                # the script arm's implementation changed (audit-01 #29: acts masks padding): old builds are not
+                # mixed with new ones
+                raise SystemExit(f"{rd}: script candidate {r['cid']} built with grid/implementation hash "
+                                 f"{r.get('grid_hash')}, current {AR.grid_hash()}; rebuild the arms in a new run")
             rows.append({"name": f"g{group}_{r['cid']}", "group": group, "arm": r["arm"], "cid": r["cid"],
                          "order": k, "run_dir": str(rd), "path": art.get("path"), "modules": int(art.get("modules") or 0),
-                         "error": r.get("error"), "paired_with": r.get("paired_with"), "tuple": r.get("tuple")})
+                         "error": r.get("error"), "paired_with": r.get("paired_with"), "tuple": r.get("tuple"),
+                         "art_digest": art.get("digest"), "grid_hash": r.get("grid_hash")})
+    if len(phases) > 1 or len(modes) > 1:
+        raise SystemExit(f"runs of different phases {sorted(phases)} / modes {sorted(modes)} in one score dir")
     seen = set()
     for r in rows:
         if r["name"] in seen:
@@ -104,17 +262,32 @@ def collect(run_dirs: list[Path], out: Path) -> list[dict]:
         r["buildable"] = bool(r["path"]) and r["modules"] > 0 and not r["error"]
     if len(models) > 1:
         raise SystemExit(f"runs use different models: {models}")
+    mock = modes.pop() if modes else False
+    model_path = models.pop() if models else None
+    ident = {"phase": phases.pop() if phases else phase, "mock": mock, "base_model": model_path,
+             "base_fingerprint": G.model_fingerprint(model_path, mock) if model_path else None,
+             "screens": screens, "groups": sorted(int(g) for g in screens), "arms_grid_hash": AR.grid_hash(),
+             "guard_hash": DG.guard_hash()}
     out.mkdir(parents=True, exist_ok=True)
-    old = {}
+    old, old_ident = {}, None
     if (out / "candidates.json").exists():     # keep what scoring already learned (adapter, replica, usable, digest)
-        old = {r["name"]: r for r in json.loads((out / "candidates.json").read_text())["candidates"]}
+        oj = json.loads((out / "candidates.json").read_text())
+        old = {r["name"]: r for r in oj["candidates"]}
+        old_ident = oj.get("identity")
+    if old_ident:
+        diff = {k: (old_ident.get(k), ident.get(k)) for k in ("phase", "mock", "base_model", "base_fingerprint")
+                if old_ident.get(k) != ident.get(k)}
+        diff.update({f"screen g{g}": (s, ident["screens"].get(g)) for g, s in (old_ident.get("screens") or {}).items()
+                     if g in ident["screens"] and s.get("ids_sha256") != ident["screens"][g].get("ids_sha256")})
+        if diff:
+            raise SystemExit(f"{out}/candidates.json was collected with another identity {diff}; use a new score dir")
     for r in rows:
         o = old.get(r["name"])
-        if o and o.get("path") == r["path"]:
+        if o and o.get("path") == r["path"] and o.get("art_digest") == r.get("art_digest"):
             for k in ("adapter", "replica", "usable", "digest"):
                 if k in o:
                     r[k] = o[k]
-    (out / "candidates.json").write_text(json.dumps({"model_path": models.pop() if models else None,
+    (out / "candidates.json").write_text(json.dumps({"model_path": model_path, "identity": ident,
                                                      "runs": [str(r) for r in run_dirs], "expected": expected,
                                                      "candidates": rows}, indent=1))
     by = {}
@@ -143,11 +316,22 @@ def export(rows: list[dict], out: Path, model_path: Path, mock: bool) -> None:
         d = out / "adapters" / r["name"]
         lo = LoRA.load_raw(Path(r["path"]))
         dig = lo.digest()
+        # the adapter scored is the one the session wrote (audit-01 #11): its digest as recorded in the session's
+        # candidates.jsonl / fw01_arms.jsonl
+        if r.get("art_digest") is None:
+            raise SystemExit(f"{r['name']}: the session recorded no adapter digest (collect with the current code)")
+        if dig != r["art_digest"]:
+            raise SystemExit(f"{r['name']}: {r['path']} has digest {dig}, the session recorded {r['art_digest']} "
+                             "(file replaced after the session?)")
         stamp = d / "fw01_digest.txt"
         if not (d / "adapter_model.safetensors").exists() or not stamp.exists() or stamp.read_text().strip() != dig:
-            save_peft(lo, d, store, base_model=str(model_path), dtype="bfloat16")
+            # tau: re-check the relative norm in the served dtype (audit-02 #2; lora.norm_cap_tau of base.yaml)
+            save_peft(lo, d, store, base_model=str(model_path), dtype="bfloat16", tau=LORA_TAU)
             stamp.write_text(dig)
         r["adapter"], r["digest"] = str(d), dig
+
+
+LORA_TAU = 0.1      # lora.norm_cap_tau (lora_code/configs/base.yaml) of every scored candidate
 
 
 # ---------------------------------------------------------------- servers
@@ -223,15 +407,47 @@ def assign_replicas(rows: list[dict], n: int) -> bool:
     return everywhere
 
 
+def verify_identity(cj: dict, model: str | None, mock: bool, phase: str | None = None) -> Path:
+    """The locked identity of a score dir (audit-01 #11) against this launch. Returns the base model path to serve:
+    ALWAYS the locked one; --model is only a check (a different model is an error, never an override). Also checked:
+    the mode, the phase (when the caller needs one), the base model's content fingerprint and every group's screen
+    (ids file re-hashed; item texts re-hashed on real runs)."""
+    from rsicore.config import resolve_model
+    ident = cj.get("identity")
+    if not ident:
+        raise SystemExit("candidates.json has no locked identity (collected by older code): rerun fw01/score.py collect")
+    locked = Path(ident["base_model"] or cj.get("model_path"))
+    if model:
+        mine = Path(resolve_model(model))
+        if mine.resolve() != locked.resolve():
+            raise SystemExit(f"--model {model} resolves to {mine}, the sessions used {locked}; --model only checks, it "
+                             "never replaces the locked base model")
+    if bool(ident.get("mock")) != bool(mock):
+        raise SystemExit(f"score dir collected from {'mock' if ident.get('mock') else 'real'} runs, this launch is "
+                         f"{'mock' if mock else 'real'}")
+    if phase and ident.get("phase") != phase:
+        raise SystemExit(f"score dir of phase {ident.get('phase')}, this step needs {phase}")
+    fp = G.model_fingerprint(locked, mock)
+    if ident.get("base_fingerprint") and fp != ident["base_fingerprint"]:
+        raise SystemExit(f"{locked}: content fingerprint {fp}, locked {ident['base_fingerprint']} (weights changed)")
+    for g, s in (ident.get("screens") or {}).items():
+        now = screen_identity(s["file"], mock)
+        if now["ids_sha256"] != s["ids_sha256"] or (s.get("items_sha256") and now.get("items_sha256")
+                                                     and now["items_sha256"] != s["items_sha256"]):
+            raise SystemExit(f"group {g}: screen {s['file']} changed since collect ({now} vs {s})")
+    return locked
+
+
 def run(out: Path, gpus: list[int], model: str | None, mock: bool, concurrency: int, timeout: float,
         roles=("P_sel", "P_eval"), cap: int = K64, orig_caps=(16384, 32768, 65536), bf=(K64,),
         only: list[str] | None = None, parent: bool = True, parent_blocks=None, tag: str = "gen",
-        ids: list[str] | None = None, guard_only: bool = False) -> dict:
-    from rsicore.config import resolve_model
+        ids: list[str] | None = None, guard_only: bool = False, phase: str | None = None) -> dict:
     from rsicore.servers import stop_servers
     cj = json.loads((out / "candidates.json").read_text())
     rows = [r for r in cj["candidates"] if only is None or r["name"] in only]
-    model_path = resolve_model(model) if model else Path(cj["model_path"])
+    if only is not None and set(only) - {r["name"] for r in rows}:
+        raise SystemExit(f"--only names not in candidates.json: {sorted(set(only) - {r['name'] for r in rows})}")
+    model_path = verify_identity(cj, model, mock, phase)
     everywhere = assign_replicas(rows, len(gpus))
     export(rows, out, model_path, mock)
     n_ad = sum(1 for r in rows if r["buildable"])
@@ -262,6 +478,8 @@ def run(out: Path, gpus: list[int], model: str | None, mock: bool, concurrency: 
                                   "cap": cap, "blocks": CAND_BLOCKS, "seed": SEED, "orig_caps": list(orig_caps),
                                   "bf": list(bf), "identity": r.get("digest"),
                                   "endpoints": None if r["replica"] is None else [r["replica"]]})
+            rt = G.runtime_identity(srvs, mock)       # audit-02 #16: serving runtime in every job lock
+            specs = [dict(s, runtime=rt) for s in specs]
             jobs = G.build_jobs(specs, mock=mock)
             eps = [G.Endpoint(s.endpoint, concurrency) for s in srvs]
             errs = asyncio.run(G.run_jobs(jobs, eps, timeout, mock=mock))
@@ -271,6 +489,8 @@ def run(out: Path, gpus: list[int], model: str | None, mock: bool, concurrency: 
     meta = {"finished": time.strftime("%Y-%m-%dT%H:%M:%S"), "seconds": round(time.time() - t0, 1),
             "gpus": gpus, "gpu_hours": round((time.time() - t0) * len(gpus) / 3600, 2), "model_path": str(model_path),
             "roles": list(roles), "cap": cap, "n_jobs": len(specs), "errors": len(errs), "code": G.code_hash(),
+            "code_manifest": G.code_manifest(), "identity": cj.get("identity"),
+            "runtime": G.runtime_identity(srvs, mock) if srvs or mock else None,
             "server_args": SERVER_ARGS, "max_loras": max_loras, "adapters_everywhere": everywhere, "mock": mock,
             "guard_only": guard_only, "usable": {r["name"]: r.get("usable") for r in rows},
             "digests": {r["name"]: r.get("digest") for r in rows}}
@@ -317,7 +537,7 @@ def confirm(out: Path, cids: list[str] | None, gpus: list[int], model: str | Non
     (out / "confirm_ids.json").write_text(json.dumps(ids))
     return run(out, gpus, model, mock, concurrency, timeout, roles=("P_dev[confirm500]",), cap=BMAX,
                orig_caps=(16384, 32768, 65536, BMAX), bf=(K64,), only=cids, parent=True, parent_blocks=[0],
-               tag="confirm", ids=ids)
+               tag="confirm", ids=ids, phase="e2")
 
 
 # ---------------------------------------------------------------- stop rule: cost extrapolation (02 §8)
@@ -378,6 +598,7 @@ def main(argv=None):
     a1 = sub.add_parser("collect")
     a1.add_argument("--runs", nargs="+", required=True)
     a1.add_argument("--out", required=True)
+    a1.add_argument("--phase", choices=PHASES, help="expected phase (checked against the run configs)")
     a2 = sub.add_parser("cost")
     a2.add_argument("--out", required=True)
     a2.add_argument("--gpu-hours", required=True)
@@ -386,7 +607,8 @@ def main(argv=None):
         a = sub.add_parser(name)
         a.add_argument("--out", required=True)
         a.add_argument("--gpus", default="0,1,2,3,4,5,6")
-        a.add_argument("--model", help="base model (name or path); default: the runs' model_path")
+        a.add_argument("--model", help="base model (name or path): only CHECKED against the runs' locked model_path "
+                                       "(a mismatch is an error, audit-01 #11)")
         a.add_argument("--concurrency", type=int, default=32, help="requests in flight per replica (each n = 4)")
         a.add_argument("--timeout", type=float, default=6 * 3600)
         a.add_argument("--mock", action="store_true")
@@ -398,7 +620,7 @@ def main(argv=None):
             a.add_argument("--guard-only", action="store_true", help="degeneracy guard only, no scoring")
     a = ap.parse_args(argv)
     if a.cmd == "collect":
-        collect([Path(x).resolve() for x in a.runs], Path(a.out))
+        collect([Path(x).resolve() for x in a.runs], Path(a.out), a.phase)
         return 0
     if a.cmd == "cost":
         rep = cost(Path(a.out), Path(a.gpu_hours), mock=a.mock)

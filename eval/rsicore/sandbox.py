@@ -18,8 +18,9 @@ Child isolation (defence in depth; the tools themselves are trusted parent code)
     WRITE files natively (torch.save, safetensors save_file / safe_open never raise an audit 'open' event): a
     hostile or careless program could overwrite model shards. Run real jobs on a copy-on-write / read-only model
     directory, or under an OS-level read-only bind mount (bwrap / Landlock), if that matters;
-  * network: Linux -> `unshare -rn` (new user+net namespace) when it works; macOS -> `sandbox-exec`
-    with a deny-network profile; otherwise none. ProgramResult.info["network_isolation"] says which;
+  * network: Linux -> `unshare -rn` (new user+net namespace), REQUIRED (audit-02 #11: RuntimeError when it fails,
+    unless FW01_ALLOW_NO_NETNS=1); macOS -> `sandbox-exec` with a deny-network profile; otherwise none.
+    ProgramResult.info["network_isolation"] says which; self_check() reports what is actually in force;
   * wall-clock timeout (includes time spent inside tool calls; checked between RPC messages) -> SIGKILL
     of the child's process group.
 Tool calls: JSON lines over two pipes; arguments/results must be JSON-serializable. Errors raised by
@@ -178,7 +179,22 @@ class ProgramResult:
     info: dict = field(default_factory=dict)   # limits applied, network isolation, tool calls, returncode
 
 
+ALLOW_NO_NETNS_ENV = "FW01_ALLOW_NO_NETNS"
+
+
 def _network_prefix() -> tuple[list[str], str]:
+    """(command prefix, label) of the network isolation. audit-02 #11: on Linux a missing / failing `unshare -rn`
+    raises RuntimeError (programs would otherwise run with network access) unless FW01_ALLOW_NO_NETNS=1 (explicit
+    escape for mock / development machines); macOS keeps sandbox-exec when available."""
+    pre, label = _probe_network_prefix()
+    if (sys.platform.startswith("linux") and not pre
+            and os.environ.get(ALLOW_NO_NETNS_ENV, "").strip() != "1"):
+        raise RuntimeError(f"sandbox: network namespace isolation is not available ({label}); refusing to run "
+                           f"programs with network access (set {ALLOW_NO_NETNS_ENV}=1 to allow it, mock / dev only)")
+    return pre, label
+
+
+def _probe_network_prefix() -> tuple[list[str], str]:
     global _NET_PREFIX
     if _NET_PREFIX is not None:
         return _NET_PREFIX
@@ -223,9 +239,12 @@ def _sender(wf):
     return send
 
 
-def _spawn(workdir: Path, *, mem_gb, cpu_s: int, extra_allow_read=(), extra_env=None, extra_cfg=None):
+def _spawn(workdir: Path, *, mem_gb, cpu_s: int, extra_allow_read=(), extra_env=None, extra_cfg=None,
+           _allow_no_netns: bool = False):
     """Start the child (rlimits, audit hook, network isolation) in workdir -> (proc, rf, wf, ctl, net_label);
-    rf / wf: the request / response pipe ends of the parent; ctl: control dir (cfg.json, stdout.txt, stderr.txt)."""
+    rf / wf: the request / response pipe ends of the parent; ctl: control dir (cfg.json, stdout.txt, stderr.txt).
+    _allow_no_netns: self_check only (it reports a missing namespace instead of raising)."""
+    prefix, net_label = _probe_network_prefix() if _allow_no_netns else _network_prefix()
     ctl = Path(tempfile.mkdtemp(prefix="rsi_sbx_"))   # outside workdir: config + captured output
     allow = _allow_read() + sorted({str(Path(p).resolve()) for p in (extra_allow_read or ())})
     cfg = {"workdir": str(workdir), "mem_bytes": int(mem_gb * 2 ** 30), "cpu_s": int(cpu_s),
@@ -238,7 +257,6 @@ def _spawn(workdir: Path, *, mem_gb, cpu_s: int, extra_allow_read=(), extra_env=
            "LANG": "C.UTF-8", "PYTHONHASHSEED": "0", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
            "MKL_NUM_THREADS": "1"}
     env.update({str(k): str(v) for k, v in (extra_env or {}).items()})
-    prefix, net_label = _network_prefix()
     cmd = prefix + [sys.executable, "-I", str(CHILD), str(ctl / "cfg.json"), str(req_w), str(resp_r)]
     out_f, err_f = open(ctl / "stdout.txt", "wb"), open(ctl / "stderr.txt", "wb")
     try:
@@ -269,7 +287,7 @@ def _kill(proc) -> None:
 
 def run_program(code: str, api: ToolAPI, *, timeout_s: int, mem_gb: int, workdir: Path,
                 save_output: bool = False, extra_allow_read=(), extra_env: dict | None = None,
-                cpu_s: int | None = None) -> ProgramResult:
+                cpu_s: int | None = None, _allow_no_netns: bool = False) -> ProgramResult:
     """save_output (2026-11-21): after the child has exited, copy its complete stdout / stderr to
     workdir/stdout.txt and workdir/stderr.txt (ProgramResult keeps only the last 64 KiB).
     extra_allow_read (2026-11-21): further paths the child may read although they lie under a denied root (exact files,
@@ -282,7 +300,7 @@ def run_program(code: str, api: ToolAPI, *, timeout_s: int, mem_gb: int, workdir
     t0 = time.time()
     proc, rf, wf, ctl, net_label = _spawn(workdir, mem_gb=mem_gb, cpu_s=int(cpu_s) if cpu_s else int(timeout_s) + 5,
                                           extra_allow_read=extra_allow_read, extra_env=extra_env,
-                                          extra_cfg={"program": "program.py"})
+                                          extra_cfg={"program": "program.py"}, _allow_no_netns=_allow_no_netns)
     info = {"network_isolation": net_label, "tool_calls": 0, "limits": None}
     final, timed_out = None, False
     send = _sender(wf)
@@ -484,3 +502,121 @@ def _serve(api: ToolAPI, msg: dict) -> dict:
         return {"id": rid, "ok": False, "error_type": "BudgetExceeded", "error": str(e)}
     except Exception as e:  # noqa: BLE001 - every tool failure goes back to the program
         return {"id": rid, "ok": False, "error_type": type(e).__name__, "error": str(e)[:4000]}
+
+
+# ---------------------------------------------------------------------------- self check (audit-02 #11)
+_SELF_CHECK_PROGRAM = r'''
+import math
+import os
+import socket
+import time
+
+PATHS = {paths!r}
+
+
+def main(api):
+    out = {{}}
+    t0 = time.time()
+    try:
+        import torch
+        g = torch.Generator().manual_seed(0)
+        a = torch.randn(256, 256, generator=g)
+        v = float((a @ a.T).trace())
+        out["torch"] = {{"ok": math.isfinite(v), "version": str(torch.__version__), "seconds": round(time.time() - t0, 2)}}
+    except BaseException as e:  # noqa: BLE001 - MemoryError under RLIMIT_AS, ImportError, ...
+        out["torch"] = {{"ok": False, "error": (type(e).__name__ + ": " + str(e))[:600],
+                         "seconds": round(time.time() - t0, 2)}}
+    try:
+        out["interfaces"] = sorted(n for _, n in socket.if_nameindex())
+    except Exception as e:  # noqa: BLE001
+        out["interfaces_error"] = (type(e).__name__ + ": " + str(e))[:200]
+    # OS-level write permission as the child sees it (os.access: no audit event, nothing is written); under
+    # `unshare -r` the child is root of its user namespace, so files owned by the run's user can be writable here
+    out["writable"] = {{}}
+    for p in PATHS:
+        try:
+            out["writable"][p] = bool(os.access(p, os.W_OK))
+        except Exception as e:  # noqa: BLE001
+            out["writable"][p] = "error: " + str(e)[:100]
+    return out
+'''
+
+
+def self_check(*, mem_gb: float = 16, base_model_dir=None, timeout_s: int = 180, threads: int = 4) -> dict:
+    """What the program sandbox really enforces on this machine (audit-02 #11; for the E0 smoke). Never raises:
+    every failure is reported in the result. One child is run with the same rlimits / audit hook / network prefix
+    as run_program (mem_gb = its RLIMIT_AS) and imports torch, multiplies two small tensors, lists the network
+    interfaces and tests os.access(W_OK) on base_model_dir and up to 3 of its .safetensors shards.
+
+    -> {"ok": bool (every applicable check passed), "platform", "errors": [str],
+        "network_isolation": label, "netns_active": bool | None (Linux: only 'lo' inside the child; None elsewhere),
+        "network_isolated": bool (netns active, or macOS sandbox-exec in use),
+        "rlimit_as_applied": bool, "rlimit_as": bytes | message, "mem_gb",
+        "torch_ok": bool, "torch_version", "torch_seconds", "torch_error",
+        "base_model_dir": str | None, "base_model_writable_from_child": bool | None (None = not checked),
+        "writable_paths": [paths the child could write], "child_ok": bool, "child_error", "seconds"}"""
+    t0 = time.time()
+    out = {"ok": False, "platform": sys.platform, "errors": [], "network_isolation": None, "netns_active": None,
+           "network_isolated": False, "rlimit_as_applied": False, "rlimit_as": None, "mem_gb": mem_gb,
+           "torch_ok": False, "torch_version": None, "torch_seconds": None, "torch_error": None,
+           "base_model_dir": None if base_model_dir is None else str(base_model_dir),
+           "base_model_writable_from_child": None, "writable_paths": [], "child_ok": False, "child_error": None}
+    wd = None
+    try:
+        pre, label = _probe_network_prefix()
+        out["network_isolation"] = label
+        try:
+            _network_prefix()
+        except RuntimeError as e:
+            out["errors"].append(str(e))
+        paths = []
+        if base_model_dir is not None:
+            b = Path(base_model_dir).resolve()
+            paths = [str(b)] + [str(p.resolve()) for p in sorted(b.glob("*.safetensors"))[:3]]
+        wd = Path(tempfile.mkdtemp(prefix="rsi_selfcheck_"))
+        thr = max(1, int(threads))
+        res = run_program(_SELF_CHECK_PROGRAM.format(paths=paths), ToolAPI({}), timeout_s=int(timeout_s),
+                          mem_gb=mem_gb, workdir=wd, cpu_s=int(timeout_s) * thr + 30, _allow_no_netns=True,
+                          extra_env={"CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": str(thr),
+                                     "MKL_NUM_THREADS": str(thr), "OPENBLAS_NUM_THREADS": str(thr)})
+        lim = (res.info or {}).get("limits") or {}
+        ras = lim.get("RLIMIT_AS")
+        out["rlimit_as"] = ras
+        out["rlimit_as_applied"] = isinstance(ras, int) and not isinstance(ras, bool)
+        if not out["rlimit_as_applied"]:
+            out["errors"].append(f"RLIMIT_AS not applied: {ras}")
+        out["child_ok"] = bool(res.ok)
+        r = res.result if isinstance(res.result, dict) else {}
+        if not res.ok:
+            out["child_error"] = (res.error or "")[:1000] + ("\n" + res.stderr[-1000:] if res.stderr else "")
+            out["errors"].append(f"self-check child failed: {(res.error or '')[:300]}")
+        tch = r.get("torch") or {}
+        out.update(torch_ok=bool(tch.get("ok")), torch_version=tch.get("version"), torch_seconds=tch.get("seconds"),
+                   torch_error=tch.get("error"))
+        if res.ok and not out["torch_ok"]:
+            out["errors"].append(f"torch in the child under RLIMIT_AS={mem_gb} GiB failed: {tch.get('error')}")
+        ifs = r.get("interfaces")
+        if sys.platform.startswith("linux"):
+            out["netns_active"] = bool(pre) and isinstance(ifs, list) and set(ifs) <= {"lo"}
+            out["network_isolated"] = out["netns_active"]
+        else:
+            out["network_isolated"] = bool(pre)
+        if not out["network_isolated"]:
+            out["errors"].append(f"network isolation not in force ({label}; child interfaces {ifs})")
+        if paths:
+            w = r.get("writable") or {}
+            out["writable_paths"] = [p for p in paths if w.get(p) is True]
+            out["base_model_writable_from_child"] = (bool(out["writable_paths"]) or any(
+                not isinstance(w.get(p), bool) for p in paths)) if res.ok else None
+            if out["base_model_writable_from_child"] is not False:
+                out["errors"].append(f"base model dir writable from the child (or unchecked): "
+                                     f"{out['writable_paths'] or 'see child_error'}")
+        out["ok"] = not out["errors"]
+    except Exception as e:  # noqa: BLE001 - a self check reports, it never raises
+        out["errors"].append(f"self_check: {type(e).__name__}: {e}"[:500])
+        out["ok"] = False
+    finally:
+        if wd is not None:
+            shutil.rmtree(wd, ignore_errors=True)
+        out["seconds"] = round(time.time() - t0, 2)
+    return out

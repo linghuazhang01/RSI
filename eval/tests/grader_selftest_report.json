@@ -2,22 +2,22 @@
  "gsm8k": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 1319,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 1.1
+  "seconds": 0.5
  },
  "math": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 5000,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 12.6
+  "seconds": 1.0
  },
  "aime24": {
   "gold_acc": 1.0,
@@ -52,17 +52,17 @@
  "olympiadbench": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 674,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 2.8
+  "seconds": 2.3
  },
  "mmlu_pro": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 12032,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
@@ -82,22 +82,22 @@
  "triviaqa": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 9960,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 11.9
+  "seconds": 0.5
  },
  "freebaseqa": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 3996,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 0.6
+  "seconds": 0.0
  },
  "squad_closed_book_test": {
   "gold_acc": 1.0,
@@ -107,236 +107,42 @@
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 0.2
+  "seconds": 0.3
  },
  "bfcl": {
-  "gold_acc": 0.99423235374897,
-  "wrong_acc": 0.0,
-  "n_graded_units": 3641,
-  "pass": true,
-  "gold_failures": [
-   {
-    "id": "simple_java_1",
-    "parsed": "[{'SQLCompletionAnalyzer.makeProposalsFromObject': {'object': 'Customers', 'useShortName': 'true', 'params': \"{'limit': 50, 'schemaFilter': 'public'}\"}}]",
-    "metrics": "{'decision': 'call', 'error': ['Incorrect type for parameter \\'params\\'. Expected type HashMap, got str. Parameter value: \"{\\'limit\\': 50, \\'schemaFilter\\': \\'public\\'}\".'], 'error_type': 'type_error:simple'}",
-    "item": "simple_java_1"
-   },
-   {
-    "id": "simple_java_22",
-    "parsed": "[{'PmsProductServiceImpl.updateNewStatus': {'ids': 'new ArrayList<>(Arrays.asList(101, 202, 303))', 'newStatus': '2'}}]",
-    "metrics": "{'decision': 'call', 'error': [\"Nested type checking failed for parameter 'ids'. Expected outer type ArrayList with inner type <class 'int'>. Parameter value: ['101', '202', '303'].\"], 'error_type': 'type_error:nested'}",
-    "item": "simple_java_22"
-   },
-   {
-    "id": "simple_java_35",
-    "parsed": "[{'RedissonConnection.bitOp': {'op': 'BitOperation.AND', 'destination': 'user:online:both', 'keys': 'new String[]{\"user:online:today\", \"user:online:yesterday\"}'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Invalid value for parameter \\'keys\\': [\\'\"user:online:today\"\\', \\'\"user:online:yesterday\"\\']. Expected one of [[\\'user:online:today\\', \\'user:online:yesterday\\']].'], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_35"
-   },
-   {
-    "id": "simple_java_36",
-    "parsed": "[{'ObjectMapEntryReplayDecoder.decode': {'parts': 'new ArrayList<>(Arrays.asList(userID, 42, username, johndoe, isActive, True))', 'state': 'processingState'}}]",
-    "metrics": "{'decision': 'call', 'error': [\"Invalid value for parameter 'parts': ['userID', '42', 'username', 'johndoe', 'isActive', 'True']. Expected one of [['userID', 42, 'username', 'johndoe', 'isActive', True]].\"], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_36"
-   },
-   {
-    "id": "simple_java_64",
-    "parsed": "[{'DateScriptFieldType.createFieldType': {'name': 'timestamp', 'factory': 'dateFactory', 'script': 'dateScript', 'meta': \"{'format': 'epoch_millis'}\", 'onScriptError': 'FAIL'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Incorrect type for parameter \\'meta\\'. Expected type HashMap, got str. Parameter value: \"{\\'format\\': \\'epoch_millis\\'}\".'], 'error_type': 'type_error:simple'}",
-    "item": "simple_java_64"
-   },
-   {
-    "id": "simple_java_65",
-    "parsed": "[{'RootObjectMapper.doXContent': {'builder': 'xContentBuilderInstance', 'params': 'new ArrayList<>(Arrays.asList(include_defaults, True, TOXCONTENT_SKIP_RUNTIME, True))'}}]",
-    "metrics": "{'decision': 'call', 'error': [\"Invalid value for parameter 'params': ['include_defaults', 'True', 'TOXCONTENT_SKIP_RUNTIME', 'True']. Expected one of [['include_defaults', True, 'TOXCONTENT_SKIP_RUNTIME', True]].\"], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_65"
-   },
-   {
-    "id": "simple_java_67",
-    "parsed": "[{'MacDmgBundler.prepareDMGSetupScript': {'appLocation': '/Applications/PhotoEditor.app', 'params': \"{'APP_NAME': 'PhotoEditor'}\"}}]",
-    "metrics": "{'decision': 'call', 'error': ['Incorrect type for parameter \\'params\\'. Expected type HashMap, got str. Parameter value: \"{\\'APP_NAME\\': \\'PhotoEditor\\'}\".'], 'error_type': 'type_error:simple'}",
-    "item": "simple_java_67"
-   },
-   {
-    "id": "simple_java_68",
-    "parsed": "[{'MacBaseInstallerBundler.validateAppImageAndBundeler': {'params': \"{'/Applications/MyApp.app': 'MyApp'}\"}}]",
-    "metrics": "{'decision': 'call', 'error': ['Incorrect type for parameter \\'params\\'. Expected type HashMap, got str. Parameter value: \"{\\'/Applications/MyApp.app\\': \\'MyApp\\'}\".'], 'error_type': 'type_error:simple'}",
-    "item": "simple_java_68"
-   },
-   {
-    "id": "simple_java_78",
-    "parsed": "[{'OptionSpecBuilder.requiredUnless': {'dependent': 'quiet', 'otherDependents': 'new String[]{\"verbose\"}'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Invalid value for parameter \\'otherDependents\\': [\\'\"verbose\"\\']. Expected one of [[\\'verbose\\']].'], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_78"
-   },
-   {
-    "id": "simple_java_83",
-    "parsed": "[{'thrcputime002.runIt': {'argv': 'new String[]{\"-waitTime\", \"2\", \"-iterations\", \"500\"}', 'out': 'System.out'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Invalid value for parameter \\'argv\\': [\\'\"-waitTime\"\\', \\'\"2\"\\', \\'\"-iterations\"\\', \\'\"500\"\\']. Expected one of [[\\'-waitTime\\', \\'2\\', \\'-iterations\\', \\'500\\']].'], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_83"
-   },
-   {
-    "id": "simple_java_85",
-    "parsed": "[{'classfloadhk005.runIt': {'argv': 'new String[]{\"/path/to/classes\", \"60\"}', 'out': 'logStream'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Invalid value for parameter \\'argv\\': [\\'\"/path/to/classes\"\\', \\'\"60\"\\']. Expected one of [[\\'/path/to/classes\\', \\'60\\']].'], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_85"
-   },
-   {
-    "id": "simple_java_86",
-    "parsed": "[{'argumenttypes001.runThis': {'argv': 'new String[]{\"-v\", \"--no-strict\"}', 'out': 'debugOutput'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Invalid value for parameter \\'argv\\': [\\'\"-v\"\\', \\'\"--no-strict\"\\']. Expected one of [[\\'-v\\', \\'--no-strict\\']].'], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_86"
-   },
-   {
-    "id": "simple_java_89",
-    "parsed": "[{'runThis': {'argv': 'new String[]{\"-waitTime\", \"2\", \"-debuggeeName\", \"TestDebuggee\"}', 'out': 'testLogStream'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Invalid value for parameter \\'argv\\': [\\'\"-waitTime\"\\', \\'\"2\"\\', \\'\"-debuggeeName\"\\', \\'\"TestDebuggee\"\\']. Expected one of [[\\'-waitTime\\', \\'2\\', \\'-debuggeeName\\', \\'TestDebuggee\\']].'], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_89"
-   },
-   {
-    "id": "simple_java_90",
-    "parsed": "[{'sourcepaths002.runIt': {'args': 'new String[]{\"-v\", \"-p\"}', 'out': 'System.out'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Invalid value for parameter \\'args\\': [\\'\"-v\"\\', \\'\"-p\"\\']. Expected one of [[\\'-v\\', \\'-p\\']].'], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_90"
-   },
-   {
-    "id": "simple_java_91",
-    "parsed": "[{'invokemethod007.runIt': {'args': 'new String[]{\"suspend\", \"log\"}', 'out': 'debugLog'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Invalid value for parameter \\'args\\': [\\'\"suspend\"\\', \\'\"log\"\\']. Expected one of [[\\'suspend\\', \\'log\\']].'], 'error_type': 'value_error:list/tuple'}",
-    "item": "simple_java_91"
-   },
-   {
-    "id": "parallel_multiple_26",
-    "parsed": "[{'bank.get_transaction_history': {'account': '00125648', 'days': 7}}, {'bank.calculate_balance': {'account': '00125648', 'transactions': [], 'type': 'credit'}}]",
-    "metrics": "{'decision': 'call', 'error': ['Could not find a matching function among index [1] of model output for index 1 of possible answers.', {'Model Result Index 1': {'sub_error': [\"Unexpected parameter: 'type'.\"], 'sub_error_type': 'simple_function_checker:unexpected_param', 'model_output_item': {'bank.ca",
-    "item": "parallel_multiple_26"
-   },
-   {
-    "id": "live_simple_106-63-0",
-    "parsed": "[{'record': {'acc_routing_start': ['Please provide the routing number for my account.', 'Which account number should I use for setting up eStatements?', 'Please give me the account number for my busin",
-    "metrics": "{'decision': 'call', 'error': [\"Nested type checking failed for parameter 'auto_loan_payment_start'. Expected outer type array with inner type <class 'str'>. Parameter value: [].\", \"Incorrect type for parameter 'auto_loan_payment_start'. Expected type array, got list. Parameter value: [].\"], 'error_",
-    "item": "live_simple_106-63-0"
-   },
-   {
-    "id": "live_simple_112-68-0",
-    "parsed": "[{'record': {'acc_routing_start': [], 'atm_finder_start': [], 'faq_link_accounts_start': [], 'get_balance_start': [], 'get_transactions_start': [], 'outofscope': ['what is the weather like']}}]",
-    "metrics": "{'decision': 'call', 'error': [\"Nested type checking failed for parameter 'acc_routing_start'. Expected outer type array with inner type <class 'str'>. Parameter value: [].\", \"Incorrect type for parameter 'acc_routing_start'. Expected type array, got list. Parameter value: [].\"], 'error_type': 'type",
-    "item": "live_simple_112-68-0"
-   },
-   {
-    "id": "live_multiple_507-149-4",
-    "parsed": "[{'Flights_4_SearchOnewayFlight': {'destination_airport': 'New York', 'departure_date': '2023-03-14', 'number_of_tickets': 1}}]",
-    "metrics": "{'decision': 'call', 'error': [\"Missing required parameter: 'origin_airport'.\"], 'error_type': 'simple_function_checker:missing_required'}",
-    "item": "live_multiple_507-149-4"
-   },
-   {
-    "id": "live_multiple_862-181-3",
-    "parsed": "[{'Trains_1_FindTrains': {'_from': 'New York, NY', 'to': 'Los Angeles, CA', 'date_of_journey': '05/15/2023', 'journey_start_time': '09:00'}}]",
-    "metrics": "{'decision': 'call', 'error': [\"Unexpected parameter: 'journey_start_time'.\"], 'error_type': 'simple_function_checker:unexpected_param'}",
-    "item": "live_multiple_862-181-3"
-   },
-   {
-    "id": "live_multiple_964-207-0",
-    "parsed": "[{'transfer_to_human_agent': {'question': 'Can you tell me what is the minimum package arrival time?'}}]",
-    "metrics": "{'decision': 'call', 'error': [\"Missing required parameter: 'statement'.\"], 'error_type': 'simple_function_checker:missing_required'}",
-    "item": "live_multiple_964-207-0"
-   }
-  ],
-  "n_gold_failures": 21,
-  "n_wrong_nonzero": 0,
-  "seconds": 3.1
- },
- "teval": {
-  "gold_acc": 0.9948741845293569,
-  "wrong_acc": 0.0,
-  "n_graded_units": 2146,
-  "pass": true,
-  "gold_failures": [
-   {
-    "id": "teval/understand_str_v2/query_347_0_1_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_347_0_1_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_41_1_0_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_41_1_0_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_332_2_0_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_332_2_0_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_92_1_4_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_92_1_4_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_199_0_2_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_199_0_2_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_269_2_3_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_269_2_3_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_372_2_1_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_372_2_1_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_348_0_0_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_348_0_0_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_354_0_0_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_354_0_0_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_204_0_1_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_204_0_1_0"
-   },
-   {
-    "id": "teval/understand_str_v2/query_199_2_2_0",
-    "parsed": "None",
-    "metrics": "{'args': 0.0, 'parse_rate': 1.0}",
-    "item": "teval/understand_str_v2/query_199_2_2_0"
-   }
-  ],
-  "n_gold_failures": 11,
-  "n_wrong_nonzero": 0,
-  "seconds": 4.3
- },
- "metatool": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 5327,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 0.3
+  "seconds": 2.8
+ },
+ "teval": {
+  "gold_acc": 1.0,
+  "wrong_acc": 0.0,
+  "n_graded_units": 300,
+  "pass": true,
+  "gold_failures": [],
+  "n_gold_failures": 0,
+  "n_wrong_nonzero": 0,
+  "seconds": 5.1
+ },
+ "metatool": {
+  "gold_acc": 1.0,
+  "wrong_acc": 0.0,
+  "n_graded_units": 300,
+  "pass": true,
+  "gold_failures": [],
+  "n_gold_failures": 0,
+  "n_wrong_nonzero": 0,
+  "seconds": 0.0
  },
  "apibank": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 534,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
@@ -346,37 +152,37 @@
  "gsm8k_train": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 7473,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 5.0
+  "seconds": 0.2
  },
  "math_train": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 7500,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 19.6
+  "seconds": 0.8
  },
  "dapo_math": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 17382,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 11.5
+  "seconds": 0.2
  },
  "arc": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 3370,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
@@ -396,32 +202,32 @@
  "triviaqa_train": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 76523,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 92.2
+  "seconds": 1.0
  },
  "sealtool_train": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 12022,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 1.4
+  "seconds": 0.3
  },
  "sealtool": {
   "gold_acc": 1.0,
   "wrong_acc": 0.0,
-  "n_graded_units": 2054,
+  "n_graded_units": 300,
   "pass": true,
   "gold_failures": [],
   "n_gold_failures": 0,
   "n_wrong_nonzero": 0,
-  "seconds": 0.2
+  "seconds": 0.0
  },
  "ifeval": {
   "handmade_pass_acc": 1.0,
@@ -678,19 +484,19 @@
     "pass_rate_own": 0.25,
     "disagreement_examples": [
      {
-      "id": "rlvr_ifeval/464",
+      "id": "rlvr_ifeval/4706",
       "response": "Sea moving sea jumps on keeps under! And dog toward jumps? The brown moving keeps fox keeps. Quiet quiet an fox the sea grey moving while brown!\n******\n",
       "ifeval": false,
       "own": true
      },
      {
-      "id": "rlvr_ifeval/1600",
+      "id": "rlvr_ifeval/1624",
       "response": "On keeps open grey hills hills.\n******\n",
       "ifeval": false,
       "own": true
      },
      {
-      "id": "rlvr_ifeval/14541",
+      "id": "rlvr_ifeval/1462",
       "response": "The jumps the falls open sea! Rain sea brown while quiet! Grey quiet quiet over open clouds and sea and.\n******\n",
       "ifeval": false,
       "own": true

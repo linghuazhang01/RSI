@@ -72,23 +72,29 @@ from pathlib import Path
 from .records import read_json, read_jsonl
 from .sandbox import RESTARTED, Kernel, ToolAPI, run_program
 
-RUN_PYTHON_DOC = (
+# audit-01 #18: the CORE texts say nothing about budgets or what carries into the final program, so a paper that
+# offers budgeted tools or saved objects in exploration composes its own statements from its switches
+# (lora_code.tools.explore_doc); RUN_PYTHON_DOC(_PERSISTENT) = core + the defaults of this module's factory contract.
+RUN_PYTHON_CORE = (
     "Run exploratory Python in the program sandbox (new process, no network, no files outside its own "
     "workdir). The same `api` object as in your final program is available as a global (call tools by "
-    "keyword: api.<tool>(...)); budget-spending tools are NOT available here. Write "
+    "keyword: api.<tool>(...)). Write "
     "top-level code: print() what you need, or set `result = ...` to get a JSON value back (defining "
     "main(api) also works). Filter big tables inside the code instead of printing them whole. Output is "
-    "cut to a few thousand characters. Nothing persists between calls or into your final program.")
-RUN_PYTHON_DOC_PERSISTENT = (
+    "cut to a few thousand characters.")
+RUN_PYTHON_CORE_PERSISTENT = (
     "Run exploratory Python in a persistent sandbox session (no network, no files outside its own workdir), like a "
     "notebook kernel: variables, imports and functions you define stay available in your later run_python calls of "
     "this candidate. The same `api` object as in your final program is a global (call tools by keyword: "
-    "api.<tool>(...)); budget-spending tools are NOT available here. Write top-level code: "
+    "api.<tool>(...)). Write top-level code: "
     "print() what you need, or set `result = ...` to get a JSON value back (`result` is cleared before every call). "
     "Filter big tables inside the code instead of printing them whole. Output is cut to a few thousand characters. "
     "A call that runs past the time limit or crashes restarts the session (the reply says 'session restarted: "
-    "variables lost'; recompute what you need). Nothing carries into your final program: it must build everything "
-    "it returns itself.")
+    "variables lost'; recompute what you need).")
+RUN_PYTHON_DOC = (RUN_PYTHON_CORE + " Budget-spending tools are NOT available here. Nothing persists between calls "
+                  "or into your final program.")
+RUN_PYTHON_DOC_PERSISTENT = (RUN_PYTHON_CORE_PERSISTENT + " Budget-spending tools are NOT available here. Nothing "
+                             "carries into your final program: it must build everything it returns itself.")
 
 
 def run_python_doc(persistent: bool = False) -> str:
@@ -214,8 +220,11 @@ def _schema(name, doc, props, required):
 class ChatTools:
     def __init__(self, explore_api_factory, *, timeout_s: float = 300, mem_gb: float = 8, result_chars: int = 6000,
                  run_python_doc: str | None = None, read_record: bool = True, history: SearchHistory | None = None,
-                 persistent: bool = False):
+                 persistent: bool = False, on_begin=None):
+        """on_begin(ctx) (audit-02 #12): called by begin() when a proposal starts live, e.g. to clear a paper's
+        per-candidate save area left by a discarded earlier attempt of the same cid (its failure is ignored)."""
         self.factory = explore_api_factory
+        self.on_begin = on_begin
         self.history = history
         self.timeout_s, self.mem_gb, self.result_chars = float(timeout_s), mem_gb, int(result_chars)
         self.persistent = bool(persistent)
@@ -251,9 +260,14 @@ class ChatTools:
     # ---------------------------------------------------------------- dispatch
     def begin(self, ctx: dict | None):
         """A proposal starts live: discard a stale persistent session of the same cid, remove
-        gen_dir/explore/<cid>/ of a discarded earlier attempt."""
+        gen_dir/explore/<cid>/ of a discarded earlier attempt, and call on_begin(ctx) (audit-02 #12)."""
         ctx = ctx or {}
         self.end(ctx)
+        if self.on_begin is not None:
+            try:
+                self.on_begin(ctx)
+            except Exception:  # noqa: BLE001 - housekeeping only
+                pass
         cid, gd = str(ctx.get("cid") or ""), ctx.get("gen_dir")
         if not gd or not cid or "/" in cid or "\\" in cid or cid in (".", ".."):
             return

@@ -170,6 +170,14 @@ def inner_search(rc, gen: int, *, editor_factory, render_context, build_fn, scre
         cost["build_s"] = round(time.time() - t0, 2)
         if artifact is not None and isinstance(artifact.get("cost"), dict):
             cost.update(artifact["cost"])
+        failed_cost = getattr(build_fn, "failed_cost", None)
+        if error is not None and callable(failed_cost):
+            # audit-02 #10 (moderator 2026-12-05): a failed build keeps its budget use (the built candidates carry it
+            # in their artifact); bookkeeping must never fail the candidate
+            try:
+                cost.update(failed_cost(cid) or {})
+            except Exception:  # noqa: BLE001
+                pass
         screen = None
         if artifact is not None and error is None:
             t0 = time.time()

@@ -127,7 +127,9 @@ def test_peft_roundtrip_and_vllm_layout(store, tmp_path):
     p = save_peft(lo, tmp_path / "ad", store, dtype="float32")
     cfg = json.load(open(p / "adapter_config.json"))
     assert cfg["r"] == 8 and cfg["lora_alpha"] == 8          # padded to a vLLM rank, scaling exactly 1
-    assert set(cfg["target_modules"]) == {"in_proj_qkv", "in_proj_b", "k_proj", "down_proj"}
+    # audit-02 #21: packed groups are completed with zero siblings (in_proj_z, in_proj_a, q_proj, v_proj)
+    assert set(cfg["target_modules"]) == {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "q_proj", "k_proj",
+                                          "v_proj", "down_proj"}
     with safe_open(str(p / "adapter_model.safetensors"), "pt") as f:
         keys = list(f.keys())
     assert "base_model.model.model.language_model.layers.3.self_attn.k_proj.lora_A.weight" in keys
@@ -192,7 +194,7 @@ def test_train_restriction_sgd_acts(store):
     td = TrainData(_examples(8))
     with pytest.raises(PermissionError):
         td.check(["ex/1", "signal/7"])
-    hf = HFModel(store.model_dir, store, device="cpu", dtype="float32", max_len=128)
+    hf = HFModel(store.model_dir, store, device="cpu", dtype="float32", max_len=128, allow_byte_tokenizer=True)
     ex = td.get(td.ids())
     mods = ["layers.0.mlp.down_proj", "layers.3.self_attn.v_proj", "layers.1.linear_attn.out_proj"]
     l0 = hf.loss(ex)
@@ -217,7 +219,7 @@ def test_workspace_refuses_non_train_ids(store, tmp_path):
     gradient tools (2026-11-20)."""
     from lora_code.primitives.train import HFModel, TrainData
     from lora_code.tools import Workspace
-    hf = HFModel(store.model_dir, store, device="cpu", dtype="float32", max_len=64)
+    hf = HFModel(store.model_dir, store, device="cpu", dtype="float32", max_len=64, allow_byte_tokenizer=True)
     ws = Workspace(mock=False, store=store, train=TrainData(_examples(4)), cfg={"lora": {"rank_cap": 16, "norm_cap_tau": 5}},
                    out_dir=tmp_path, hf=hf, budget={"gpu_seconds": 600})
     ws.build_api()                                   # gpu seconds are charged by the rsicore ToolAPI
@@ -237,7 +239,7 @@ def test_workspace_refuses_non_train_ids(store, tmp_path):
 def test_diagnostics_real(store):
     from lora_code import diagnostics as D
     from lora_code.primitives.train import HFModel
-    hf = HFModel(store.model_dir, store, device="cpu", dtype="float32", max_len=64)
+    hf = HFModel(store.model_dir, store, device="cpu", dtype="float32", max_len=64, allow_byte_tokenizer=True)
     lo = _rand_lora(store, ["layers.0.mlp.down_proj", "layers.3.self_attn.q_proj"], r=4, s=0.02)
     diag = D.finalize(D.compute(store, [(0, lo)], hf=hf, target_texts=["a b c", "d e f"], svd_k=4, intruder_k=4))
     rows = {r["module"]: r for r in diag["rows"]}

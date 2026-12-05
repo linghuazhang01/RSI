@@ -452,7 +452,7 @@ def test_nonlinear_export_and_hf_applied_tiny_qwen35(tmp_path):
     for n, d in D.items():
         p = dict(m2.named_parameters())[store.tensor_key(n)]
         assert torch.allclose(p.detach().float(), store.tensor(n) + d, atol=1e-6), n
-    hf = HFModel(src, store, device="cpu", dtype="float32")
+    hf = HFModel(src, store, device="cpu", dtype="float32", allow_byte_tokenizer=True)
     hf._model = model
     before = {n: hf.param(n).detach().clone() for n in D}
     with hf.applied(e):

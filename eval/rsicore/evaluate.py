@@ -19,6 +19,11 @@ thinking: run_eval --thinking on (chat_template_kwargs enable_thinking); only th
 servers' reasoning parser moves the thinking out of `content`; run_eval strips any <think> block left in it), and a
 sample cut at max_tokens while still thinking (finish_reason length, no reasoning_content, no </think>) scores 0.
 
+Completeness (audit-02 #19): an item whose reply failed or came back partial (fewer than n samples, a finish state
+other than stop / length / tool_calls) is never scored 0: score() runs it again (INCOMPLETE_RETRIES passes), then
+marks it status "incomplete" with score None (summary n_incomplete, status_counts over all parts). Consumers that need
+every item (the RP screen, the script arm's groups) check is_complete() and fail.
+
 (2026-11-23) The prompt-logprob token KL (reference_logprobs / token_kl, Paper A's KL score term) was removed.
 """
 import hashlib
@@ -90,12 +95,16 @@ def _normalise(task: str, summary: dict, recs: list[dict], thinking: bool, out_d
     """One place for n > 1 and thinking (2026-11-21): records with several samples get "scores" (their per-sample
     list; "score" is already the mean, run_eval's avg@n); with thinking on, a sample cut at max_tokens while still
     thinking scores 0 (record score, summary and the files on disk are updated). Returns the summary."""
-    changed, multi = False, False
+    from .screen_view import cut_state
+    changed, multi, annotated = False, False, False
     for r in recs:
         ss = r.get("sample_scores") or []
         if thinking and ss:
             fr = r.get("finish_reason") or []
             outs, reas = _as_list(r.get("raw_output"), len(ss)), _as_list(r.get("reasoning"), len(ss))
+            # the scoring rule is unchanged (pilot comparability; fw01.gen replays it as orig_server): only a sample
+            # with no reasoning and no </think> is zeroed. Under the qwen3 reasoning parser an unterminated thinking
+            # has an empty content and already grades 0, so truncated_thinking (= samples zeroed here) undercounts.
             cut = [i for i in range(len(ss)) if ss[i] and i < len(fr) and fr[i] == "length" and not reas[i]
                    and "</think>" not in str(outs[i] or "")]
             for i in cut:
@@ -104,11 +113,24 @@ def _normalise(task: str, summary: dict, recs: list[dict], thinking: bool, out_d
                 r["truncated_thinking"] = len(cut)
                 r["score"] = (sum(ss) / len(ss)) if all(x is not None for x in ss) else None
                 changed = True
+            # audit-01 #17: where each length cut happened, from the sample's true state (screen_view.cut_state)
+            states = [cut_state(outs[i], reas[i], fr[i] if i < len(fr) else None) for i in range(len(ss))]
+            if any(states):
+                r["cut_thinking"], r["cut_answer"] = states.count("thinking"), states.count("answer")
+                annotated = True
         if len(ss) > 1:
             r["scores"] = list(ss)
             multi = True
-    if not (changed or multi):
+    if not (changed or multi or annotated):
         return summary
+    if annotated:
+        summary = dict(summary, cut_thinking=sum(r.get("cut_thinking", 0) for r in recs),
+                       cut_answer=sum(r.get("cut_answer", 0) for r in recs))
+        if not changed:
+            sp = out_dir / "summary.json"
+            allsum = json.loads(sp.read_text()) if sp.exists() else {}
+            allsum[task] = summary
+            sp.write_text(json.dumps(allsum, indent=1, ensure_ascii=False))
     if changed:
         graded = [r for r in recs if r.get("score") is not None]
         per = _per_id(recs)
@@ -130,10 +152,15 @@ def _normalise(task: str, summary: dict, recs: list[dict], thinking: bool, out_d
 def score(endpoint, served_name, task: str, *, pool: str, ids: list[str] | None, out_dir: Path,
           lora: str | None = None, extra: list[str] = (), mock: bool = False,
           seed: int | None = None, temperature: float | None = None, top_p: float | None = None,
-          top_k: int | None = None, decoding: dict | None = None, concurrency: int | None = None) -> EvalResult:
+          top_k: int | None = None, decoding: dict | None = None, concurrency: int | None = None,
+          retries: int | None = None) -> EvalResult:
     """Score `task` items `ids` (None = the whole pool) on one endpoint. decoding: see the module doc.
     concurrency: run_eval --concurrency (requests in flight, each of n samples; None = run_eval's default 64). It
-    changes only how many requests the server batches at once, not the requests or their seeds (2026-11-23)."""
+    changes only how many requests the server batches at once, not the requests or their seeds (2026-11-23).
+    retries (audit-02 #19; default INCOMPLETE_RETRIES): run_eval passes over the items that came back missing or
+    incomplete (same decoding, seed included); what is still incomplete is marked status "incomplete", score None."""
+    if retries is None:
+        retries = INCOMPLETE_RETRIES
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dec = dict(check_decoding(decoding) or {})
@@ -168,7 +195,117 @@ def score(endpoint, served_name, task: str, *, pool: str, ids: list[str] | None,
     recs = [json.loads(l) for l in (out_dir / f"{task}.jsonl").read_text().splitlines() if l.strip()]
     xs = [str(x) for x in extra]
     thinking = (xs[xs.index("--thinking") + 1] == "on") if "--thinking" in xs[:-1] else bool(dec.get("thinking"))
-    return EvalResult(_normalise(task, summ_all[task], recs, thinking, out_dir), recs, out_dir)
+    # audit-02 #19 (Codex M11, agy P-M6): every requested item must come back complete (n samples, allowed finish
+    # states); the incomplete ones are scored again (`retries` more run_eval passes), then marked incomplete with
+    # score None -- never a 0
+    summ = summ_all[task]
+    n_exp = _expected_n(dec, summ)
+    bad, touched = _bad_ids(recs, ids, n_exp), False
+    if bad and retries > 0:
+        sub = score(endpoint, served_name, task, pool=pool, ids=sorted(bad), out_dir=out_dir / f"_retry{retries}",
+                    lora=lora, extra=extra, mock=mock, decoding=dec or None, concurrency=concurrency,
+                    retries=retries - 1)
+        recs = sorted([r for r in recs if str(r.get("id")) not in bad] + list(sub.records),
+                      key=lambda r: (str(r.get("id")), str(r.get("unit_id", ""))))
+        bad, touched = _bad_ids(recs, ids, n_exp), True
+    if bad:
+        _mark_incomplete(task, recs, bad, n_exp)
+        touched = True
+    if touched:
+        summ = _resummarise(summ, recs, retried=retries > 0)
+        (out_dir / f"{task}.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs))
+        sp = out_dir / "summary.json"
+        allsum = json.loads(sp.read_text()) if sp.exists() else {}
+        allsum[task] = summ
+        sp.write_text(json.dumps(allsum, indent=1, ensure_ascii=False))
+    return EvalResult(_normalise(task, summ, recs, thinking, out_dir), recs, out_dir)
+
+
+# ----------------------------------------------------------------------------- completeness (audit-02 #19)
+FINISH_OK = ("stop", "length", "tool_calls")
+INCOMPLETE_RETRIES = 1        # extra run_eval passes over the incomplete items of one score() call
+
+
+def _expected_n(dec: dict, summary: dict) -> int | None:
+    n = (dec or {}).get("n") or ((summary or {}).get("decoding") or {}).get("n")
+    return int(n) if n else None
+
+
+def incomplete_reason(rec: dict, n: int | None = None) -> str | None:
+    """Why a run_eval record is not a complete scoring (None = complete): generation failed / marked incomplete, a
+    sample count other than n, per-sample scores and finish states of different lengths, or a finish state other than
+    stop / length / tool_calls."""
+    st = rec.get("status")
+    if st in ("generation_failed", "incomplete"):
+        return rec.get("incomplete_reason") or st
+    fr = rec.get("finish_reason")
+    fr = list(fr) if isinstance(fr, list) else [fr]
+    if not fr:
+        return "no samples"
+    if n and len(fr) != n:
+        return f"{len(fr)} of {n} samples"
+    ss = rec.get("sample_scores")
+    if isinstance(ss, list) and len(ss) != len(fr):
+        return f"{len(ss)} sample scores for {len(fr)} samples"
+    odd = sorted({str(f) for f in fr if f not in FINISH_OK})
+    return f"finish state {','.join(odd)}" if odd else None
+
+
+def is_complete(rec: dict, n: int | None = None) -> bool:
+    return incomplete_reason(rec, n) is None
+
+
+def _bad_ids(recs: list[dict], ids, n: int | None) -> dict:
+    """{id: reason} of the requested items that are missing or incomplete. An id that was not requested -> error."""
+    out = {}
+    got = {str(r.get("id")) for r in recs}
+    if ids is not None:
+        want = {str(i) for i in ids}
+        extra = sorted(got - want)
+        if extra:
+            raise RuntimeError(f"run_eval returned items that were not requested: {extra[:5]}")
+        out.update({i: "no record" for i in sorted(want - got)})
+    for r in recs:
+        why = incomplete_reason(r, n)
+        if why:
+            out.setdefault(str(r.get("id")), why)
+    return out
+
+
+def _mark_incomplete(task: str, recs: list[dict], bad: dict, n: int | None) -> None:
+    """Records of the still incomplete items -> status incomplete, score None; a missing item gets a stub record."""
+    seen = set()
+    for r in recs:
+        i = str(r.get("id"))
+        if i in bad:
+            seen.add(i)
+            why = incomplete_reason(r, n)
+            if why:
+                r.update(status="incomplete", incomplete_reason=why, score=None)
+    for i in sorted(set(bad) - seen):
+        recs.append({"id": i, "unit_id": None, "task": task, "raw_output": None, "reasoning": None,
+                     "finish_reason": [], "parsed_answer": None, "sample_scores": [], "score": None, "metrics": None,
+                     "status": "incomplete", "incomplete_reason": bad[i]})
+    recs.sort(key=lambda r: (str(r.get("id")), str(r.get("unit_id", ""))))
+
+
+def _resummarise(summary: dict, recs: list[dict], retried: bool = False) -> dict:
+    """The summary fields that depend on the records, recomputed after a retry / incomplete marking (maj_at_n and the
+    task-specific breakdowns of the first pass are dropped rather than left stale)."""
+    from collections import Counter
+    graded = [r for r in recs if r.get("score") is not None]
+    per = _per_id(recs)
+    s = {k: v for k, v in (summary or {}).items() if k not in ("avg_at_n", "pass_at_n", "maj_at_n", "em", "f1",
+                                                              "prompt_strict", "item_accuracy", "truncated_thinking")}
+    s.update(accuracy=(sum(float(r["score"]) for r in graded) / len(graded)) if graded else None,
+             item_accuracy=(sum(per.values()) / len(per)) if per else None, n=len(graded), n_units=len(recs),
+             n_items=len({str(r.get("id")) for r in recs}), n_pending=sum(1 for r in recs if r.get("score") is None),
+             status_counts=dict(Counter(str(r.get("status")) for r in recs)),
+             n_incomplete=sum(1 for r in recs if r.get("status") == "incomplete"), incomplete_retried=bool(retried))
+    if any(len(r.get("sample_scores") or []) > 1 for r in graded):
+        s["avg_at_n"] = s["accuracy"]
+        s["pass_at_n"] = sum(float(any(x for x in r.get("sample_scores") or [] if x)) for r in graded) / len(graded)
+    return s
 
 
 def score_split(endpoints: list[str], served_name, task: str, *, pool: str, ids: list[str] | None, out_dir: Path,
@@ -216,6 +353,17 @@ def score_split(endpoints: list[str], served_name, task: str, *, pool: str, ids:
                              / len(graded)) if graded else None
     if any(r.get("truncated_thinking") for r in recs):
         summ["truncated_thinking"] = sum(r.get("truncated_thinking", 0) for r in recs)
+    # audit-02 #19: status / error counts over ALL parts (parts[0]'s summary alone undercounts failures)
+    from collections import Counter
+    summ["status_counts"] = dict(Counter(str(r.get("status")) for r in recs))
+    summ["n_incomplete"] = sum(1 for r in recs if r.get("status") == "incomplete")
+    for key in ("n_generation_errors", "n_generation_failed"):
+        summ[key] = sum(int((p.summary or {}).get(key) or 0) for p in parts)
+    summ["generation_errors_sample"] = [e for p in parts for e in ((p.summary or {}).get("generation_errors_sample")
+                                                                     or [])][:5]
+    for key in ("cut_thinking", "cut_answer"):
+        if any(key in (p.summary or {}) for p in parts):
+            summ[key] = sum(int((p.summary or {}).get(key) or 0) for p in parts)
     (out_dir / f"{task}.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs))
     sp = out_dir / "summary.json"
     allsum = json.loads(sp.read_text()) if sp.exists() else {}

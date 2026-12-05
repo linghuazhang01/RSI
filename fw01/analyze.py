@@ -176,11 +176,41 @@ def _server_split(R: dict, cap: int) -> dict:
     return {"checked": n, "mismatch": bad, "examples": ex[:10]}
 
 
+SPLIT_STATES = ("stop", "cut_thinking", "cut_answer")
+
+
+def _split_text(R: dict, ids: list, n: int) -> dict:
+    """audit-02 #17 (Codex M18): on the SAME native completion, the answer region fw01.gen decoded from the token
+    ids vs the server's own reasoning / content split (normalised text, fw01.gen split_check), per stop state. Also
+    the complete sample index set: every expected item with exactly j 0..n-1."""
+    miss = [i for i in ids if i not in R or sorted(int(s["j"]) for s in R[i]) != list(range(n))]
+    by = {st: {"checked": 0, "mismatch": 0} for st in SPLIT_STATES}
+    unchecked, ex, mock = 0, [], False
+    for i in ids:
+        for s in R.get(i, []):
+            sc = s.get("split_check")
+            if not sc:
+                unchecked += 1
+                continue
+            mock = mock or bool(sc.get("mock"))
+            st = sc.get("state") if sc.get("state") in by else "stop"
+            by[st]["checked"] += 1
+            if not sc.get("match"):
+                by[st]["mismatch"] += 1
+                ex.append([i, s["j"], st])
+    return {"expected_items": len(ids), "samples_per_item": n, "items_incomplete": len(miss),
+            "incomplete_examples": miss[:5], "unchecked_samples": unchecked, "by_state": by,
+            "mismatch": sum(v["mismatch"] for v in by.values()), "examples": ex[:10], "mock": mock}
+
+
 def smoke(d: Path, cost_run: Path | None = None) -> dict:
     """E0 smoke verdicts. Every hard check must have run on the expected data: the mode comes from the job locks, the
-    determinism check needs its 64 pairs, the dup check its 896 pairs, the answer-region check at least one compared
-    sample, the thinking-off run must exist and stop at least once, and the cost run's script point must rebuild
-    bit-identically (impl-00 round 2: codex MAJOR-8, claude N5/N6, agy R2-m5)."""
+    determinism check needs its 64 pairs, the dup check its 896 pairs, the thinking-off run must exist and stop at
+    least once, and the cost run's script point must rebuild bit-identically (impl-00 round 2: codex MAJOR-8, claude
+    N5/N6, agy R2-m5). audit-02 #17: the answer TEXT of every native completion of every calibration run equals the
+    server's split (all three stop states covered on real runs, complete j sets), thinking off opens no thinking block
+    and its 32 × 4 set is complete; the script point is built by the current implementation (grid hash); real runs
+    also need the sandbox self-check and the adapter load probe (smoke.py sandbox / adapters) to pass."""
     rep = {"dir": str(d)}
     det = d / "determinism"
     if not det.exists():
@@ -233,14 +263,25 @@ def smoke(d: Path, cost_run: Path | None = None) -> dict:
             split = {"n16_c32": _server_split(A, K16), "n16_c8": _server_split(B, K16), "bmax": _server_split(C, BMAX),
                      "dup": _server_split(Dr, 4096)}      # 4k: many samples cut while answering (claude N5)
             res["server_split"] = split
+            # audit-02 #17: normalised answer TEXT on the same native completion, every sample of every run, all
+            # three stop states covered across the runs (the 4k dup run supplies the cuts), complete j sets
+            smoke_ids = sorted(S.role("smoke"))
+            stext = {"n16_c32": _split_text(A, smoke_ids, 4), "n16_c8": _split_text(B, smoke_ids, 4),
+                     "bmax": _split_text(C, smoke_ids, 4), "dup": _split_text(Dr, smoke_ids[:32], 8)}
+            cover = {st: sum(v["by_state"][st]["checked"] for v in stext.values()) for st in SPLIT_STATES}
+            res["split_text"] = {"runs": stext, "states_covered": cover}
             hard = {"complete_800_per_run": res["complete"],
                     "native_length_at_cap": all((s["finish"] != "length") or s["n_tok"] == K16
                                                 for R in (A, B) for i in ids for s in R[i]),
                     "native_stop_within_cap": all((s["finish"] != "stop") or s["n_tok"] <= K16
                                                   for R in (A, B) for i in ids for s in R[i]),
                     "bmax_length_at_cap": all((s["finish"] != "length") or s["n_tok"] == BMAX for i in ids for s in C[i]),
-                    "answer_region_matches_server_split": (all(v["mismatch"] == 0 for v in split.values())
-                                                           and sum(v["checked"] for v in split.values()) >= 1)}
+                    # the 0/1 grades agree (no longer the acceptance on its own: no coverage condition here)
+                    "answer_region_grades_match_server_split": all(v["mismatch"] == 0 for v in split.values()),
+                    "answer_text_matches_server_split": (
+                        all(v["mismatch"] == 0 and v["items_incomplete"] == 0 and v["unchecked_samples"] == 0
+                            for v in stext.values())
+                        and (cmode is True or all(cover[st] >= 1 for st in SPLIT_STATES)))}
             res["stop_with_empty_content"] = {k: int(sum(bool(s.get("empty")) for i in ids for s in R[i]))
                                               for k, R in (("n16_c32", A), ("n16_c8", B), ("bmax", C))}
             # seed blocks must not overlap: no two samples of an item may share their first DUP_PREFIX tokens
@@ -286,7 +327,15 @@ def smoke(d: Path, cost_run: Path | None = None) -> dict:
                 mis_txt = [bool(s.get("misroute_text_matches_ids")) for v in off.values() for s in v
                            if s.get("parser_misroute")]
                 res["think_off"]["misroute_text_matches_ids"] = f"{sum(mis_txt)}/{len(mis_txt)}"
+                opens = sum(bool(s.get("think_open_tag")) for v in off.values() for s in v)
+                ot = _split_text(off, smoke_ids[:32], 4)
+                res["think_off"].update(emitted_think_open=opens, split_text=ot)
                 hard["think_off_no_think_close"] = tags == 0 and n_off > 0
+                # audit-02 #17: no thinking block opened either, the complete 32 × 4 index set, and the graded text
+                # equals the decoded completion on every sample (not one natural stop somewhere)
+                hard["think_off_no_think_open"] = opens == 0 and n_off > 0
+                hard["think_off_complete_32x4"] = ot["items_incomplete"] == 0
+                hard["think_off_text_matches_ids"] = ot["mismatch"] == 0 and ot["unchecked_samples"] == 0
                 hard["think_off_no_empty_answer"] = empty == 0 and n_off > 0
                 hard["think_off_stops"] = stop > 0         # an all-cap column would pass the empty check vacuously
                 hard["think_off_misroute_text_matches"] = all(mis_txt)
@@ -305,14 +354,30 @@ def smoke(d: Path, cost_run: Path | None = None) -> dict:
         res["mock"] = cmode
         rep["calibrate"] = res
     rep["script_point"] = _script_point(cost_run)
+    real = (rep.get("calibrate") or {}).get("mock") is False or (rep.get("determinism") or {}).get("mock") is False
+    rep["sandbox"] = _smoke_file(d / "sandbox" / "self_check.json", real, "sandbox self-check (audit-02 #11/#12)")
+    rep["adapter_load"] = _smoke_file(d / "adapters" / "adapter_probe.json", real,
+                                      "LoRA module combinations load and generate (audit-02 #21)")
     rep["A1_smoke_part"] = bool((rep.get("determinism") or {}).get("passed")) and \
-        bool((rep.get("calibrate") or {}).get("passed")) and bool(rep["script_point"].get("passed"))
+        bool((rep.get("calibrate") or {}).get("passed")) and bool(rep["script_point"].get("passed")) and \
+        bool(rep["sandbox"]["ok"]) and bool(rep["adapter_load"]["ok"])
     write(d, "smoke_report.json", rep)
     print(json.dumps({"determinism": (rep.get("determinism") or {}).get("passed"),
                       "calibrate": (rep.get("calibrate") or {}).get("passed"),
                       "price_ratio": ((rep.get("calibrate") or {}).get("price_ratio_bmax_vs_64k") or {}).get("advice")},
                      indent=1))
     return rep
+
+
+def _smoke_file(p: Path, real: bool, what: str) -> dict:
+    """A smoke sub-check written by fw01/smoke.py (sandbox, adapters): on real runs it must exist and pass; on a mock
+    chain it is recorded only (the mock has no vLLM / no Linux sandbox)."""
+    if not p.exists():
+        return {"ok": not real, "present": False, "note": f"{what}: not run" + ("" if real else " (mock: recorded only)")}
+    r = json.loads(p.read_text())
+    passed = r.get("passed")
+    return {"ok": bool(passed) if real else True, "present": True, "passed": passed,
+            "mock": r.get("mock"), "failures": r.get("failures") or r.get("failed"), "file": str(p)}
 
 
 def _script_point(cost_run: Path | None) -> dict:
@@ -330,7 +395,13 @@ def _script_point(cost_run: Path | None) -> dict:
            "checks": [json.loads(p.read_text()).get("script_rerun") for p in checks]}
     built = bool(script) and all(r.get("artifact") and not r.get("error") for r in script)
     same = bool(out["checks"]) and all((c or {}).get("bit_identical") for c in out["checks"])
-    out.update(built=built, rebuild_bit_identical=same, passed=built and same)
+    # the script arm's implementation identity (audit-01 #29: acts masks padding, fw01.arms IMPL_VERSION): a point
+    # built by the old implementation does not count
+    from fw01 import arms as AR
+    cur = AR.grid_hash()
+    out["grid_hash_current"] = cur
+    out["grid_hash_ok"] = bool(script) and all(r.get("grid_hash") == cur for r in script)
+    out.update(built=built, rebuild_bit_identical=same, passed=built and same and out["grid_hash_ok"])
     return out
 
 
@@ -376,6 +447,41 @@ def panel_bmax_caps(d: Path) -> dict:
             # the B_max ladder runs only: pdev_s<seed> / test_s<seed> (not pdev64_s*, not the thinking-off runs)
             if (p_.is_dir() and re.fullmatch(r"(pdev|test)_s\d+", p_.name) and (p_ / "records.jsonl").exists()):
                 out[str(p_)] = int(_lock(p_)["cap"])
+    return out
+
+
+def merge_reference(m42: dict, m542: dict) -> dict:
+    """M_0's two E1 seeds as one reference: per item seed 42's samples (j 0..3) and seed 542's renumbered j + 4
+    (audit-01 #4). Items missing from either seed are left out (the pairing then drops them)."""
+    out = {}
+    for i in set(m42) & set(m542):
+        a, b = m42[i], m542[i]
+        if sorted(int(s["j"]) for s in a) != [0, 1, 2, 3] or sorted(int(s["j"]) for s in b) != [0, 1, 2, 3]:
+            continue
+        out[i] = [dict(s) for s in a] + [dict(s, j=int(s["j"]) + 4) for s in b]
+    return out
+
+
+def _e1_pair(R: dict, ref: dict, ids: list, ids_hi: list, bmax: int, n_boot: int, pdev: list, test: list) -> dict:
+    """One E1 pair reading (candidate R vs reference ref): the B_max report on the B_max ids, the 64k companion on
+    the whole panel when B_max covers a subset only, and Δ16k strict per panel part."""
+    pr = LD.Pair(cand=R, parent=ref, ids=ids_hi, tight=K16, H=bmax, bf_cap=K64)
+    r = pr.report(caps=(K16, K32, K64, bmax), n_boot=n_boot)
+    c90 = LD.ci(pr.d(bmax), 0.90, n_boot)
+    r["two_column_H"] = LD.two_column(pts(c90), pts(r["delta"][str(bmax)]["strict"]), DELTA_C)   # points
+    r["delta90_H"] = pts(c90)
+    r["n_items_H"] = len(ids_hi)
+    out = _pair_points(r)
+    if len(ids) > len(ids_hi):        # B_max subset: the 64k ladder on the whole panel as a companion reading
+        p64 = LD.Pair(cand=R, parent=ref, ids=ids, tight=K16, H=K64, bf_cap=K64)
+        r64 = p64.report(caps=(K16, K32, K64), n_boot=n_boot)
+        r64["two_column_H"] = LD.two_column(pts(LD.ci(p64.d(K64), 0.90, n_boot)),
+                                            pts(r64["delta"][str(K64)]["strict"]), DELTA_C)
+        out["panel_H64"] = _pair_points(r64)
+    for part, pids in (("pdev", pdev), ("test", test)):
+        sub = [i for i in ids if i in set(pids)]
+        if sub:
+            out[f"delta_16k_strict_{part}"] = pts(LD.ci(LD.Pair(cand=R, parent=ref, ids=sub).d(K16), 0.95, n_boot))
     return out
 
 
@@ -428,32 +534,37 @@ def e1(d: Path, out: Path, recorded_test_orig: float | None, n_boot: int) -> dic
                 row["delta_B"] = _dB(LD.delta_B_check(R, ids_hi, lo=K64, hi=bmax, delta_B=DELTA_B, n_boot=n_boot))
             rep["summary"][name] = row
     rep["delta_B_non_binding"] = {k: (v.get("delta_B") or {}).get("non_binding") for k, v in rep["summary"].items()}
-    # pairs vs M_0 (seed 42): H = B_max on the B_max ids (main), BF-64k; 16k / 32k / 64k also on the whole panel
+    # pairs vs M_0: H = B_max on the B_max ids (main), BF-64k; 16k / 32k / 64k also on the whole panel.
+    # audit-01 #4 (02 E1 L78 "两种子合并作参照"): the MAIN column of M_end / M_1 is candidate − mean(M_0 seed 42,
+    # M_0 seed 542): the merged reference holds both seeds' samples, 542's renumbered j + 4, so each item's reference
+    # is the mean of the two 4-sample means and sample-level pairing (cells) stays aligned with seed 42's j 0..3; the
+    # single-seed (42) reading is the companion column `single_seed_42`. The A/A pair, A-3 and the A-1 reproduction
+    # keep their single-seed definitions (the merged reference contains the A/A seed itself).
+    merged_ref = merge_reference(m0, m0b) if present.get(f"m0_s{AA_SEED}") else None
     rep["pairs"] = {}
+    rep["parent_reference"] = ("mean of M_0 seed 42 and seed 542 (j + 4)" if merged_ref is not None else
+                               "M_0 seed 42 only: the A/A seed's panel is missing, merged reference unavailable")
     for name, (R, hi) in (("m_end_vs_m0", (mend, hie)), ("m1_vs_m0", (m1, hi1)),
                           (f"aa_m0s{AA_SEED}_vs_m0s42", (m0b, hi0b))):
-        ids = [i for i in complete(R, allids, 4) if i in m0 and len(m0[i]) >= 4]
-        ids_hi = [i for i in ids if i in hi and i in hi0]
-        if not ids_hi:
-            continue
-        pr = LD.Pair(cand=R, parent=m0, ids=ids_hi, tight=K16, H=bmax, bf_cap=K64)
-        r = pr.report(caps=(K16, K32, K64, bmax), n_boot=n_boot)
-        c90 = LD.ci(pr.d(bmax), 0.90, n_boot)
-        r["two_column_H"] = LD.two_column(pts(c90), pts(r["delta"][str(bmax)]["strict"]), DELTA_C)   # points
-        r["delta90_H"] = pts(c90)
-        r["n_items_H"] = len(ids_hi)
-        rep["pairs"][name] = _pair_points(r)
-        if len(ids) > len(ids_hi):        # B_max subset: the 64k ladder on the whole panel as a companion reading
-            p64 = LD.Pair(cand=R, parent=m0, ids=ids, tight=K16, H=K64, bf_cap=K64)
-            r64 = p64.report(caps=(K16, K32, K64), n_boot=n_boot)
-            r64["two_column_H"] = LD.two_column(pts(LD.ci(p64.d(K64), 0.90, n_boot)),
-                                                pts(r64["delta"][str(K64)]["strict"]), DELTA_C)
-            rep["pairs"][name]["panel_H64"] = _pair_points(r64)
-        for part, pids in (("pdev", pdev), ("test", test)):
-            sub = [i for i in ids if i in set(pids)]
-            if sub:
-                rep["pairs"][name][f"delta_16k_strict_{part}"] = pts(LD.ci(LD.Pair(cand=R, parent=m0, ids=sub).d(K16),
-                                                                      0.95, n_boot))
+        aa = name.startswith("aa_")
+        cols = [("main", merged_ref if (merged_ref is not None and not aa) else m0)]
+        if merged_ref is not None and not aa:
+            cols.append(("single_seed_42", m0))
+        out_pair = None
+        for col, ref in cols:
+            nref = 8 if ref is merged_ref else 4
+            ids = [i for i in complete(R, allids, 4) if i in ref and len(ref[i]) >= nref]
+            ids_hi = [i for i in ids if i in hi and i in hi0]
+            if not ids_hi:
+                continue
+            r = _e1_pair(R, ref, ids, ids_hi, bmax, n_boot, pdev, test)
+            r["parent_reference"] = ("m0_s42+m0_s542 (mean)" if ref is merged_ref else "m0_s42")
+            if col == "main":
+                out_pair = r
+            elif out_pair is not None:
+                out_pair["single_seed_42"] = r
+        if out_pair is not None:
+            rep["pairs"][name] = out_pair
     # A-3 cross-seed known-answer test (H = B_max on the B_max ids; BF-64k)
     ids = [i for i in complete(m0, allids, 4) if i in m0b and len(m0b[i]) >= 4 and i in hi0 and i in hi0b]
     if ids:
@@ -640,11 +751,61 @@ def load_pool(score: Path, n_boot: int, seed: int = 42) -> tuple[PL.Pool, dict]:
     return PL.Pool(parent=parent, cands=cands, sel_ids=sel, eval_ids=ev, n_boot=n_boot, seed=seed), cj
 
 
-def confirm_results(score: Path, n_boot: int, frozen: list[str]) -> list[dict] | None:
+def check_confirm_locks(score: Path, frozen: list[str], identities: dict | None = None) -> dict:
+    """audit-01 #6 / audit-02 R2-4: the confirmation records must be what the frozen list names, made the way the
+    E2 pool was made. Every job lock under confirm/ (parent and each scored frozen candidate) must show: cap = B_max;
+    the E2 pool's mock flag and grader identity (from gen/parent's lock); the parent's weights identity = the E2
+    parent's; a candidate's identity = its adapter digest in candidates.json = the identity of its E2 scoring lock
+    (= the digest frozen with the list, when recorded); the same items hash, seed, seed stride and decoding as the
+    confirmation parent; model = the candidate's own name. Any mismatch raises (R' would rest on other data)."""
+    cdir = score / "confirm"
+    main = _lock(score / "gen" / "parent")
+    rows = {r["name"]: r for r in json.loads((score / "candidates.json").read_text())["candidates"]}
+    par = _lock(cdir / "parent")
+    bad = []
+
+    def same(lk: dict, who: str, ref: dict, keys) -> None:
+        for k in keys:
+            if lk.get(k) != ref.get(k):
+                bad.append(f"{who}: {k} {lk.get(k)!r} != {ref.get(k)!r}")
+    if int(par.get("cap", -1)) != BMAX:
+        bad.append(f"parent: cap {par.get('cap')} != {BMAX}")
+    same(par, "parent", main, ("mock", "grader", "identity", "seed", "seed_stride", "decoding"))
+    checked = {}
+    for name in frozen:
+        if not (cdir / name / "records.jsonl").exists():
+            continue
+        lk = _lock(cdir / name)
+        if int(lk.get("cap", -1)) != BMAX:
+            bad.append(f"{name}: cap {lk.get('cap')} != {BMAX}")
+        same(lk, name, par, ("mock", "grader", "items", "seed", "seed_stride", "decoding", "orig_caps", "dataset"))
+        row = rows.get(name)
+        e2lock = _lock(score / "gen" / name) if (score / "gen" / name / "job_lock.json").exists() else {}
+        want = {"candidates.json digest": (row or {}).get("digest"), "E2 scoring lock": e2lock.get("identity")}
+        if identities and name in identities:
+            want["frozen with the list"] = identities[name]
+        if row is None:
+            bad.append(f"{name}: not in candidates.json")
+        for src, v in want.items():
+            if not v or lk.get("identity") != v:
+                bad.append(f"{name}: identity {lk.get('identity')!r} != {src} {v!r}")
+        if lk.get("model") != name:
+            bad.append(f"{name}: model {lk.get('model')!r} != {name!r}")
+        checked[name] = lk.get("identity")
+    if bad:
+        raise SystemExit("confirmation records do not match the frozen list / the E2 pool (job locks): "
+                         + "; ".join(bad[:8]))
+    return {"parent_identity": par.get("identity"), "cap": BMAX, "mock": par.get("mock"), "grader": par.get("grader"),
+            "candidates": checked}
+
+
+def confirm_results(score: Path, n_boot: int, frozen: list[str], identities: dict | None = None,
+                    lock_report: dict | None = None) -> list[dict] | None:
     """B_max × 4 re-scoring on the P_dev subset: per candidate the strict-B_max and BF-64k paired gains; the
-    intersection p (max of the two one-sided bootstrap p-values, (k + 1) / (n + 1) floor) goes into a Holm step-down
-    over the FROZEN confirmation list (its size is the family size, whatever was scored) at one-sided α = 0.025
-    (= the two-sided 95% lower bound > 0). None = not run yet. Incomplete records raise."""
+    intersection-union p (max of the two one-sided bootstrap p-values, (k + 1) / (n + 1) floor) goes into a Holm
+    step-down over the FROZEN confirmation list (its size is the family size, whatever was scored) at one-sided
+    α = 0.025 (= the two-sided 95% lower bound > 0). None = not run yet. Incomplete records raise; so do job locks that
+    do not match the frozen list and the E2 pool (check_confirm_locks; lock_report receives its summary)."""
     cdir = score / "confirm"
     if not frozen or not cdir.exists():
         return None
@@ -652,6 +813,9 @@ def confirm_results(score: Path, n_boot: int, frozen: list[str]) -> list[dict] |
     from fw01.score import pdev_subset
     if ids != pdev_subset() or len(set(ids)) != 500:      # the pre-drawn 500 unique P_dev ids (codex MAJOR-3)
         raise SystemExit(f"{score / 'confirm_ids.json'}: not the pre-drawn 500-item P_dev subset")
+    locks = check_confirm_locks(score, frozen, identities)
+    if lock_report is not None:
+        lock_report.update(locks)
     par = load(cdir / "parent")
 
     def full(R: dict, who: str):
@@ -662,8 +826,9 @@ def confirm_results(score: Path, n_boot: int, frozen: list[str]) -> list[dict] |
             raise SystemExit(f"confirmation incomplete for {who}: {len(miss)} items without samples j 0..3, "
                              f"{len(nobf)} triggered samples without BF-64k; rerun fw01/score.py confirm (resumes)")
     full(par, "parent")
-    # the Holm thresholds go down to 0.025 / 3 ≈ 0.0083: at least 10,000 replicates (agy MINOR-1); both columns use
-    # the same item resampling (one seed), so the intersection is taken replicate by replicate on one draw
+    # the Holm thresholds go down to 0.025 / 3 ≈ 0.0083: at least 10,000 replicates (agy MINOR-1). The candidate's p
+    # is the intersection-union test p = max(p_strict, p_BF) of the two columns' one-sided bootstrap p-values (both
+    # bootstraps use the same item resampling seed); it is not a replicate-by-replicate intersection
     n_boot = max(int(n_boot), 10000)
     out, pvals = [], {}
     for name in frozen:
@@ -724,18 +889,271 @@ TC_RULES = {"W8_E0_strict64": (("strict64",), BOTH), "W8_E0_strict64_fold_sel": 
             "Y_E0": (("strict64",), SEL), "Ycf_E0": (("strict64",), BOTH)}
 
 
+def freeze_e2(score: Path, pool: PL.Pool, n_boot: int, mock: bool | None, cpath: Path, cal: dict | None,
+              cal_why: str | None) -> tuple[dict, dict | None]:
+    """The first complete E2 analysis freezes, in SCORE/confirm_list.json: the confirmation list (and its candidates'
+    adapter digests), the pool digest, rule version, n_boot, the mock flag and the calibration state (audit-02 R2-2):
+    "valid" with the calibration file's digest, or "absent_or_invalid" (digest of whatever file was there, or None).
+    Later analyses must see the same pool, settings, mode and calibration file (same digest, same state), else they
+    are refused. A frozen "absent_or_invalid" state is a frozen downgrade: Z that rests on the upper bound -> U (flag
+    Z_not_calibrated), three-arm Holm -> exploratory; R, confirmation-backed R' and Z_bf_fail keep their meaning.
+    Returns (frozen record, the calibration to use)."""
+    import time as _t
+    fz = score / "confirm_list.json"
+    dig = pool_digest(pool)
+    state = {"state": "valid" if cal is not None else "absent_or_invalid", "digest": CAL.file_digest(cpath),
+             "path": str(cpath), "why_not": cal_why,
+             **({k: cal.get(k) for k in ("Z_ok", "holm_ok", "Z_max_rate", "holm_max_fwer", "reps", "spec_digest")}
+                if cal else {})}
+    if fz.exists():
+        frozen = json.loads(fz.read_text())
+        if frozen.get("pool_digest") != dig:     # the list belongs to the data it was frozen on (codex MAJOR-6)
+            raise SystemExit(f"{fz}: frozen on a different candidate pool (digest {frozen.get('pool_digest')} vs "
+                             f"{dig}); the scores changed after freezing. Investigate; never re-freeze silently")
+        # the readings that decide are frozen with the list (audit-01 #30): same rule version and n_boot
+        if frozen.get("rule_version") != PL.RULE_VERSION or int(frozen.get("n_boot", -1)) != int(n_boot):
+            raise SystemExit(f"{fz}: frozen with rule {frozen.get('rule_version')!r}, n_boot {frozen.get('n_boot')}; "
+                             f"this analysis uses {PL.RULE_VERSION!r}, n_boot {n_boot}. Rerun with the frozen settings")
+        fc = frozen.get("calibration")
+        if not isinstance(fc, dict) or "state" not in fc:
+            raise SystemExit(f"{fz}: frozen without a calibration state (older code); the first read cannot be "
+                             "reconstructed. Investigate; never re-freeze silently")
+        if frozen.get("mock") != mock:
+            raise SystemExit(f"{fz}: frozen on a {'mock' if frozen.get('mock') else 'real'} pool, this pool is "
+                             f"{'mock' if mock else 'real'}")
+        if fc.get("digest") != state["digest"] or fc["state"] != state["state"]:
+            raise SystemExit(f"{fz}: the first E2 analysis froze calibration state {fc['state']!r} (file digest "
+                             f"{fc.get('digest')}); now {state['state']!r} (digest {state['digest']}; {cal_why or 'ok'}). "
+                             "A calibration made or changed after the first read is refused (audit-02 R2-2)")
+        if fc["state"] != "valid":
+            cal = None
+    else:
+        lst = pool.confirm_list(3)
+        rows = {c["cid"]: c.get("row") or {} for c in pool.cands}
+        frozen = {"confirm_list": lst, "frozen_at": _t.strftime("%Y-%m-%dT%H:%M:%S"), "n_boot": n_boot,
+                  "pool_digest": dig, "rule_version": PL.RULE_VERSION, "mock": mock, "calibration": state,
+                  "identities": {c["cid"]: rows.get(c["cid"], {}).get("digest") for c in lst},
+                  "rule": "E_0, Δ_eval strict-64k 95% lower bound > 0, at most 3, by lower bound"}
+        fz.write_text(json.dumps(frozen, indent=1, default=_np))
+    return frozen, cal
+
+
+# readings a passing calibration covers (audit-02 R2-4): every other W_8 / W_4 / H2 row is never labelled
+# "equivalent" / "practically small"
+CAL_COVERS = {"W8_E0_strict64": "Z_ok", "E0_minus_script_W4": "holm_ok", "E0_minus_random_W4": "holm_ok"}
+
+
+def gate_size_label(key: str, label, cal: dict | None, upper: dict | None = None):
+    """Two-column label of an E2 reading with the size claim gated by the calibration: a W_8 / W_4 / H2 row says
+    "practically small" / "equivalent" only if a passing calibration covers it (W8_E0_strict64: Z_ok and the widest
+    upper bound < δ_D; the three-arm W_4 differences: holm_ok); otherwise the interval statement is kept and marked
+    exploratory. Y rows are not W_8 / W_4 readings and keep their label."""
+    if not isinstance(label, str) or not ("practically small" in label or label.startswith("equivalent")):
+        return label
+    if not (key.startswith(("W8_", "W4_", "H2_")) or key.endswith("_W4")):
+        return label
+    need = CAL_COVERS.get(key)
+    ok = bool(need and cal and cal.get(need))
+    if ok and key == "W8_E0_strict64":
+        ok = bool(upper) and upper.get("max_hi1", float("inf")) < DELTA_D
+    if ok:
+        return label
+    if label.startswith("equivalent"):
+        return f"90% interval within ±{DELTA_D:.2g} (exploratory, not calibrated)"
+    return label.replace("(practically small)", "(90% interval; exploratory, not calibrated)")
+
+
+def reading_groups(pool: PL.Pool, key: str) -> list[int]:
+    """The group ids a reading is computed over (audit-01 #13): three-arm differences over the common groups."""
+    for arm in ("script", "random"):
+        if key.startswith(f"E0_minus_{arm}"):
+            return pool.common_groups(arm)
+        if key.startswith((f"W4_{arm}", f"Y_{arm}", f"Ycf_{arm}")):
+            return [g for g in pool.groups if pool.idx(g, arm)]
+    return list(pool.groups)
+
+
+def session_readouts(pool: PL.Pool) -> dict:
+    """audit-01 #9 (02 L35, 03 §3.3): per E_0 session the spending (explore / build GPU seconds, budget_exhausted,
+    when the session records carry them; otherwise reported missing), the effort B (completion tokens), diagnosis
+    anomalies (empty, missing, error), a forced final turn, and the failure class (recorded, or derived from the
+    error text when the records have none). Reported only."""
+    fields = ("explore_gpu_s", "build_gpu_s", "budget_exhausted")
+
+    def get(r: dict, k: str):
+        cost = r.get("cost") or {}
+        return r[k] if k in r else cost.get(k)
+
+    def fclass(r: dict) -> tuple[str, str]:
+        rec = get(r, "failure_class")
+        if rec:
+            return str(rec), "recorded"
+        err = str(r.get("error") or "")
+        if get(r, "budget_exhausted"):
+            return "budget_exhausted", "derived"
+        if r.get("buildable"):
+            return ("usable" if r.get("usable") else "guard_rejected"), "derived"
+        if err.startswith("no ```python block"):
+            return "no_program", "derived"
+        if err.startswith("editor failed"):
+            return "editor_failure", "derived"
+        if "build_fn raised" in err or err:
+            return "build_or_program_error", "derived"
+        return "empty_artifact", "derived"
+    rows = []
+    for c in pool.cands:
+        if c["arm"] != "E0":
+            continue
+        r = c.get("row") or {}
+        cost = r.get("cost") or {}
+        d = cost.get("editor_diagnosis") or {}
+        stop = cost.get("editor_stop")
+        fc, src = fclass(dict(r, usable=c.get("usable")))
+        rows.append({"name": c["cid"], "group": c["group"], "order": c.get("order"), "usable": bool(c.get("usable")),
+                     **{k: get(r, k) for k in fields},
+                     "completion_tokens": cost.get("editor_completion_tokens"), "rounds": cost.get("editor_rounds"),
+                     "stop": stop, "forced_final": isinstance(stop, str) and stop.startswith("forced"),
+                     "diagnosis_empty": bool(d.get("empty")), "diagnosis_missing": not d,
+                     "diagnosis_error": bool(d.get("error")), "failure_class": fc, "failure_class_source": src})
+
+    def tot(k):
+        v = [x[k] for x in rows if isinstance(x[k], (int, float)) and not isinstance(x[k], bool)]
+        return {"n": len(v), "sum": float(sum(v)) if v else None, "mean": float(np.mean(v)) if v else None}
+    classes: dict = {}
+    for x in rows:
+        classes[x["failure_class"]] = classes.get(x["failure_class"], 0) + 1
+    return {"sessions": rows, "n_sessions": len(rows),
+            "missing_fields": {k: sum(1 for x in rows if x[k] is None) for k in fields},
+            "explore_gpu_s": tot("explore_gpu_s"), "build_gpu_s": tot("build_gpu_s"),
+            "budget_exhausted": sum(1 for x in rows if x["budget_exhausted"]),
+            "B_completion_tokens": tot("completion_tokens"),
+            "forced_final": sum(1 for x in rows if x["forced_final"]),
+            "diagnosis_empty": sum(1 for x in rows if x["diagnosis_empty"]),
+            "diagnosis_missing": sum(1 for x in rows if x["diagnosis_missing"]),
+            "diagnosis_error": sum(1 for x in rows if x["diagnosis_error"]),
+            "failure_classes": classes,
+            "failure_class_source": sorted({x["failure_class_source"] for x in rows})}
+
+
+def parent_finished_64k(pool: PL.Pool) -> dict:
+    """03 L122 parent_finished_64k: the share of the parent's samples on P_sel ∪ P_eval that stop naturally within 64k,
+    the share of items where all 16 do, and the W_8^64 point estimate with selection and readout restricted to those
+    items (the gain where the parent itself finishes). Reported only."""
+    ids = list(pool.sel_ids) + list(pool.eval_ids)
+    fin = [LD.finished(s, K64) for i in ids for s in pool.parent.get(i, [])]
+    done = {b: np.array([bool(pool.parent.get(i)) and all(LD.finished(s, K64) for s in pool.parent[i])
+                         for i in pool.blocks[b]], dtype=bool) for b in ("sel", "eval")}
+    out = {"share_samples": float(np.mean(fin)) if fin else None, "n_samples": len(fin),
+           "share_items_all16": float(np.mean(np.concatenate(list(done.values())))) if ids else None,
+           "items_all16": {b: int(v.sum()) for b, v in done.items()}}
+    if all(v.any() for v in done.values()):
+        with np.errstate(invalid="ignore"):
+            means = {(k, b): pool.D[(k, b)][:, done[b]].mean(axis=1) for k in ("strict64", "readout")
+                     for b in ("sel", "eval")}
+        out["W8_E0_strict64_on_parent_finished_items"] = pool._stat_W8(means, "strict64", None)
+    return out
+
+
+def _sha16(p: Path) -> str | None:
+    import hashlib
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:16] if Path(p).exists() else None
+
+
+def _run_identity(score: Path) -> dict:
+    """The identity of the scored group runs: model path and, per run dir, the digest of its locked run_config.yaml."""
+    cj = json.loads((score / "candidates.json").read_text())
+    return {"model_path": cj.get("model_path"),
+            "runs": {str(r): _sha16(Path(r) / "run_config.yaml") for r in cj.get("runs") or []},
+            "groups": sorted({int(r["group"]) for r in cj["candidates"]})}
+
+
+def e2_cost_decision(score: Path, mock: bool) -> dict:
+    """audit-01 #10: the cost decision after groups 1-2 (02 §8 stop rule), bound to the run identity: written next to
+    fw01/score.py cost's cost_extrapolation.json (whose digest it carries) as SCORE/cost_decision.json. Groups 3-6
+    start only against this file (e2_gate)."""
+    ce = score / "cost_extrapolation.json"
+    if not ce.exists():
+        raise SystemExit(f"{ce} missing: run fw01/score.py cost first")
+    rep = json.loads(ce.read_text())
+    if rep.get("mode") != ("mock" if mock else "gpu"):
+        raise SystemExit(f"{ce}: mode {rep.get('mode')!r} does not match this run ({'mock' if mock else 'gpu'})")
+    ident = _run_identity(score)
+    if ident["groups"] != [1, 2]:        # made once, on groups 1-2 exactly; never rewritten later
+        msg = f"no cost decision written: it is made on groups 1-2 exactly (scored groups {ident['groups']})"
+        print(f"[fw01.analyze] {msg}")
+        return {"decision": None, "note": msg}
+    over = list(rep.get("over_1p2x") or [])
+    dec = {"decision": "stop_rule_fired" if over else "continue", "over_1p2x": over, "advice": rep.get("advice"),
+           "mock": bool(mock), **ident, "cost_extrapolation_digest": _sha16(ce),
+           "written": __import__("time").strftime("%Y-%m-%dT%H:%M:%S")}
+    dec["digest"] = __import__("hashlib").sha256(json.dumps(dec, sort_keys=True).encode()).hexdigest()[:16]
+    write(score, "cost_decision.json", dec)
+    return dec
+
+
+def e2_gate(score: Path, results: Path, groups: list[int], mock: bool, override: str | None = None) -> tuple[int, str]:
+    """audit-01 #10 entry check of scripts/fw01/e2_sessions.sh: (exit code, message). Stops when E1's reproduction is
+    blocking (results/e1.json reproduction.blocking). Groups 3-6 need SCORE/cost_decision.json, made after groups
+    1-2 and still matching the run identity (same group run configs, model, mode, cost extrapolation file); a fired
+    stop rule needs the author's explicit override = the decision's digest."""
+    e1p = Path(results) / "e1.json"
+    if e1p.exists() and ((json.loads(e1p.read_text()).get("reproduction") or {}).get("blocking")):
+        return 4, (f"{e1p}: reproduction.blocking (the M_0 16k test reading does not reproduce the server record); "
+                   "stop and check before E2")
+    note = "" if e1p.exists() else f"note: {e1p} not found (E1 not analysed yet); "
+    late = sorted(g for g in groups if int(g) >= 3)
+    if not late:
+        return 0, note + f"groups {groups}: no cost decision needed"
+    dp = score / "cost_decision.json"
+    if not dp.exists():
+        return 5, (f"groups {late} need {dp}: run groups 1-2 (bash scripts/fw01/e2_sessions.sh 1; ... 2), then "
+                   "bash scripts/fw01/e2_score.sh (writes the cost decision)")
+    dec = json.loads(dp.read_text())
+    body = {k: v for k, v in dec.items() if k != "digest"}
+    bad = []
+    if __import__("hashlib").sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16] != dec.get("digest"):
+        bad.append("the decision file was edited after it was written")
+    if bool(dec.get("mock")) != bool(mock):
+        bad.append(f"made in {'mock' if dec.get('mock') else 'real'} mode")
+    for rd, h in (dec.get("runs") or {}).items():
+        if _sha16(Path(rd) / "run_config.yaml") != h:
+            bad.append(f"{rd}: run_config.yaml changed since the decision")
+    cj = score / "candidates.json"
+    if cj.exists() and json.loads(cj.read_text()).get("model_path") != dec.get("model_path"):
+        bad.append("model path changed since the decision")
+    if _sha16(score / "cost_extrapolation.json") != dec.get("cost_extrapolation_digest"):
+        bad.append("cost_extrapolation.json changed since the decision")
+    if bad:
+        return 5, f"{dp} does not match the current runs: " + "; ".join(bad)
+    if dec.get("decision") != "continue" and override != dec.get("digest"):
+        return 3, (f"{dp}: the stop rule fired ({dec.get('over_1p2x')}); {dec.get('advice')}. Groups {late} run only "
+                   f"after the author decides: FW01_COST_OVERRIDE={dec.get('digest')}")
+    return 0, note + f"groups {late}: cost decision {dec.get('decision')} ({dp}, digest {dec.get('digest')})"
+
+
 def e2(score: Path, out: Path, n_boot: int, calibration: Path | None = None) -> dict:
     pool, cj = load_pool(score, n_boot)
-    # decision rule v2 (audit-01, user 2026-12-05): the calibration (fw01/calibrate.py, 0 GPU, run before this first
-    # analysis) must match this pool and rule; without it Z is not allowed and the three-arm family is exploratory
+    mock = _mode([score / "gen" / "parent"] + [score / "gen" / c["cid"] for c in pool.cands if c.get("usable")])
+    # decision rule v2 (audit-01, user 2026-12-05) + audit-02 R2-2: the calibration (fw01/calibrate.py, 0 GPU, run
+    # before the first analysis) must be bound to this pool, rule, scorer and mode; the first read freezes its state
     cpath = Path(calibration) if calibration else Path(out) / "calibration.json"
-    cal, cal_why = CAL.check_calibration(json.loads(cpath.read_text()) if cpath.exists() else None, pool, n_boot)
+    cal, cal_why = CAL.check_calibration(json.loads(cpath.read_text()) if cpath.exists() else None,
+                                         CAL.context(score, pool), n_boot)
+    frozen, cal = freeze_e2(score, pool, n_boot, mock, cpath, cal, cal_why)
     means = pool._means()
-    rep = {"score_dir": str(score), "n_candidates": len(pool.cands), "groups": pool.groups,
+    rep = {"score_dir": str(score), "n_candidates": len(pool.cands), "groups": pool.groups, "mock": mock,
            "deltas": {"C": DELTA_C, "B": DELTA_B, "D": DELTA_D, "V_tol": V_TOL}, "rule_version": PL.RULE_VERSION,
            "calibration": {"path": str(cpath), "used": cal is not None, "why_not": cal_why,
-                           **({k: cal.get(k) for k in ("Z_ok", "Z_max_rate", "holm_ok", "holm_max_fwer", "reps",
-                                                        "theta", "limitations")} if cal else {})}}
+                           "frozen": frozen["calibration"],
+                           **({k: cal.get(k) for k in ("Z_ok", "Z_max_rate", "holm_ok", "holm_max_fwer",
+                                                        "boundary_max_rate", "reps", "theta", "spec_digest",
+                                                        "limitations")} if cal else {})}}
+    if frozen["calibration"]["state"] != "valid":
+        rep["calibration"]["downgrade"] = ("frozen at the first read: Z resting on the upper bound -> U (flag "
+                                           "Z_not_calibrated); three-arm Holm exploratory; R, confirmation-backed R' "
+                                           "and Z_bf_fail keep their meaning")
+    rep["common_groups"] = {"W8": list(pool.groups), "E0_minus_script": pool.common_groups("script"),
+                            "E0_minus_random": pool.common_groups("random")}
     rep["point"] = pool.stats(means)
     boot = pool.bootstrap()
     rep["bootstrap"] = boot
@@ -778,10 +1196,17 @@ def e2(score: Path, out: Path, n_boot: int, calibration: Path | None = None) -> 
         rep["two_column"][k] = why + "; not read as equivalence (see usability over_selection_ub95)"
     rep["zero_like_diagnostic"] = pool.zero_check()
     rep["three_arm_family"] = PL.three_arm_family(boot, calib=cal)
+    for k, v in rep["three_arm_family"]["family"].items():
+        v["groups"] = reading_groups(pool, k)
     rep["per_group"] = pool.per_group()
     rep["W8_upper_bounds"] = PL.conservative_upper(boot["W8_E0_strict64"],
                                                    [r["W8_strict64"] for r in rep["per_group"]], n_boot)
+    # audit-02 R2-4: the size claims of uncalibrated W_8 / W_4 rows are marked exploratory
+    rep["two_column"] = {k: gate_size_label(k, v, cal, rep["W8_upper_bounds"]) for k, v in rep["two_column"].items()}
+    rep["reading_groups"] = {k: reading_groups(pool, k) for k in boot}
     rep["usability"] = pool.usability()
+    rep["sessions"] = session_readouts(pool)
+    rep["parent_finished_64k"] = parent_finished_64k(pool)
     rep["false_promotion"] = {a: pool.false_promotion(a) for a in PL.ARMS}
     rep["reliability"] = pool.reliability()
     rep["length_evidence"] = pool.length_evidence()
@@ -816,27 +1241,13 @@ def e2(score: Path, out: Path, n_boot: int, calibration: Path | None = None) -> 
     # (claude r2 #1, real-data check of the block seeds; reported)
     tp = load_tokens(score / "gen" / "parent", DUP_PREFIX)
     rep["parent_seed_independence"] = shared_prefixes(tp, None, DUP_PREFIX) if tp else {"note": "no token files"}
-    # the confirmation list is frozen by the first complete analysis; later analyses reuse it (impl-00 round 1)
-    fz = score / "confirm_list.json"
-    dig = pool_digest(pool)
-    if fz.exists():
-        frozen = json.loads(fz.read_text())
-        if frozen.get("pool_digest") != dig:     # the list belongs to the data it was frozen on (codex MAJOR-6)
-            raise SystemExit(f"{fz}: frozen on a different candidate pool (digest {frozen.get('pool_digest')} vs "
-                             f"{dig}); the scores changed after freezing. Investigate; never re-freeze silently")
-        # the readings that decide are frozen with the list (audit-01 #30): same rule version and n_boot
-        if frozen.get("rule_version") != PL.RULE_VERSION or int(frozen.get("n_boot", -1)) != int(n_boot):
-            raise SystemExit(f"{fz}: frozen with rule {frozen.get('rule_version')!r}, n_boot {frozen.get('n_boot')}; "
-                             f"this analysis uses {PL.RULE_VERSION!r}, n_boot {n_boot}. Rerun with the frozen settings")
-    else:
-        frozen = {"confirm_list": pool.confirm_list(3), "frozen_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%S"),
-                  "n_boot": n_boot, "pool_digest": dig, "rule_version": PL.RULE_VERSION,
-                  "rule": "E_0, Δ_eval strict-64k 95% lower bound > 0, at most 3, by lower bound"}
-        fz.write_text(json.dumps(frozen, indent=1, default=_np))
+    # the confirmation list was frozen by the first complete analysis (freeze_e2); later analyses reuse it
     rep["confirm_list"] = frozen["confirm_list"]
     rep["confirm_list_frozen_at"] = frozen.get("frozen_at")
-    conf = confirm_results(score, n_boot, [c["cid"] for c in frozen["confirm_list"]])
+    locks: dict = {}
+    conf = confirm_results(score, n_boot, [c["cid"] for c in frozen["confirm_list"]], frozen.get("identities"), locks)
     rep["confirmations"] = conf or []
+    rep["confirmation_locks"] = locks or None
     # pending until EVERY frozen candidate is scored: a partly scored list can still turn Z into R' (codex MAJOR-3,
     # agy R2-m4); the Holm family stays the frozen list with p = 1 for the unscored ones
     left = [c["cid"] for c in rep["confirm_list"]] if conf is None else [r["cid"] for r in conf if not r.get("scored")]
@@ -861,7 +1272,9 @@ def e2(score: Path, out: Path, n_boot: int, calibration: Path | None = None) -> 
     print(json.dumps({"W8_E0_strict64": {k: boot["W8_E0_strict64"][k] for k in ("est", "lo1", "hi1")},
                       "branch": d, "confirm_list": rep["confirm_list"],
                       "W8_upper_bounds": rep["W8_upper_bounds"], "calibration_used": cal is not None,
-                      "three_arm": {k: v["status"] for k, v in rep["three_arm_family"]["family"].items()}},
+                      "calibration_frozen": frozen["calibration"]["state"],
+                      "three_arm": {k: {"status": v["status"], "raw_reject": v["raw_reject"], "groups": v["groups"]}
+                                    for k, v in rep["three_arm_family"]["family"].items()}},
                      indent=1, default=_np))
     return rep
 
@@ -912,22 +1325,57 @@ def e3c(run: Path, score: Path, out: Path) -> dict:
                               "B_completion_tokens_mean": float(np.mean(tok)) if tok else None,
                               "B_completion_tokens": tok, "build_s": [c.get("build_s") for c in cost]}
     ids = S.role("P_sel") + S.role("P_eval")
-    # one pick per editor (None = that editor has no usable candidate, a result, not a gap); every pick must be
-    # scored completely (impl-00 round 2: both editors checked, not only the ones that were found)
-    picks = dict(zip(("m_end", "zero_like_E0"), _e3c_picks(score)))
+    # R2-6 (Codex): per editor, separately -- 4 sessions recorded, guard complete, a usable pick, that pick's scoring
+    # path complete (exact j 0..3 on all 500 items, every triggered BF-64k graded, scored at 64k); "no usable
+    # candidate" is its own state (a result, but the smoke did not exercise that arm's scoring path). Complete only
+    # when BOTH editors are complete.
+    exp_e0 = int((cj.get("expected") or {}).get("0", {}).get("E0") or 0) or \
+        max([int(v.get("E0") or 0) for v in (cj.get("expected") or {}).values()] or [0])
+    # even threads = m_end, odd = zero_like: ceil / floor of the thread count (8 -> 4 + 4; a 3-thread mock -> 2 + 1)
+    exp_ed = ({"m_end": (exp_e0 + 1) // 2, "zero_like_E0": exp_e0 // 2} if exp_e0 else
+              {"m_end": E3C_SESSIONS_PER_EDITOR, "zero_like_E0": E3C_SESSIONS_PER_EDITOR})
+    rep["sessions_expected_per_editor"] = exp_ed
+    guarded = {ed: all(r.get("usable") is not None for r in rows if r["buildable"]) for ed, rows in by.items()}
+    picks = {}
+    for k, ed in enumerate(("m_end", "zero_like_E0")):
+        rows = sorted((r for r in by[ed] if r["buildable"]), key=lambda r: r["order"])
+        picks[ed] = next((r["name"] for r in rows if r.get("usable")), None) if guarded[ed] else None
     rep["picks"] = picks
-    rep["scored"] = {}
-    for ed, name in picks.items():
-        if name:
-            R = load(score / "gen" / name)
-            rep["scored"][name] = {"editor": ed, "items": len(R),
-                                   "complete": bool(R) and all(i in R and sorted(int(s["j"]) for s in R[i])
-                                                               == [0, 1, 2, 3] for i in ids)}
-    rep["no_usable_candidate"] = [ed for ed, n in picks.items() if not n]
-    rep["complete"] = bool(rep["scored"]) and all(v["complete"] for v in rep["scored"].values())
+    rep["scored"], rep["arms"] = {}, {}
+    for ed in ("m_end", "zero_like_E0"):
+        e = rep["editors"][ed]
+        st = {"sessions": e["sessions"], "sessions_ok": e["sessions"] == exp_ed[ed], "guard_complete": guarded[ed],
+              "pick": picks[ed], "scoring_complete": False}
+        if picks[ed]:
+            name = picks[ed]
+            gd = score / "gen" / name
+            R = load(gd)
+            miss, nobf = gaps(R, ids, 4, (K64,)) if R else (list(ids), 0)
+            cap_ok = (gd / "job_lock.json").exists() and int(_lock(gd)["cap"]) == K64
+            st["scoring_complete"] = bool(R) and not miss and not nobf and cap_ok
+            rep["scored"][name] = {"editor": ed, "items": len(R), "items_incomplete": len(miss), "bf_missing": nobf,
+                                   "cap_64k": cap_ok, "complete": st["scoring_complete"]}
+        if not st["sessions_ok"]:
+            st["state"] = "sessions_incomplete"
+        elif not st["guard_complete"]:
+            st["state"] = "guard_incomplete"
+        elif not st["pick"]:
+            st["state"] = "no_usable_candidate"
+        elif not st["scoring_complete"]:
+            st["state"] = "scoring_incomplete"
+        else:
+            st["state"] = "complete"
+        rep["arms"][ed] = st
+    rep["no_usable_candidate"] = [ed for ed, v in rep["arms"].items() if v["state"] == "no_usable_candidate"]
+    rep["complete"] = all(v["state"] == "complete" for v in rep["arms"].values())
+    rep["exit_code"] = 0 if rep["complete"] else (
+        3 if all(v["state"] in ("complete", "no_usable_candidate") for v in rep["arms"].values()) else 1)
     write(out, "e3c.json", rep)
     print(json.dumps(rep, indent=1, default=_np))
     return rep
+
+
+E3C_SESSIONS_PER_EDITOR = 4       # 02 E3(c): 4 + 4 sessions
 
 
 # ---------------------------------------------------------------- A-1/A-2/A-3 table (generated, never hand-written)
@@ -958,8 +1406,9 @@ def table(out: Path) -> Path:
                   f"- M_0 16k test 复现：{(e1r.get('reproduction') or {}).get('passed')}（results/e1.json reproduction）", ""]
     if e2r:
         bt = e2r["bootstrap"]
-        lines += ["## E2", "", "| 读数 | 点估计 | 95% 区间 | 单侧 95% 界 [下, 上] | 两栏判读（δ_D） | 来源 |",
-                  "|---|---|---|---|---|---|"]
+        rg = e2r.get("reading_groups") or {}
+        lines += ["## E2", "", "| 读数 | 组 | 点估计 | 95% 区间 | 单侧 95% 界 [下, 上] | 两栏判读（δ_D） | 来源 |",
+                  "|---|---|---|---|---|---|---|"]
         # the same-view decomposition sits next to the main (mixed-view) one (impl-00 round 2, codex #7); the
         # small-sample rows are a sensitivity of the two three-arm differences, not in the Holm family
         for k in ("W8_E0_strict64", "W8_E0_strict64_bf", "W8_E0_strict16", "W8_E0_orig16",
@@ -970,18 +1419,43 @@ def table(out: Path) -> Path:
             if k in bt:
                 v = bt[k]
                 lo1, hi1 = v.get("lo1", v.get("lo90")), v.get("hi1", v.get("hi90"))
-                lines.append(f"| {k} | {v['est']:+.3f} | [{v['lo']:+.3f}, {v['hi']:+.3f}] | [{lo1:+.3f}, "
-                             f"{hi1:+.3f}] | {e2r['two_column'].get(k, '')} | results/e2.json bootstrap.{k} |")
+                gk = rg.get(k, rg.get(k.replace("_small_sample", ""), e2r.get("groups")))
+                lines.append(f"| {k} | {','.join(str(g) for g in gk or [])} | {v['est']:+.3f} | [{v['lo']:+.3f}, "
+                             f"{v['hi']:+.3f}] | [{lo1:+.3f}, {hi1:+.3f}] | {e2r['two_column'].get(k, '')} | "
+                             f"results/e2.json bootstrap.{k} |")
         u = e2r["usability"]
         lines += ["", "| 臂 | 候选数 | 可用 | V | 过选率 | 过选率上界 | 来源 |", "|---|---|---|---|---|---|---|"]
         for a, x in u.items():
             lines.append(f"| {a} | {x['n']} | {x['usable']} | {x['V']:.2f} | {x['over_selection']} | "
                          f"{x['over_selection_ub95']} | results/e2.json usability.{a} |")
+        # audit-02 R2-4: the Holm rows show the raw step-down result apart from the conclusion (status)
+        lines += ["", "| 三臂 Holm | 组 | p（双侧） | 阈值 | raw_reject | status（结论） | 来源 |",
+                  "|---|---|---|---|---|---|---|"]
+        for k, v in e2r["three_arm_family"]["family"].items():
+            lines.append(f"| {k} | {','.join(str(g) for g in v.get('groups') or [])} | {v['p']:.4f} | "
+                         f"{v['threshold']:.4f} | {v.get('raw_reject')} | {v.get('status')} | "
+                         f"results/e2.json three_arm_family.family.{k} |")
+        cal = e2r.get("calibration") or {}
+        fz = cal.get("frozen") or {}
+        ses = e2r.get("sessions") or {}
+        pf = e2r.get("parent_finished_64k") or {}
         lines += ["", f"- 分支：**{e2r['branch']['branch']}**（{e2r['branch']['why']}；results/e2.json branch）",
-                  f"- 三臂 Holm（status：confirmed / not rejected / exploratory）："
-                  f"{json.dumps({k: v.get('status', v['reject']) for k, v in e2r['three_arm_family']['family'].items()})}",
-                  f"- W8^64 三个上界与最大值：{json.dumps(e2r.get('W8_upper_bounds'), default=_np)}；"
-                  f"校准：{json.dumps(e2r.get('calibration'), ensure_ascii=False, default=_np)[:400]}",
+                  f"- W8^64 三个上界与最大值（组 {','.join(str(g) for g in e2r.get('groups') or [])}）："
+                  f"{json.dumps(e2r.get('W8_upper_bounds'), default=_np)}",
+                  f"- 校准：首次正式读取冻结的状态 {fz.get('state')}（文件摘要 {fz.get('digest')}）；本次使用 "
+                  f"{cal.get('used')}；Z_ok {cal.get('Z_ok')}（最大误判率 {cal.get('Z_max_rate')}），holm_ok "
+                  f"{cal.get('holm_ok')}（最大 FWER {cal.get('holm_max_fwer')}）；不可用原因：{cal.get('why_not')}"
+                  + (f"；{cal['downgrade']}" if cal.get("downgrade") else "") + "（results/e2.json calibration）",
+                  f"- 共同组号：E0 − 脚本 {(e2r.get('common_groups') or {}).get('E0_minus_script')}；E0 − 随机 "
+                  f"{(e2r.get('common_groups') or {}).get('E0_minus_random')}（results/e2.json common_groups）",
+                  f"- 会话投入：探索 GPU 秒 {ses.get('explore_gpu_s')}，构建 GPU 秒 {ses.get('build_gpu_s')}，"
+                  f"budget_exhausted {ses.get('budget_exhausted')}，缺字段 {ses.get('missing_fields')}；B（completion "
+                  f"token）{ses.get('B_completion_tokens')}；诊断为空 {ses.get('diagnosis_empty')}、缺失 "
+                  f"{ses.get('diagnosis_missing')}、出错 {ses.get('diagnosis_error')}；强制收尾 {ses.get('forced_final')}；"
+                  f"失败类别 {ses.get('failure_classes')}（{ses.get('failure_class_source')}；results/e2.json sessions）",
+                  f"- parent_finished_64k：样本 {pf.get('share_samples')}，16 样本全写完的题 {pf.get('share_items_all16')}，"
+                  f"这些题上的 W8^64 {pf.get('W8_E0_strict64_on_parent_finished_items')}（results/e2.json "
+                  f"parent_finished_64k）",
                   f"- 待确认：{e2r['branch'].get('pending_confirmation')}", ""]
     p = out / "results_iter00.md"
     p.write_text("\n".join(lines) + "\n")
@@ -1005,6 +1479,15 @@ def main(argv=None):
     s.add_argument("--out", required=True)
     s.add_argument("--n-boot", type=int, default=2000)
     s.add_argument("--calibration", help="fw01/calibrate.py output (default OUT/calibration.json)")
+    s = sub.add_parser("e2-cost-decision", help="after groups 1-2: SCORE/cost_decision.json bound to the runs")
+    s.add_argument("--score", required=True)
+    s.add_argument("--mock", action="store_true")
+    s = sub.add_parser("e2-gate", help="entry check of e2_sessions.sh (E1 blocking, cost decision for groups 3-6)")
+    s.add_argument("--score", required=True)
+    s.add_argument("--results", required=True)
+    s.add_argument("--groups", type=int, nargs="+", required=True)
+    s.add_argument("--mock", action="store_true")
+    s.add_argument("--override", help="the cost decision's digest (author's decision after a fired stop rule)")
     s = sub.add_parser("table")
     s.add_argument("--out", required=True)
     s = sub.add_parser("e3c-pick")
@@ -1017,9 +1500,8 @@ def main(argv=None):
     if a.cmd == "e3c-pick":
         print(e3c_pick(Path(a.score)))
         return 0
-    if a.cmd == "e3c":
-        e3c(Path(a.run), Path(a.score), Path(a.out))
-        return 0
+    if a.cmd == "e3c":       # R2-6: non-zero unless both editors are complete (3 = only "no usable candidate")
+        return int(e3c(Path(a.run), Path(a.score), Path(a.out))["exit_code"])
     if a.cmd == "smoke":
         r = smoke(Path(a.dir), Path(a.cost_run) if a.cost_run else None)
         return 0 if r.get("A1_smoke_part") else 1
@@ -1031,6 +1513,12 @@ def main(argv=None):
             return 4
     elif a.cmd == "e2":
         e2(Path(a.score), Path(a.out), a.n_boot, Path(a.calibration) if a.calibration else None)
+    elif a.cmd == "e2-cost-decision":
+        print(json.dumps(e2_cost_decision(Path(a.score), a.mock), indent=1, default=_np))
+    elif a.cmd == "e2-gate":
+        rc, msg = e2_gate(Path(a.score), Path(a.results), a.groups, a.mock, a.override or None)
+        print(f"[fw01.analyze] e2-gate: {msg}", file=sys.stderr if rc else sys.stdout)
+        return rc
     else:
         table(Path(a.out))
     return 0
