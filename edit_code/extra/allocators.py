@@ -200,15 +200,28 @@ def allocate(spec, space: dict, budget_gib: float, damage, *, bits: list[int], g
 
 def depth_rule(spec, space: dict, budget_gib: float, sens: dict, k: int, quantizer: str = "gptq") -> dict:
     """B3, a two-line human rule: MLP groups (gate_up, down) of the first k layers at 3 bit g128, everything else 4 bit
-    g128; then the remaining bytes move units to g64 and then g32 in decreasing profile sensitivity (dkl at 4 bit)."""
+    g128; then the remaining bytes move units to g64 and then g32 in decreasing profile sensitivity (dkl at 4 bit).
+    (2026-12-05) the fill is mask_rule's; the result is unchanged."""
+    three = {x for u in _units(spec, bool(space.get("packed"))) for x in u
+             if int(u[0].split(".", 1)[0]) < k and all(y.split(".", 1)[1] in ("gate_up", "down") for y in u)}
+    return mask_rule(spec, space, budget_gib, sens, three, quantizer=quantizer,
+                     note=f"depth rule k={k}: 3-bit MLP in layers < {k}, then g64 / g32 by profile sensitivity",
+                     what=f"depth rule k={k}")
+
+
+def mask_rule(spec, space: dict, budget_gib: float, sens: dict, three, quantizer: str = "gptq",
+              note: str | None = None, what: str = "mask rule") -> dict:
+    """(2026-12-05, F8) B3's fill on a given 3-bit set: every unit whose group keys are all in `three` at 3 bit g128,
+    everything else 4 bit g128; then the remaining bytes move the 4-bit units to g64 and then g32 in decreasing profile
+    sensitivity (sens: group key -> dkl at 4 bit). depth_rule(k) is mask_rule on the MLP groups of layers < k. Used by
+    make_blind.py diag-mask (the mask-swap diagnostic)."""
+    three = set(three)
     packed = bool(space.get("packed"))
     groups = spec.groups()
     units = _units(spec, packed)
     st = {}
     for u in units:
-        layer = int(u[0].split(".", 1)[0])
-        three = layer < k and all(x.split(".", 1)[1] in ("gate_up", "down") for x in u)
-        st[u] = {"bits": 3 if three else 4, "group_size": 128, "quantizer": quantizer}
+        st[u] = {"bits": 3 if all(x in three for x in u) else 4, "group_size": 128, "quantizer": quantizer}
 
     def total():
         base = sizes.precision_bytes(spec.embed, "bf16") + \
@@ -231,8 +244,8 @@ def depth_rule(spec, space: dict, budget_gib: float, sens: dict, k: int, quantiz
            "groups": {x: dict(s) for u, s in st.items() for x in u
                       if s != {"bits": 4, "group_size": 128, "quantizer": quantizer}},
            "embed": "bf16", "lm_head": "bf16",
-           "note": f"depth rule k={k}: 3-bit MLP in layers < {k}, then g64 / g32 by profile sensitivity"}
+           "note": note or f"{what}: {len(three)} group(s) at 3 bit g128, then g64 / g32 by profile sensitivity"}
     norm = schema.normalize(cfg, spec, space)
     if sizes.config_bytes(norm, spec)["gib"] > budget_gib + 1e-9:
-        raise ValueError(f"depth rule k={k} does not fit the budget")
+        raise ValueError(f"{what} does not fit the budget")
     return cfg

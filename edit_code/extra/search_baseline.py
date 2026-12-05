@@ -19,10 +19,19 @@ Proposers
                children of the incumbent are scored on --coarse-traces random traces of the SELECTION set (one
                served checkpoint each), the --keep best get the full KL evaluation, and the best of those is accepted
                when below the incumbent. Budget: --full-evals full evaluations (default 40, plus the start = 41, like
-               the method's 40 sessions), or --gpu-hours (GPU time summed over evaluations, coarse ones included,
-               from the measured seconds), whichever comes first. search.json records n_full, n_coarse, gpu_hours.
---start: solver_default | uniform | a config file. Resumable: rerunning the same command replays the same proposals
-(seeded by --seed and the generation) and every evaluation already done is read from evals.jsonl.
+               the method's 40 sessions), or --gpu-hours, whichever comes first. search.json records n_full, n_coarse,
+               gpu_hours. (2026-12-05, F2) GPU-hours = the search's wall clock x its GPU count, generations 1.. (the
+               start's evaluation is reported, not charged), the same accounting as gpu_hours.py for the method runs;
+               a generation still starts while under --gpu-hours, and best_gpuh.json keeps the incumbent of the last
+               generation that ended within it (the B5(b) endpoint; the real total is logged). Wall time of a
+               generation interrupted before it finished is lost on resume (counted short, i.e. in the baseline's
+               favour). (2026-12-05, F4) the --keep full evaluations of a generation run side by side on the run's
+               slots (Problem.kl_parallel, as the method's gate does), not one slot each with six idle.
+--start: solver_default | uniform | a config file. uniform (2026-12-05, F3) = the run's own Q_0
+(baseline/q0/record.json), so a W3 run starts at its W3 Q_0; on a W4 run this is the same config (same hash) as the
+uniform W4 g128 GPTQ start used before; only without a Q_0 record is uniform W4 g128 built. Resumable: rerunning the
+same command replays the same proposals (seeded by --seed and the generation) and every evaluation already done is read
+from evals.jsonl.
 Results: <run>/extra/<name>/search.json (trajectory: per generation the candidates' KL, the accepted one, the
 incumbent KL), best_genXX.json (the incumbent after generation XX, e.g. best_gen05.json = after 41 evaluations) and
 best.json (the final incumbent). A longer search (--gens 25) under the same --name replays generations 1-5 from the
@@ -73,6 +82,17 @@ def tool_random_config(prob, cfg: dict, rng: random.Random) -> dict | None:
     return c
 
 
+def reference_start(run_dir, bs) -> tuple[dict, str]:
+    """--start uniform (2026-12-05, F3): the run's own Q_0 config from baseline/q0/record.json (W3 runs: uniform W3
+    with 4-bit gdn_ba), so the search starts inside the run's budget. Only when the record is missing: uniform W4 g128
+    GPTQ built from the bit space (the start before 2026-12-05; the same config as a W4 run's Q_0)."""
+    from edit_code.common import read_json
+    rec = read_json(Path(run_dir) / "baseline" / "q0" / "record.json") or {}
+    if rec.get("config"):
+        return dict(rec["config"], note="Q_0 (baseline/q0/record.json)"), "the run's Q_0 record"
+    return bs.to_config(bs.uniform(4), note="uniform W4 g128 gptq"), "uniform W4 g128 (no baseline/q0/record.json)"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-dir", required=True)
@@ -87,8 +107,9 @@ def main(argv=None):
     ap.add_argument("--evo-group-sizes", default="all",
                     help="evo: group sizes a unit may move through: 'all' (the action space's, like the editor) or "
                          "e.g. '128'")
-    ap.add_argument("--lam", type=int, default=16, help="evopress: children per generation (2026-12-03: 16, half of "
-                    "EvoPress's 32: a coarse evaluation costs a checkpoint export and a vLLM start)")
+    ap.add_argument("--lam", type=int, default=32, help="evopress: children per generation (2026-12-05: 32, the "
+                    "Paper A design's value, revision_round3.md:244; EvoPress itself uses 128 for quantization, 32 for "
+                    "depth pruning, 16 in its super-fast version, Table 8. Was 16 from 2026-12-03 for cost)")
     ap.add_argument("--keep", type=int, default=2, help="evopress: children per generation given the full evaluation")
     ap.add_argument("--coarse-traces", type=int, default=16, help="evopress: selection-set traces in the coarse stage")
     ap.add_argument("--full-evals", type=int, default=40, help="evopress: full evaluations after the start")
@@ -124,7 +145,8 @@ def main(argv=None):
                                  lm_head="bf16", gs_factor=(cfg.get("solver") or {}).get("group_size_factor"),
                                  action_space=prob.space)
     elif a.start == "uniform":
-        start = bs.to_config(bs.uniform(4), note="uniform W4 g128 gptq")
+        start, how = reference_start(rc.run_dir, bs)
+        log(f"[{a.name}] start = {how}")
     else:
         start = read_config(a.start)
 
@@ -206,7 +228,11 @@ def evopress(a) -> None:
 
     prob = make_problem(rc, cfg, a.name, log=log)
     bs = BitSpace(prob.spec, prob.space, prob.budget_gib, group_sizes=list(prob.space["group_sizes"]))
-    start = bs.to_config(bs.uniform(4), note="uniform W4 g128 gptq") if a.start == "uniform" else read_config(a.start)
+    if a.start == "uniform":
+        start, how = reference_start(rc.run_dir, bs)
+        log(f"[{a.name}] start = {how}")
+    else:
+        start = read_config(a.start)
     items = prob.kl_items()
     top_k = int(prob.kl_cfg.get("top_k", 20))
     coarse_f = out / "coarse.jsonl"
@@ -217,15 +243,35 @@ def evopress(a) -> None:
                 r = json.loads(line)
                 coarse_cache[(r["hash"], r["gen"])] = r
 
-    def evals_seconds():
+    def evals_seconds(upto):
         tot = 0.0
         for line in (out / "evals.jsonl").read_text().splitlines() if (out / "evals.jsonl").exists() else []:
             if line.strip():
-                tot += float(json.loads(line).get("seconds") or 0)
+                r = json.loads(line)
+                if int(str(r.get("cid", "g00"))[1:3] or 0) <= upto:      # cids are gNN_...
+                    tot += float(r.get("seconds") or 0)
         return tot
 
-    def gpu_hours():
-        return (evals_seconds() + sum(float(r.get("seconds") or 0) for r in coarse_cache.values())) / 3600
+    def eval_gpu_hours(upto):
+        """GPU time summed over the evaluations of generations 0..upto (one slot = one GPU each; the accounting
+        before 2026-12-05, reported only)."""
+        return (evals_seconds(upto) + sum(float(r.get("seconds") or 0) for r in coarse_cache.values()
+                                          if int(r.get("gen") or 0) <= upto)) / 3600
+
+    # (2026-12-05, F2) the budget: wall clock x GPUs, generations 1.. (0 = the start's evaluation, not charged);
+    # wall.json keeps each finished generation's wall seconds across resumes (a replayed generation is not re-timed)
+    ngpu = len([x for x in str(a.gpus).split(",") if x.strip()])
+    wall_f = out / "wall.json"
+    wall = {int(k): float(v) for k, v in (read_json(wall_f) or {}).items()}
+
+    def timed(g, t0):
+        if g not in wall:
+            wall[g] = round(time.time() - t0, 1)
+            write_json(wall_f, {str(k): v for k, v in sorted(wall.items())})
+
+    def gpu_hours(upto):
+        """The charged GPU-hours after generation upto (wall.json may already hold later ones on a resume)."""
+        return sum(v for k, v in wall.items() if 1 <= k <= upto) * ngpu / 3600
 
     def coarse(g, cid, c, texts):
         art = prob.build(c, cid)
@@ -246,20 +292,38 @@ def evopress(a) -> None:
     def full(cid, art):
         return prob.evaluate(art, cid, origin="evopress")["kl"]
 
-    inc_art = prob.build(start, "g00_start")
-    inc_kl, inc_cfg = full("g00_start", inc_art), start
-    n_full, traj = 1, [{"gen": 0, "accepted": "g00_start", "incumbent_kl": inc_kl, "n_full": 1, "n_coarse": 0,
-                        "gpu_hours": round(gpu_hours(), 3)}]
+    def full_batch(arts):
+        """[(cid, art)] -> [(cid, art, kl)]: the full evaluations of one step side by side, each on
+        ceil(slots / len) slots (F4, 2026-12-05; the traces are spread over a candidate's replicas as in the gate)."""
+        prob.kl_parallel = len(arts)
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, len(arts))) as ex:
+                return list(ex.map(lambda r: (r[0], r[1], full(r[0], r[1])), arts))
+        finally:
+            prob.kl_parallel = None
 
-    def save(path):
+    t0 = time.time()
+    inc_art = prob.build(start, "g00_start")
+    (_, _, inc_kl), = full_batch([("g00_start", inc_art)])
+    inc_cfg = start
+    timed(0, t0)
+    n_full, traj = 1, [{"gen": 0, "accepted": "g00_start", "incumbent_kl": inc_kl, "n_full": 1, "n_coarse": 0,
+                        "gpu_hours": 0.0, "start_wall_h": round(wall.get(0, 0.0) / 3600, 3),
+                        "eval_gpu_hours": round(eval_gpu_hours(0), 3)}]
+
+    def save(path, upto):
         write_json(path, {"config": inc_cfg, "kl": inc_kl, "config_hash": inc_art["config_hash"], "n_full": n_full,
-                          "gpu_hours": round(gpu_hours(), 3)})
-    save(out / "best_gen00.json")
+                          "gen": upto, "gpu_hours": round(gpu_hours(upto), 3),
+                          "eval_gpu_hours": round(eval_gpu_hours(upto), 3)})
+    save(out / "best_gen00.json", 0)
+    if a.gpu_hours is not None:
+        save(out / "best_gpuh.json", 0)
     log(f"[{a.name}] evopress start ({a.start}) KL {inc_kl}; lam {a.lam}, keep {a.keep}, coarse {a.coarse_traces} "
         f"traces, budget {a.full_evals} full evaluations" + (f" or {a.gpu_hours} GPU-h" if a.gpu_hours else ""))
     g, n_coarse = 0, 0
-    while n_full - 1 < a.full_evals and (a.gpu_hours is None or gpu_hours() < a.gpu_hours):
+    while n_full - 1 < a.full_evals and (a.gpu_hours is None or gpu_hours(g) < a.gpu_hours):
         g += 1
+        t0 = time.time()
         rng = random.Random(f"{a.seed}:evopress:{g}")
         texts = [it["text"] for it in rng.sample(items, min(a.coarse_traces, len(items)))]
         seen, kids, tries = {inc_art["config_hash"]}, [], 0
@@ -281,25 +345,31 @@ def evopress(a) -> None:
         n_coarse += len(cres)
         left = a.full_evals - (n_full - 1)
         top = sorted(cres, key=lambda r: (r[2], r[0]))[:max(1, min(a.keep, left))]
-        with ThreadPoolExecutor(max_workers=max(1, prob.n_slots)) as ex:
-            fres = list(ex.map(lambda r: (r[0], r[1], full(r[0], r[1])), top))
+        fres = full_batch([(r[0], r[1]) for r in top])
         n_full += len(fres)
         best = min(fres, key=lambda r: (r[2], r[0]))
         acc = best[2] < inc_kl
         if acc:
             inc_cfg, inc_art, inc_kl = dict(kids)[best[0]], best[1], best[2]
+        timed(g, t0)
         traj.append({"gen": g, "coarse": {cid: kl for cid, _, kl in cres}, "full": {cid: kl for cid, _, kl in fres},
                      "accepted": best[0] if acc else None, "incumbent_kl": inc_kl, "n_full": n_full,
-                     "n_coarse": n_coarse, "gpu_hours": round(gpu_hours(), 3)})
+                     "n_coarse": n_coarse, "gpu_hours": round(gpu_hours(g), 3),
+                     "eval_gpu_hours": round(eval_gpu_hours(g), 3)})
         log(f"[{a.name}] gen {g}: coarse best {top[0][2]}, full best {best[0]} {best[2]} -> incumbent {inc_kl}"
-            + (" (new)" if acc else "") + f"; {n_full} full, {n_coarse} coarse, {gpu_hours():.2f} GPU-h")
+            + (" (new)" if acc else "") + f"; {n_full} full, {n_coarse} coarse, {gpu_hours(g):.2f} GPU-h")
+        if a.gpu_hours is not None and gpu_hours(g) <= a.gpu_hours:
+            save(out / "best_gpuh.json", g)            # the last incumbent within the GPU-hour budget (B5(b) endpoint)
         write_json(out / "search.json", {"proposer": "evopress", "start": a.start, "seed": a.seed, "lam": a.lam,
-                                         "keep": a.keep, "coarse_traces": a.coarse_traces,
-                                         "budget_gib": prob.budget_gib, "trajectory": traj})
+                                         "keep": a.keep, "coarse_traces": a.coarse_traces, "n_gpus": ngpu,
+                                         "gpu_hours_budget": a.gpu_hours, "budget_gib": prob.budget_gib,
+                                         "trajectory": traj})
         if n_full - 1 >= 40 and not (out / "best_full40.json").exists():
-            save(out / "best_full40.json")          # the incumbent after 41 full evaluations (the matched point)
-    save(out / "best.json")
-    log(f"[{a.name}] done: {n_full} full + {n_coarse} coarse evaluations, {gpu_hours():.2f} GPU-h, final KL {inc_kl}")
+            save(out / "best_full40.json", g)       # the incumbent after 41 full evaluations (the matched point)
+    save(out / "best.json", g)
+    log(f"[{a.name}] done: {n_full} full + {n_coarse} coarse evaluations, {gpu_hours(g):.2f} GPU-h (wall x {ngpu} "
+        f"GPUs; {eval_gpu_hours(g):.2f} summed over evaluations), final KL {inc_kl}"
+        + (f"; budget {a.gpu_hours} GPU-h, endpoint best_gpuh.json" if a.gpu_hours is not None else ""))
 
 
 if __name__ == "__main__":

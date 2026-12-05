@@ -7,6 +7,8 @@ run's spec, budget, profile table, g128 Hessian table and the full measured tabl
             score_configs.py --name b4c_grid --configs <run>/extra/configs/b4c_grid)
     python -I edit_code/extra/make_blind.py pick-b4c --run-dir experiment_records/<run>
         -> <run>/extra/configs/blind/b4c_best.json (the grid cell with the lowest KL on the SELECTION set)
+    python -I edit_code/extra/make_blind.py diag-mask --run-dir experiment_records/<run>     (2026-12-05, after pick-b4c)
+        -> <run>/extra/configs/diag_mask/*.json (the mask-swap diagnostic, see diag_mask(); NOT baselines)
 
 Baselines (all GPTQ, written without reading the run's notes, except the distilled recipe):
   b1a_hawq_g128         HAWQ-V3-style ILP projected to the packed format: Hessian error, g128 only, bits {3,4,8}
@@ -123,13 +125,69 @@ def pick_b4c(run: Path) -> None:
         print(f"    {r['cid']:32s} {r['kl']}")
 
 
+def three_bit_share(cfg: dict, spec, space) -> tuple[float, set]:
+    """(share of the linear parameters at 3 bit, the 3-bit group keys) of a config."""
+    from edit_code.quant import schema
+    norm = schema.normalize(cfg, spec, space)
+    groups = spec.groups()
+    par = {k: sum(m.shape[0] * m.shape[1] for m in groups[k]) for k in groups}
+    three = {k for k, st in norm["groups"].items() if int(st["bits"]) == 3}
+    return sum(par[k] for k in three) / sum(par.values()), three
+
+
+def diag_mask(run: Path) -> None:
+    """(2026-12-05, F8; iter-03 step 3, post hoc and descriptive, NOT baselines) the mask-swap diagnostic: B3's fill
+    (allocators.mask_rule: the 3-bit set at g128, then g64 / g32 by profile sensitivity) on three 3-bit sets, the last
+    two with the same 3-bit parameter share as B3 k12 (12 x (gate_up + down) = 36 down-equivalents):
+      m1_b4c_mask      the 3-bit groups of B4(c) (extra/configs/blind/b4c_best.json): same mask as B4(c), same fill as B3
+      m2_gate_up_0_17  gate_up of layers 0-17 only (18 x 2 down-equivalents)
+      m3_down_0_35     down of layers 0-35 only
+    -> <run>/extra/configs/diag_mask/*.json (score: score_configs.py --name diag_mask --configs <that dir>)"""
+    from edit_code.common import read_json
+    from edit_code.extra import allocators as A
+    from edit_code.quant import schema
+    cfg = load_lock(run)["paper_cfg"]
+    space = action_space(cfg)
+    spec, tables = load_spec_tables(run)
+    bud = budget_gib(run)
+    prof = A.profile_lookup(tables.get("profile") or [])
+    sens = {k: v for (k, b), v in prof.items() if b == 4}
+    b4c = read_json(run / "extra" / "configs" / "blind" / "b4c_best.json")
+    if not b4c:
+        raise SystemExit(f"{run}/extra/configs/blind/b4c_best.json missing: run make_blind.py pick-b4c first")
+    keys = set(spec.group_keys())
+    masks = {"m1_b4c_mask": three_bit_share(b4c, spec, space)[1],
+             "m2_gate_up_0_17": {f"{i}.gate_up" for i in range(18)} & keys,
+             "m3_down_0_35": {f"{i}.down" for i in range(36)} & keys}
+    out = run / "extra" / "configs" / "diag_mask"
+    ref = {"b4c_best": b4c}
+    try:
+        ref["b3_depth_k12"] = A.depth_rule(spec, space, bud, sens, 12)
+    except ValueError as e:
+        print(f"[make_blind] b3_depth_k12 (reference row): {e}")
+    print(f"[make_blind] diag-mask (budget {bud:.4f} GiB): 3-bit share of the linear parameters")
+    for name, c in ref.items():
+        print(f"    {name:18s} {100 * three_bit_share(c, spec, space)[0]:.2f}%  (reference, not written)")
+    for name, three in masks.items():
+        c = A.mask_rule(spec, space, bud, sens, three, what=name,
+                        note=f"diag-mask {name} (post-hoc mask-swap diagnostic, not a baseline): {len(three)} groups "
+                             "at 3 bit g128, then B3's g64 / g32 fill by profile sensitivity")
+        norm = schema.normalize(c, spec, space)
+        if space.get("packed"):
+            bad = schema.packed_problems(norm, spec)
+            if bad:
+                raise SystemExit(f"{name}: not packable: {bad[:3]}")
+        write_config(out / f"{name}.json", c)
+        print(f"    {name:18s} {100 * three_bit_share(c, spec, space)[0]:.2f}%  -> {out / (name + '.json')}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["build", "pick-b4c"])
+    ap.add_argument("cmd", choices=["build", "pick-b4c", "diag-mask"])
     ap.add_argument("--run-dir", required=True)
     a = ap.parse_args(argv)
     run = Path(a.run_dir).resolve()
-    build(run) if a.cmd == "build" else pick_b4c(run)
+    {"build": build, "pick-b4c": pick_b4c, "diag-mask": diag_mask}[a.cmd](run)
 
 
 if __name__ == "__main__":
