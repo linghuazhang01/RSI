@@ -15,6 +15,11 @@ Proposers
                as generation 0, like the run's Q_0 / BF16 start.
   tool_random  the editor's tools without the editor: every candidate is solve_allocation() called with random
                arguments (quantizer, group sizes, allowed bits, 1-4 random selector weights in [1/4, 4]).
+  solver_tpe   (2026-12-08) Optuna's TPE sampler tunes the arguments of the measurement-only knapsack (the allocator
+               of B4(c)) with the KL feedback of this loop; the search space and the sampler settings are in
+               edit_code/extra/solver_tpe.py. Needs `optuna` in the environment. A proposal whose config was scored
+               before is told its KL without a GPU and replaced, so a generation scores --per-gen new configs.
+               search.json also records the arguments of every scored config and the sampler's counts.
   evopress     (2026-12-03, B5) EvoPress's multi-step selection on the same level switches: per generation --lam
                children of the incumbent are scored on --coarse-traces random traces of the SELECTION set (one
                served checkpoint each), the --keep best get the full KL evaluation, and the best of those is accepted
@@ -34,7 +39,10 @@ same command replays the same proposals (seeded by --seed and the generation) an
 from evals.jsonl.
 Results: <run>/extra/<name>/search.json (trajectory: per generation the candidates' KL, the accepted one, the
 incumbent KL), best_genXX.json (the incumbent after generation XX, e.g. best_gen05.json = after 41 evaluations) and
-best.json (the final incumbent). A longer search (--gens 25) under the same --name replays generations 1-5 from the
+best.json (the final incumbent). (2026-12-08) evo / tool_random / solver_tpe: --gpu-hours stops the search (no new
+generation once the charged GPU-hours reach it) and best_gpuh.json keeps the incumbent of the last generation that ended
+within it; charged = wall clock x GPU count of generations 1.. (the start is not charged), as for evopress and the
+method runs; wall.json keeps each generation's seconds across resumes. A longer search (--gens 25) under the same --name replays generations 1-5 from the
 cache and keeps best_gen05.json, so the matched-budget result and the evaluations-to-match curve come from one run.
 """
 from __future__ import annotations
@@ -98,7 +106,7 @@ def main(argv=None):
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--gpus", required=True)
     ap.add_argument("--name", required=True)
-    ap.add_argument("--proposer", choices=["evo", "tool_random", "evopress"], required=True)
+    ap.add_argument("--proposer", choices=["evo", "tool_random", "evopress", "solver_tpe"], required=True)
     ap.add_argument("--start", default="uniform", help="uniform (Q_0, the default) | solver_default | <config.json>")
     ap.add_argument("--gens", type=int, default=5)
     ap.add_argument("--per-gen", type=int, default=8)
@@ -114,14 +122,20 @@ def main(argv=None):
     ap.add_argument("--coarse-traces", type=int, default=16, help="evopress: selection-set traces in the coarse stage")
     ap.add_argument("--full-evals", type=int, default=40, help="evopress: full evaluations after the start")
     ap.add_argument("--gpu-hours", type=float, default=None,
-                    help="evopress: stop when the GPU time of all evaluations reaches this (equal-GPU-hour arm)")
+                    help="stop when the charged GPU-hours (wall clock x GPUs, generations 1..) reach this; "
+                         "best_gpuh.json = the incumbent of the last generation within it")
     a = ap.parse_args(argv)
     if a.proposer == "evopress":
         return evopress(a)
 
     from edit_code.allocation import solve_allocation
-    from edit_code.common import write_json
+    from edit_code.common import read_json, write_json
     from rsicore.servers import install_exit_handlers
+    if a.proposer == "solver_tpe":
+        try:
+            import optuna  # noqa: F401
+        except ImportError:
+            raise SystemExit("--proposer solver_tpe needs optuna in this environment (pip install optuna)") from None
     install_exit_handlers()
     rc, cfg = open_run(a.run_dir, a.gpus)
     logf = Path(rc.run_dir) / "extra" / a.name / "log.txt"
@@ -170,11 +184,39 @@ def main(argv=None):
     traj = [{"gen": 0, "candidates": {"g00_start": inc_kl}, "accepted": "g00_start", "incumbent_kl": inc_kl,
              "n_evals": 1}]
     n_evals = 1
+    # (2026-12-08) charged GPU-hours: wall clock x GPUs of generations 1.., kept across resumes (a replayed generation
+    # is not timed again)
+    ngpu = len([x for x in str(a.gpus).split(",") if x.strip()])
+    wall_f = prob.out_dir / "wall.json"
+    wall = {int(k): float(v) for k, v in (read_json(wall_f) or {}).items()}
+
+    def gpu_hours(upto):
+        return sum(v for k, v in wall.items() if 1 <= k <= upto) * ngpu / 3600
+
+    if a.gpu_hours is not None:
+        save_best(prob.out_dir / "best_gpuh.json")
+    tpe = None
+    if a.proposer == "solver_tpe":
+        from edit_code.extra.solver_tpe import SolverTPE
+        tpe = SolverTPE(prob.spec, prob.space, prob.budget_gib, prob.tables,
+                        hfull_rows=read_json(Path(rc.run_dir) / "extra" / "tables" / "hessian_full.json"),
+                        seed=a.seed, per_gen=a.per_gen, gs_factor=(cfg.get("solver") or {}).get("group_size_factor"))
+        tpe.known[inc_art["config_hash"]] = inc_kl
+        log(f"[{a.name}] solver_tpe: unit classes {['+'.join(c) for c in tpe.classes]}, group-size damage from "
+            f"{tpe.gs_sources}, {len(tpe.center)} arguments")
     for g in range(1, a.gens + 1):
+        if a.gpu_hours is not None and gpu_hours(g - 1) >= a.gpu_hours:
+            log(f"[{a.name}] {gpu_hours(g - 1):.2f} GPU-h charged >= {a.gpu_hours}: stopped before generation {g}")
+            break
+        t0 = time.time()
         rng = random.Random(f"{a.seed}:{a.proposer}:{g}")
         seen = {inc_art["config_hash"]}
         items, tries = [], 0
-        while len(items) < a.per_gen and tries < 200 * a.per_gen:
+        props = []
+        if tpe is not None:
+            props = tpe.ask(lambda c: prob.build(c, "probe")["config_hash"])
+            items = [(f"g{g:02d}_c{i:02d}", pr["config"]) for i, pr in enumerate(props)]
+        while tpe is None and len(items) < a.per_gen and tries < 200 * a.per_gen:
             tries += 1
             if a.proposer == "evo":
                 st = bs.mutate(bs.from_config(inc_cfg), rng, rng.randint(1, a.max_moves))
@@ -191,19 +233,34 @@ def main(argv=None):
                 continue
             seen.add(h)
             items.append((f"g{g:02d}_c{len(items):02d}", c))
+        if not items:
+            log(f"[{a.name}] gen {g}: no new config proposed, stopped")
+            break
         res = score(items)
         n_evals += len(res)
+        if tpe is not None:
+            tpe.tell(props, [kl for _, _, kl in res])
         best = min(res, key=lambda r: (r[2] is None, r[2] if r[2] is not None else 0, r[0]))
         acc = best[2] is not None and best[2] < inc_kl
         if acc:
             inc_cfg, inc_art, inc_kl = dict(items)[best[0]], best[1], best[2]
-        traj.append({"gen": g, "candidates": {cid: kl for cid, _, kl in res}, "accepted": best[0] if acc else None,
-                     "incumbent_kl": inc_kl, "n_evals": n_evals})
+        if g not in wall:
+            wall[g] = round(time.time() - t0, 1)
+            write_json(wall_f, {str(k): v for k, v in sorted(wall.items())})
+        row = {"gen": g, "candidates": {cid: kl for cid, _, kl in res}, "accepted": best[0] if acc else None,
+               "incumbent_kl": inc_kl, "n_evals": n_evals, "gpu_hours": round(gpu_hours(g), 3)}
+        if tpe is not None:
+            row["arguments"] = {cid: pr["params"] for (cid, _), pr in zip(items, props)}
+            row["sampler"] = tpe.counts()
+        traj.append(row)
         log(f"[{a.name}] gen {g}: best {best[0]} KL {best[2]} -> incumbent KL {inc_kl}"
-            + (" (new)" if acc else " (kept)"))
+            + (" (new)" if acc else " (kept)") + f"; {gpu_hours(g):.2f} GPU-h")
         write_json(prob.out_dir / "search.json", {"proposer": a.proposer, "start": a.start, "seed": a.seed,
-                                                  "budget_gib": prob.budget_gib, "trajectory": traj})
+                                                  "budget_gib": prob.budget_gib, "n_gpus": ngpu,
+                                                  "gpu_hours_budget": a.gpu_hours, "trajectory": traj})
         save_best(prob.out_dir / f"best_gen{g:02d}.json")
+        if a.gpu_hours is not None and gpu_hours(g) <= a.gpu_hours:
+            save_best(prob.out_dir / "best_gpuh.json")
     save_best(prob.out_dir / "best.json")
     log(f"[{a.name}] done: {n_evals} KL evaluations, final KL {inc_kl}; config {prob.out_dir / 'best.json'}")
 
