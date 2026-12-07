@@ -58,9 +58,23 @@ def block_seed(seed: int, block: int) -> int:
     return int(seed) + SEED_STRIDE * int(block)
 
 
-def sample_seed(seed: int, j: int) -> int:
-    """The seed vLLM uses for sample j (block j // 4, child j % 4); also the BF continuation's seed for that sample."""
-    return block_seed(seed, int(j) // BLOCK_N) + int(j) % BLOCK_N
+def sample_seed(seed: int, j: int, block_n: int = BLOCK_N) -> int:
+    """The seed vLLM uses for sample j (block j // n, child j % n, n = the job's samples per block, default 4); also
+    the BF continuation's seed for that sample."""
+    return block_seed(seed, int(j) // int(block_n)) + int(j) % int(block_n)
+
+
+BLOCK_N_MAX = 16
+
+
+def job_block_n(spec: dict) -> int:
+    """Samples per seed block of a job (spec "block_n"; default BLOCK_N = 4, FW-01's design). rse iter-0
+    (research-plan/iter-0/plan.md §2.1 check 4): 2 samples per problem = one block of n = 2, so exactly two
+    trajectories are generated (BLOCK_N = 4 would generate four and keep them all)."""
+    n = int(spec.get("block_n", BLOCK_N))
+    if not 1 <= n <= BLOCK_N_MAX:
+        raise SystemExit(f"{spec.get('out')}: block_n must be 1..{BLOCK_N_MAX}, got {n}")
+    return n
 
 
 # ---------------------------------------------------------------- grading (project code)
@@ -383,6 +397,8 @@ class Job:
         self.out = Path(spec["out"])
         self.ids = list(spec["ids"])
         self.blocks = [int(b) for b in spec.get("blocks", [0])]
+        self.block_n = job_block_n(spec)
+        self.mock_skill = spec.get("mock_skill")          # mock only: accuracy offset of this model (rse)
         self.cap = int(spec["cap"])
         self.seed = int(spec.get("seed", 42))
         self.dec = dict(DEFAULT_DECODING, **(spec.get("decoding") or {}))
@@ -410,7 +426,7 @@ class Job:
         self.meta = {"model": self.model, "cap": self.cap, "blocks": self.blocks, "seed": self.seed,
                      "seed_stride": SEED_STRIDE, "decoding": self.dec, "orig_caps": self.orig_caps,
                      "bf_caps": self.bf_caps, "n_items": len(self.ids), "dataset": spec.get("dataset"),
-                     "spec": spec.get("label")}
+                     "spec": spec.get("label"), "block_n": self.block_n}
         # what the records in this directory were generated with; a resume must match it exactly (impl-00 #12).
         # Round 2 (codex): the identity carries the weights' fingerprint (model_fingerprint / adapter digest), the
         # items (prompt text and reference: the template version), and the BF protocol
@@ -425,6 +441,8 @@ class Job:
                           # audit-02 #16: the serving runtime (vLLM version, effective launch flags, VLLM_* env)
                           "runtime": spec.get("runtime") or {"mock": True},
                           "split_check": self.split_check, "keep_tokens": self.keep_tokens}
+        if self.block_n != BLOCK_N:          # only then: the locks of existing n = 4 job dirs stay unchanged
+            self.lock_info["block_n"] = self.block_n
         self._check_lock()
         self._manifest(spec)
         self.recs = self._load()
@@ -483,10 +501,10 @@ class Job:
         dropped = 0
         pending = {(i, j) for (i, j, c) in self.bf_todo()}     # BF still to run: these samples need their ids
         for i, r in self.recs.items():
-            bad = {int(s["j"]) // BLOCK_N for s in r.get("samples", [])
+            bad = {int(s["j"]) // self.block_n for s in r.get("samples", [])
                    if (i, int(s["j"])) in pending and (i, int(s["j"])) not in have}
             if bad:
-                r["samples"] = [s for s in r["samples"] if int(s["j"]) // BLOCK_N not in bad]
+                r["samples"] = [s for s in r["samples"] if int(s["j"]) // self.block_n not in bad]
                 dropped += len(bad)
         if dropped:
             print(f"[fw01.gen] {self.out}: {dropped} block(s) without readable token ids are regenerated",
@@ -531,12 +549,12 @@ class Job:
         return recs
 
     def todo(self) -> list[tuple[str, int]]:
-        """(item, block) pairs without exactly the 4 samples j = 4b..4b+3."""
-        out = []
+        """(item, block) pairs without exactly the n samples j = nb..nb+n-1 (n = block_n, default 4)."""
+        out, n = [], self.block_n
         for i in self.ids:
             js = sorted(int(s["j"]) for s in (self.recs.get(i) or {}).get("samples", []))
             out += [(i, b) for b in self.blocks
-                    if [j for j in js if j // BLOCK_N == b] != list(range(BLOCK_N * b, BLOCK_N * b + BLOCK_N))]
+                    if [j for j in js if j // n == b] != list(range(n * b, n * b + n))]
         return out
 
     def bf_todo(self) -> list[tuple[str, int, int]]:
@@ -570,7 +588,7 @@ class Job:
 # ---------------------------------------------------------------- generation
 async def gen_block(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, block: int, timeout: float):
     it = job.items[item_id]
-    body = {"model": job.model, "messages": it["messages"], "n": BLOCK_N, "max_tokens": job.cap,
+    body = {"model": job.model, "messages": it["messages"], "n": job.block_n, "max_tokens": job.cap,
             "temperature": job.dec["temperature"], "top_p": job.dec["top_p"], "top_k": int(job.dec["top_k"]),
             "seed": block_seed(job.seed, block), "return_token_ids": True,
             "chat_template_kwargs": {"enable_thinking": bool(job.dec.get("thinking", True))}}
@@ -586,8 +604,8 @@ async def gen_block(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, bloc
     opener = None if thinking else await tok.open(client, ep, job.tok_model)
     samples, toks = [], []
     chs = sorted(r["choices"], key=lambda c: c.get("index", 0))
-    if [c.get("index") for c in chs] != list(range(BLOCK_N)):
-        raise RuntimeError(f"expected choices 0..{BLOCK_N - 1}, got {[c.get('index') for c in chs]}")
+    if [c.get("index") for c in chs] != list(range(job.block_n)):
+        raise RuntimeError(f"expected choices 0..{job.block_n - 1}, got {[c.get('index') for c in chs]}")
     for k, ch in enumerate(chs):
         msg = ch.get("message") or {}
         ids = ch.get("token_ids")
@@ -599,7 +617,7 @@ async def gen_block(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, bloc
         if fin not in ("stop", "length"):
             raise RuntimeError(f"unexpected finish_reason {fin!r} (aborted request?)")
         te = find_sub(ids, close) if thinking else 0
-        s = {"j": BLOCK_N * block + k, "n_tok": n_tok, "finish": fin, "think_end": te, "correct": None,
+        s = {"j": job.block_n * block + k, "n_tok": n_tok, "finish": fin, "think_end": te, "correct": None,
              "orig": {}, "bf": {}}
         answer = content
         if (not thinking and not content.strip() and reasoning.strip() and find_sub(ids, close) is None
@@ -670,7 +688,7 @@ async def gen_block(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, bloc
             toks.append({"id": item_id, "j": s["j"], "prompt": prompt_ids if k == 0 else None, "completion": ids})
     async with job.lock:
         rec = job.recs.setdefault(item_id, {"id": item_id, "samples": []})
-        rec["samples"] = [x for x in rec["samples"] if int(x["j"]) // BLOCK_N != block] + samples
+        rec["samples"] = [x for x in rec["samples"] if int(x["j"]) // job.block_n != block] + samples
         if prompt_ids is not None:
             rec["n_prompt"] = len(prompt_ids)
         if toks:
@@ -692,7 +710,7 @@ async def bf_one(client, ep: Endpoint, job: Job, tok: Tok, item_id: str, j: int,
     cut = completion[:min(len(completion), trig)]     # a triggered sample has no </think> in its first trig tokens
     body = {"model": job.model, "prompt": list(prompt_ids) + list(cut) + list(inject), "max_tokens": LD.BF_ROOM,
             "temperature": job.dec["temperature"], "top_p": job.dec["top_p"], "top_k": int(job.dec["top_k"]),
-            "seed": sample_seed(job.seed, j) + 500000}
+            "seed": sample_seed(job.seed, j, job.block_n) + 500000}
     async with ep.sem:
         r = await post(client, ep.url + "/completions", body, timeout=timeout)
     ch = r["choices"][0]
@@ -826,12 +844,15 @@ def mock_jobs(jobs: list[Job]) -> list:
             hi = int(hashlib.sha256(f"item|{i}".encode()).hexdigest()[:8], 16)
             p_item = 0.25 + 0.7 * ((hi % 1000) / 1000)              # item difficulty shared by models
             skill = (h % 200 - 100) / 2000.0                        # ±5 points by model
+            if job.mock_skill is not None:                          # rse mock: the candidate's own mock quality
+                skill = float(job.mock_skill)
             scale = 6000 + (hi % 9000)
             samples = []
-            for k in range(BLOCK_N):
+            nb = job.block_n
+            for k in range(nb):
                 # one random stream per sample seed (as vLLM: the same seed gives the same trajectory at any cap,
                 # the cap only cuts it); distinct blocks / seeds never share a stream
-                rng = random.Random(h * 1000 + 7919 * sample_seed(job.seed, BLOCK_N * b + k))
+                rng = random.Random(h * 1000 + 7919 * sample_seed(job.seed, nb * b + k, nb))
                 loop = rng.random() < 0.01
                 n = int(rng.lognormvariate(0, 0.6) * scale)
                 fin = (not loop) and n <= job.cap
@@ -843,7 +864,7 @@ def mock_jobs(jobs: list[Job]) -> list:
                     te = 0                     # thinking off: the whole completion is the answer (as gen_block)
                 u_corr, u_orig, u_bf = rng.random(), rng.random(), rng.random()   # drawn whatever the cap
                 corr = int(u_corr < min(max(p_item + skill, 0), 1)) if fin else None
-                s = {"j": BLOCK_N * b + k, "n_tok": n_tok, "finish": "stop" if fin else "length",
+                s = {"j": nb * b + k, "n_tok": n_tok, "finish": "stop" if fin else "length",
                      "think_end": te, "correct": corr, "orig": {}, "bf": {}}
                 if fin:
                     s["empty"] = False
@@ -863,7 +884,7 @@ def mock_jobs(jobs: list[Job]) -> list:
                         s["bf"][str(c)] = int(u_bf < 0.3)
                 samples.append(s)
             rec = job.recs.setdefault(i, {"id": i, "samples": []})
-            rec["samples"] = [x for x in rec["samples"] if int(x["j"]) // BLOCK_N != b] + samples
+            rec["samples"] = [x for x in rec["samples"] if int(x["j"]) // nb != b] + samples
         job.compact()
         job.meta.update(mock=True, code=code_hash(), incomplete=0, bf_missing=0, gen_seconds=0.0, bf_seconds=0.0,
                         blocks_generated=len(job.ids) * len(job.blocks), blocks_failed=0)

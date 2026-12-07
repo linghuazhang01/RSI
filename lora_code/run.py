@@ -599,6 +599,10 @@ class Run:
         if self.rc.mock and not (read_json(self.registry, {}) or {}).get(self.served(0)):
             self.set_quality(self.served(0), float(self.mcfg.get("base_quality", 0.6)))
         key = "baseline/gate"
+        from lora_code.rse_bridge import hooks as _rse_hooks   # iter-0 (rse): reuse M_0's S answers of an earlier launch
+        _RH = _rse_hooks(self.cfg)
+        if _RH is not None:
+            _RH.adopt_baseline(self)
         if not self.st.done(key):
             gate = self.gate_level()
             self.servers.get("main", self.model_path(0), self.served(0))
@@ -951,6 +955,14 @@ class Run:
                                      screen_tools_enabled, search_settings, tensor_compute_enabled)
         rc, cfg = self.rc, self.cfg
         ev, ws = ctx_objects()
+        from lora_code.rse_bridge import hooks as _rse_hooks
+        RH = _rse_hooks(cfg)
+        rse_on = RH is not None
+        rse_guard = None
+        if rse_on:                  # iter-0: the access guard on every id-taking workspace tool (rse/guard.py)
+            from rse.guard import install_workspace_guard
+            rse_guard = RH.guard_for(cfg)
+            install_workspace_guard(ws, rse_guard)
         if tools_on_replicas(cfg) and not ws.devs:
             # (2026-11-22) only for the search: editor session k runs its tools on replica k mod n's GPU (an HF copy
             # of the current model and a weight store there), in the order of the editor endpoints; the copies load
@@ -1011,12 +1023,19 @@ class Run:
         # search_history (2026-11-21): every candidate of the earlier generations' searches, besides this step's
         past = {k: self.gdir(k) for k in range(g) if (self.gdir(k) / "candidates.jsonl").exists()}
         tools = editor_chat_tools(ws, cfg, past=past)
+        rse_assign, rse_tools, rse_seeds, rse_reps = {}, {}, {}, {}
+        if rse_on:                  # iter-0: thread -> arm (balanced per replica), per-arm chat tools behind the guard
+            rse_assign = RH.assign_arms(cfg, ss["threads"], len(ev.endpoints))
+            rse_tools = {a: RH.chat_tools_for(ws, cfg, a, rse_guard, tools) for a in RH.arms(cfg)}
         ekw = editor_kwargs(cfg, server_args=main_server_args(cfg))
 
         def policy_for(th):
             if not rc.mock:
                 return None
             name = editor(th) if swap else editor
+            if rse_on:
+                return editor_mock_policy(RH.mock_policy(mock_policy(rc.seed, g, self.mode, skill=self.quality(name) or 0.7,
+                                                                     thread=th, **mock_kw), th, rse_assign[th]), cfg)
             return editor_mock_policy(mock_policy(rc.seed, g, self.mode, skill=self.quality(name) or 0.7, thread=th,
                                                   editor=name if swap else None, **mock_kw), cfg)
 
@@ -1046,9 +1065,17 @@ class Run:
                                              mem_gb=int(sb.get("mem_gb", 16)),
                                              workdir=gd / "drycheck" / ctx["cid"],
                                              require_nonempty=os.environ.get("RSI_API_CONTRACT_V3") == "1")
-            made[th] = Editor(ev.endpoints[k], name, system_prompt=sysmsg, seed=rc.seed + 1000 * g + th,
-                              transcript=gd / "editor" / f"thread_{th}.jsonl", mock_policy=policy, tools=tools,
-                              program_validator=validator,
+            th_sys, th_seed, th_tools, rse_kw = sysmsg, rc.seed + 1000 * g + th, tools, {}
+            if rse_on:              # iter-0: the arm's system prompt / tools, independent seed, note check
+                from rse.note import check_program as _note_check
+                arm = rse_assign[th]
+                th_sys, th_seed, th_tools = RH.system_for(sysmsg, cfg, arm), RH.editor_seed(cfg, rc.seed, th), rse_tools[arm]
+                rse_kw = {"submission_validator": lambda code, ctx: _note_check(code)}
+                rse_seeds[th], rse_reps[th] = th_seed, k
+                RH.write_session(gd, cfg, rse_assign, rse_seeds, rse_reps)
+            made[th] = Editor(ev.endpoints[k], name, system_prompt=th_sys, seed=th_seed,
+                              transcript=gd / "editor" / f"thread_{th}.jsonl", mock_policy=policy, tools=th_tools,
+                              program_validator=validator, **rse_kw,
                               **({**ekw, "max_runtime_repairs": 4} if os.environ.get("RSI_API_CONTRACT_V3") == "1" else ekw), **diag_kw)
             return made[th]
         made: dict = {}
@@ -1064,6 +1091,9 @@ class Run:
                                          mem_gb=int(sb.get("mem_gb", 16)), workdir=gd / "work" / cid)
                 attempts[cid] = k + 1
                 if failure_class(err, art)[0] != "infra" or k == INFRA_RETRIES:
+                    if rse_on:      # iter-0: a submission without a valid construction note is rejected; note frozen
+                        th = int(str(cid).split("_t", 1)[1].split("_", 1)[0])
+                        return RH.after_build(gd, cid, th, rse_assign.get(th, "none"), program, art, err)
                     return art, err
                 print(f"[lora_code] {cid}: infrastructure failure, build attempt {k + 2}/{1 + INFRA_RETRIES}: "
                       f"{str(err).splitlines()[0][:200]}", flush=True)
@@ -1130,6 +1160,9 @@ class Run:
             session.setdefault("requeued", []).append({"ts": time.strftime("%F %T"), "cids": requeued})
             self.write_fw01_session(gd, session)
         from lora_code.fw01_hooks import sessions_only as _fw01_sessions_only
+        if rse_on:                  # iter-0 (plan §2.1 check 2): tools called with held-out ids must refuse
+            RH.write_session(gd, cfg, rse_assign, rse_seeds, rse_reps)
+            RH.guard_selfcheck(ws, {a: t for a, t in rse_tools.items()}, rse_guard, gd, cfg)
         ranked = inner_search(rc, g, editor_factory=editor_factory, render_context=ctx, build_fn=build, screen_fn=screen,
                               threads=ss["threads"], steps=ss["steps"], max_candidates=ss["max_candidates"],
                               parallel=parallel, phases=phases, isolate=_fw01_sessions_only(cfg))
@@ -1520,6 +1553,10 @@ def main(argv=None):
     lrank = server_lora_rank(cfg)                                                # fail fast: adapter rank <= 512
     from lora_code.fw01_hooks import fw01_config_checks, rp_config_checks, rp_on
     bad = fw01_config_checks(cfg) + (rp_config_checks(cfg) if rp_on(cfg) and not rc.mock else [])
+    from lora_code.rse_bridge import hooks as _rse_hooks
+    _RH = _rse_hooks(cfg)
+    if _RH is not None:
+        bad += _RH.config_checks(cfg)
     if (cfg.get("eval") or {}).get("limit") and not rc.mock:                      # audit-01 #11: mock runs only
         bad.append(f"eval.limit {cfg['eval']['limit']} truncates the fixed set / FW-01 screen: mock runs only")
     if bad:                                                                        # FW-01 settings (fail fast)

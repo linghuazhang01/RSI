@@ -1,0 +1,26 @@
+# iter-0 editor sessions (research-plan/iter-0/plan.md §2.1-2.3): Paper B sessions-only launch with the RP interface
+# (FW-01's reconstruction of SELFWRITE's submitted interface: 30 tool rounds, no train_loss / compare, a tool-free
+# diagnosis turn), the screen = S (500 items, the only set the editor sees), nothing gated; candidates are scored
+# offline (rse/score.py). The scripts set rse.stage / rse.arms / search.threads per stage.
+tools:
+  train_loss: false
+  compare: false
+  candidate: false
+editor:
+  history_tool: false        # the main arms get their history tools from rse.hooks.chat_tools_for (per arm)
+fw01:
+  interface: rp
+  sessions_only: true
+  screen_ids_file: rse/data/roles/S.json
+rse:
+  stage: history
+  arms: [none]
+  manifest: rse/data/sets_v1.json
+search:
+  threads: 8
+  steps: 1
+  max_candidates: 8
+mock_overrides:
+  search:
+    threads: 8
+    max_candidates: 8

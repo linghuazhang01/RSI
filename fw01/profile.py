@@ -35,7 +35,18 @@ MODELS = {
     "qwen3-4b": {"num_layers": 36, "ctx": 40960, "hybrid": False, "weights_gb": 8,
                  "caps": {"tight": 4096, "mid": 8192, "wide": 16384, "verify": 32768},
                  "max_model_len": 40960},
+    # iter-0 of research-plan (rse/; user 2026-12-07: Qwen3.5-9B, there is no official Qwen3.8-9B). From the Hub
+    # config.json at c202236: 32 layers, max_position_embeddings 262144, linear + full attention (interval 4).
+    # Readouts at 16k and 64k from one 64k trajectory.
+    "qwen3.5-9b": {"num_layers": 32, "ctx": 262144, "hybrid": True, "weights_gb": 18,
+                   "caps": {"tight": 16384, "mid": 32768, "wide": 65536, "verify": 65536},
+                   "max_model_len": None},
 }
+# Serving context of Qwen3.5-9B: 131,072 (user 2026-12-07), the same as the 27B replicas, so the editor's 30-round
+# session compacts its history no earlier than on 27B; it holds a 65,536-token answer plus the prompt and is under
+# the model's 262,144. rse/smoke.py check "context" re-checks it against the downloaded checkpoint.
+QWEN35_9B_MAX_MODEL_LEN = 131072
+MODELS["qwen3.5-9b"]["max_model_len"] = QWEN35_9B_MAX_MODEL_LEN
 DEFAULT_MODEL = "qwen3.8-27b"
 # candidate caps the S0 calibration chooses from (02-lite §2), small models only
 TIGHT_CHOICES = (2048, 4096, 6144, 8192)
@@ -107,6 +118,9 @@ def session_sets() -> list[str]:
 def layer_map(layer_27b: int) -> int:
     """The 27B script grid's layer (0..63) at the same relative depth of this model."""
     n = MODELS[model_key()]["num_layers"]
+    if n is None:
+        raise SystemExit(f"fw01.profile: num_layers of {model_key()} is not confirmed yet (read it from config.json "
+                         "in the smoke step and set it in MODELS)")
     return int(round(int(layer_27b) * (n - 1) / 63))
 
 

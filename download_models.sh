@@ -60,6 +60,10 @@ MODELS = [
      55586099687, "Qwen3_5ForConditionalGeneration", "Paper A backup (dense 27B, BF16)"),
     ("gemma-4-31b", "google/gemma-4-31B-it", "842da3794eaa0b77d5f08bae87a17459d91ff475", "apache-2.0", False,
      62578684366, "Gemma4ForConditionalGeneration", "cross-family check (instruction-tuned 31B, BF16)"),
+    # iter-0 of research-plan (rse/; user 2026-12-07: Qwen3.5-9B + Qwen3.8-27B -- there is no official Qwen3.8-9B).
+    # Metadata from the Hub API and config.json, 2026-12-07: 32 layers, max_position_embeddings 262144.
+    ("qwen3.5-9b", "Qwen/Qwen3.5-9B", "c202236235762e1c871ad0ccb60c8ee5ba337b9a", "apache-2.0", False,
+     19329392091, "Qwen3_5ForConditionalGeneration", "rse iter-0 small model (9B, BF16)"),
     # Base (pre-trained) Gemma 4 31B, if the cross-family check needs it:
     # ("gemma-4-31b-base", "google/gemma-4-31B", "5bbc2fb1c1b2c611d06e3d9f23c170ba21659d89", ...),
 ]
@@ -108,6 +112,10 @@ if names == ["all"]:
 bad = [n for n in names if n not in BY_NAME]
 if bad:
     sys.exit(f"ERROR: unknown model(s): {', '.join(bad)}; known: {', '.join(BY_NAME)} (or `all`)")
+unpinned = [n for n in names if BY_NAME[n][2].startswith("TODO")]
+if unpinned:
+    sys.exit(f"ERROR: {', '.join(unpinned)}: placeholder entry without a pinned revision; pin the HF commit (and size, "
+             "license, architecture) in download_models.sh first")
 
 try:
     from huggingface_hub import HfApi

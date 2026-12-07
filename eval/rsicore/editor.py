@@ -111,6 +111,8 @@ STOP_TEXT = {"length": "final reply cut at max_tokens while thinking", "no_code"
 CHECK_NUDGE = ("Your program cannot run as written: {problem}. Reply with a short plan and the COMPLETE program in "
                "exactly one ```python block: def main(api) with every helper and import it uses (variables and "
                "functions defined in run_python do not carry over into the program).")
+# (rse iter-0) the repair turn after a final program whose submission check (Editor.submission_validator) failed
+SUBMISSION_NUDGE = "Your submission was not accepted: {problem}."
 # globals the sandbox child gives every program besides the builtins (rsicore._sandbox_child.main)
 PROGRAM_GLOBALS = frozenset({"BudgetExceeded", "ToolError", "__file__", "__name__"})
 
@@ -398,12 +400,19 @@ class Editor:
                  keep_tool_rounds: int = 8, keep_reasoning_rounds: int = 2, reasoning_passback: str = "think_tag",
                  history_keep: int | None = None, clock=None, diagnosis_first: str | None = None,
                  diagnosis_done: str | None = None, infra_retries: int = 2,
-                 program_validator=None, max_runtime_repairs: int = 2):
+                 program_validator=None, max_runtime_repairs: int = 2,
+                 submission_validator=None, max_submission_repairs: int = 2):
         # infra_retries (audit-01 #15): live re-runs of a proposal whose EditorReplyError is an infrastructure failure
         # (INFRA_MARK: the final turn timed out), same user message and seed
         self.infra_retries = max(0, int(infra_retries or 0))
         self.program_validator = program_validator
         self.max_runtime_repairs = max(0, int(max_runtime_repairs))
+        # submission_validator (rse iter-0, 2026-12-07): validator(code, ctx) -> None | problem text, run on a final
+        # program that passed check_program (before program_validator). A problem gets a repair turn (at most
+        # max_submission_repairs per proposal, also on the forced final turn) with SUBMISSION_NUDGE; after that the
+        # program is returned as is and the caller decides (rse rejects a submission without a valid note).
+        self.submission_validator = submission_validator
+        self.max_submission_repairs = max(0, int(max_submission_repairs))
         # diagnosis_first (2026-12-05, FW-01 RP interface): the first request of every proposal goes out without
         # tools (tool_choice none) with this text appended to the user message; its reply stays in the proposal's
         # context, followed by diagnosis_done, and the tool loop starts after it. Not a tool round.
@@ -797,6 +806,7 @@ class Editor:
         good_fallback, repaired = "", False
         runtime_repairs, final_runtime_repaired = 0, False
         validated_code = None
+        submission_repairs = 0
 
         if self.diagnosis_first:
             dbase = base[:-1] + [dict(base[-1], content=str(base[-1]["content"]) + "\n\n" + self.diagnosis_first)]
@@ -1008,6 +1018,24 @@ class Editor:
                 emit({"p": p, "role": "event", "kind": "check", "detail": {"problem": problem, "final": final}})
                 emit({"p": p, "role": "user", "content": text, "nudge": True})
                 continue
+            if (code and not problem and self.submission_validator is not None
+                    and submission_repairs < self.max_submission_repairs):
+                sub_problem = self.submission_validator(code, ctx or {})
+                if sub_problem:
+                    submission_repairs += 1
+                    st["submission_repairs"] = submission_repairs
+                    text = SUBMISSION_NUDGE.format(problem=sub_problem) + (
+                        " Tools are closed. Reply directly with the complete ```python``` block." if final else
+                        " Reply with the complete ```python``` block (you may still call tools first).")
+                    loop += [{"t": "nasst", "content": r.content},
+                             {"t": "nuser", "content": text, "notice": ""}]
+                    emit({"p": p, "r": st["rounds"], "role": "assistant", "content": r.content,
+                          "reasoning": r.reasoning, "usage": r.usage, "finish_reason": r.finish,
+                          "nudge": "submission"})
+                    emit({"p": p, "role": "event", "kind": "submission_check",
+                          "detail": {"problem": sub_problem, "final": final, "attempt": submission_repairs}})
+                    emit({"p": p, "role": "user", "content": text, "nudge": True})
+                    continue
             if (code and not problem and self.program_validator is not None
                     and (runtime_repairs < self.max_runtime_repairs or os.environ.get("RSI_API_CONTRACT_V3") == "1")
                     and (not (final and final_runtime_repaired) or os.environ.get("RSI_API_CONTRACT_V3") == "1")

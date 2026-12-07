@@ -47,7 +47,10 @@ TUPLES_27B = {
     "P1": ((47, 51, 55), 0.3), "P2": ((47, 51, 55), 0.5), "P3": ((47, 51, 55), 1.0), "P4": ((47, 51, 55), 2.0),
     "P5": ((55, 59, 63), 0.3), "P6": ((55, 59, 63), 0.5), "P7": ((55, 59, 63), 1.0), "P8": ((55, 59, 63), 2.0),
 }
-TUPLES = {k: (tuple(_P.layer_map(x) for x in ls), a) for k, (ls, a) in TUPLES_27B.items()}
+# a profile whose layer count is not confirmed yet (none today) has no script grid: the rse
+# iter-0 code imports this module only for random_like / zero_like / per_module_norms
+TUPLES = ({k: (tuple(_P.layer_map(x) for x in ls), a) for k, (ls, a) in TUPLES_27B.items()}
+          if _P.MODELS[_P.model_key()]["num_layers"] is not None else {})
 ROTATION = {1: ("P1", "P2", "P3", "P4"), 2: ("P5", "P6", "P7", "P8"), 3: ("P1", "P2", "P5", "P6"),
             4: ("P3", "P4", "P7", "P8"), 5: ("P1", "P3", "P5", "P7"), 6: ("P2", "P4", "P6", "P8")}
 N_PER_GROUP = 64
