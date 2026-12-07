@@ -449,6 +449,10 @@ class TestRealPrepPathOnCPU(unittest.TestCase):
             # build -> artifact -> fake-quant checkpoint -> transformers reload
             art = prob.build(sol, "t0")
             self.assertLessEqual(art["bytes_gib"], budget + 1e-9)
+            # (2026-12-07) the display value is rounded down, the exact size is kept beside it
+            self.assertLessEqual(art["bytes_gib"], art["gib_exact"])
+            self.assertLess(art["gib_exact"] - art["bytes_gib"], 1e-6)
+            self.assertAlmostEqual(art["total_bytes"] / 2 ** 30, art["gib_exact"], places=9)
             with self.assertRaises(ValueError):
                 prob.build({"default": {"bits": 16, "group_size": 128, "quantizer": "rtn"}}, "t1")  # over budget
             ck = prob.materialize(art)

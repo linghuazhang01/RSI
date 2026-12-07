@@ -115,6 +115,13 @@ def _humming_ok() -> None:
         _HUMMING["ok"] = True
 
 
+def size_gib(art: dict) -> float:
+    """Exact size of a built candidate in GiB for budget comparisons (2026-12-07): gib_exact when the artifact has
+    it, else bytes_gib (artifacts built before that date, and hand-made ones, only carry the display value)."""
+    v = art.get("gib_exact")
+    return float(v if v is not None else art.get("bytes_gib", 0))
+
+
 class HerrDeadline(RuntimeError):
     """(2026-11-26) An exploration group_error ran out of its run_python call's time (tools.py turns it into a
     ToolError that says how many settings were computed and cached)."""
@@ -622,7 +629,13 @@ class QuantProblem:
                              + ", ".join(f"{g}={v:.2f}" for g, v in b["by_group_gib"].items()) + ")")
         h = config_hash(norm)
         write_json(self.out_dir / "configs" / f"{h}.json", norm)
-        art = {"config_hash": h, "config": schema.compress(norm, self.spec), "bytes_gib": round(b["gib"], 4),
+        # (2026-12-07) bytes_gib is what the editor and the archive see: rounded DOWN to 6 decimals, so a config
+        # that fits never reads as larger than the budget (round(.., 4) showed uniform W4 as 17.3815 against a
+        # budget of 17.3814778, and the gate, comparing that rounded value, refused configs within ~30 KB of the
+        # budget). gib_exact / total_bytes are the exact size; every budget comparison uses size_gib(art).
+        art = {"config_hash": h, "config": schema.compress(norm, self.spec),
+               "bytes_gib": math.floor(b["gib"] * 1e6) / 1e6, "gib_exact": b["gib"],
+               "total_bytes": int(b["total_bytes"]),
                "budget_gib": self.budget_gib, "linear_avg_bits": round(b["linear_avg_bits"], 3), "tag": self.tag}
         if self.mock:
             st = self.mock_state(norm)
@@ -901,7 +914,7 @@ class QuantProblem:
         (acceptance picks the lowest KL at the end of the round, run.Runner.accept_lowest_kl), quantiles, size."""
         fb = r.get("feedback") or {}
         kl, ref = r.get("kl"), self.incumbent_kl
-        ok = kl is not None and art.get("bytes_gib", 0) <= self.budget_gib + 1e-9
+        ok = kl is not None and size_gib(art) <= self.budget_gib + 1e-9
         why = (f"KL {kl:.6f} (incumbent {ref if ref is None else round(ref, 6)})" if kl is not None
                else "no KL (nothing scored)")
         return {"passed": ok, "reason": why, "metric": "kl", "kl": kl, "reference_kl": ref,

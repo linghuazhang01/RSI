@@ -717,6 +717,28 @@ def test_forced_final_turn_gets_one_nudge(tmp_path, fake):
     assert srv.requests[-1]["messages"][-1]["content"] == editor.NUDGE["length"]
 
 
+def test_no_program_after_two_nudges_goes_to_the_final_turn(tmp_path, fake):
+    # (2026-12-07) an un-forced answer cut at turn_max_tokens three times: the forced final turn with max_tokens
+    cut = {"content": "", "finish": "length"}
+    srv = fake([cut, cut, cut, {"content": ANSWER}])
+    ed = mk(tmp_path, srv, FakeTools(), turn_max_tokens=100, max_tokens=300)
+    assert ed.propose("m") == CODE
+    assert ed.last_stats["stop"] == "forced:no_program" and ed.last_stats["nudges"] == 2
+    assert [r["tool_choice"] for r in srv.requests] == ["auto", "auto", "auto", "none"]
+    assert [r["max_tokens"] for r in srv.requests] == [100, 100, 100, 300]
+    assert editor.FORCED_MARK in srv.requests[-1]["messages"][-1]["content"]
+    # still nothing on the final turn (one more nudge there): an empty program, stop "length"
+    srv = fake(default=cut)
+    ed = mk(tmp_path, srv, FakeTools(), name="e.jsonl", turn_max_tokens=100, max_tokens=300)
+    assert ed.propose("m") == "" and ed.last_stats["stop"] == "length" and ed.last_stats["nudges"] == 3
+    assert [r["tool_choice"] for r in srv.requests] == ["auto", "auto", "auto", "none", "none"]
+    # a text reply without a program and without any earlier block also gets the final turn
+    srv = fake([{"content": "I am done thinking."}, {"content": ANSWER}])
+    ed = mk(tmp_path, srv, FakeTools(), name="t2.jsonl")
+    assert ed.propose("m") == CODE and ed.last_stats["stop"] == "forced:no_program"
+    assert editor.NUDGE["no_code"] in srv.requests[-1]["messages"][-1]["content"]
+
+
 def test_tool_rounds_zero_keeps_full_history(tmp_path):
     seen = []
 

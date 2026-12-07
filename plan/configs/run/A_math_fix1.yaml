@@ -1,0 +1,18 @@
+# Paper A, corrected version "fix1" (2026-12-07). Appended LAST to a run's configs by the run scripts when VER=fix1
+# (edit_code/extra/_common.sh); the run tag gets the suffix _fix1, so the registered runs N1-N3 (same scripts without
+# VER) are neither resumed nor overwritten. What fix1 is, next to the code of the same date:
+#   code   the budget gate compares the exact size (edit_code/problem.py size_gib); the size shown to the editor is
+#          rounded down, so a config that fits never reads as over the budget. Before, configs within ~30 KB of the
+#          budget (uniform W4 itself) were refused unscored and the archive told later sessions they were too large.
+#   code   a session with no program after two reminders gets the forced final turn (eval/rsicore/editor.py,
+#          forced_by "no_program") instead of ending empty.
+#   here   every turn may use 32768 output tokens (thinking + calls / program); the registered runs had 16384 on the
+#          tool turns and 32768 on the forced final turn only (user decision 2026-12-07).
+#   here   at most 8 editor sessions at the same time: no change for the 8-session runs; the no-archive run
+#          (40 sessions) becomes five batches of 8 instead of 40 at once (15 of 40 timed out).
+# Not changed: prompts (edit_code/prompts.py, hash-checked), sessions and generations, KL set, acceptance rule,
+# action space, baselines (none of them passed through the rounding gate).
+editor:
+  turn_max_tokens: 32768
+search:
+  propose_parallel: 8

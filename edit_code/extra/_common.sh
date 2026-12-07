@@ -41,7 +41,15 @@ RID_PREFIX="A_math_s42_single_simple"
 N_CFG=(plan/configs/run/A_math_kl_8x1_g5_neutral.yaml plan/configs/run/A_math_kl_8x1_g5_neutral_s2.yaml
        plan/configs/run/A_math_kl_8x1_g5_neutral_s3.yaml)
 N_TAG=(kl_8x1_g5_neutral kl_8x1_g5_neutral_s2 kl_8x1_g5_neutral_s3)
-method_run() { echo "$RUNS/${RID_PREFIX}_${N_TAG[$(($1 - 1))]}"; }   # method run k (1..3) directory
+# (2026-12-07) VER=fix1: the corrected version (plan/configs/run/A_math_fix1.yaml). Its config is appended last and
+# every run tag gets the suffix _fix1, so the registered runs (VER unset) are neither resumed nor overwritten.
+VER="${VER:-}"
+VER_SUF=""; VER_CFG=()
+if [ -n "$VER" ]; then
+  VER_SUF="_$VER"; VER_CFG=("plan/configs/run/A_math_$VER.yaml")
+  [ -f "${VER_CFG[0]}" ] || { echo "VER=$VER: ${VER_CFG[0]} not found" >&2; exit 1; }
+fi
+method_run() { echo "$RUNS/${RID_PREFIX}_${N_TAG[$(($1 - 1))]}${VER_SUF}"; }   # method run k (1..3) directory
 
 need_report_sets() {
   local d="${1:-$R}"

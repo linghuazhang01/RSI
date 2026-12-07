@@ -232,9 +232,34 @@ def test_kl_candidate_budget_and_identical(tmp_path, monkeypatch):
     g = RUN.kl_candidate(prob, {"config_hash": "hinc", "bytes_gib": 1.0}, "g02_t0_s00", log)
     assert not g["passed"] and g["gain"] == 0.0 and g["kl"] == g["reference_kl"] == 0.02
     g = RUN.kl_candidate(prob, {"config_hash": "big", "bytes_gib": 11.0}, "g02_t1_s00", log)
-    assert not g["passed"] and "> budget" in g["reason"]
+    assert not g["passed"] and "over the budget" in g["reason"]
     subs = json.loads((tmp_path / "gate.json").read_text())["submissions"]
     assert [s["cid"] for s in subs] == ["g02_t0_s00", "g02_t1_s00"] and not any(s["passed"] for s in subs)
+
+
+def test_budget_gate_uses_the_exact_size(tmp_path, monkeypatch):
+    """(2026-12-07) The W4 case: a config of exactly the budget (17.381477802991867 GiB) was shown as 17.3815 and
+    refused by the gate, which compared that rounded value. The gate compares gib_exact; bytes_gib is display."""
+    from edit_code import run as RUN
+    from edit_code.problem import size_gib
+    prob = _problem(tmp_path)
+    budget = 17.381477802991867
+    prob.budget_gib = budget
+    prob.incumbent = {"config_hash": "hinc", "kl": 0.02}
+    seen = []
+    monkeypatch.setattr(prob, "evaluate", lambda art, cid: seen.append(cid) or {"kl": 0.01, "feedback": {}})
+    log = RUN.GateLog(tmp_path / "gate.json")
+    fits = {"config_hash": "q0", "bytes_gib": 17.381477, "gib_exact": budget}             # exactly the budget
+    assert RUN.kl_candidate(prob, fits, "g02_t0_s00", log)["passed"] and seen == ["g02_t0_s00"]
+    near = {"config_hash": "n", "bytes_gib": 17.381468, "gib_exact": budget - 10240 / 2 ** 30}   # 10 KiB below
+    assert RUN.kl_candidate(prob, near, "g02_t1_s00", log)["passed"]
+    over = {"config_hash": "o", "bytes_gib": 17.381477, "gib_exact": budget + 64 / 2 ** 30}      # 64 bytes over
+    g = RUN.kl_candidate(prob, over, "g02_t2_s00", log)
+    assert not g["passed"] and "64 bytes over the budget" in g["reason"] and len(seen) == 2
+    assert not prob.kl_stats(over, {"kl": 0.01})["passed"] and prob.kl_stats(fits, {"kl": 0.01})["passed"]
+    # an artifact without gib_exact (built before 2026-12-07) is compared by its display value, as before
+    assert size_gib({"bytes_gib": 17.3815}) == 17.3815 and size_gib(fits) == budget
+    assert not RUN.kl_candidate(prob, {"config_hash": "old", "bytes_gib": 17.3815}, "g02_t3_s00", log)["passed"]
 
 
 def _cand(cid, h, kl, error=None):

@@ -109,7 +109,8 @@ def ranked(cands) -> list[Candidate]:
 
 def inner_search(rc, gen: int, *, editor_factory, render_context, build_fn, screen_fn,
                  threads: int, steps: int, max_candidates: int | None = None,
-                 out_dir: Path | None = None, parallel: int = 1, phases=None) -> list[Candidate]:
+                 out_dir: Path | None = None, parallel: int = 1, phases=None,
+                 propose_parallel: int | None = None) -> list[Candidate]:
     """parallel=1: one thread after another (a thread sees the candidates of the threads before it in the
     same step). parallel=N>1: within a step, up to N threads propose, build and screen at the same time
     (they all see the history up to the end of the previous step; the paper's build/screen functions must
@@ -121,6 +122,9 @@ def inner_search(rc, gen: int, *, editor_factory, render_context, build_fn, scre
     builds / screens run at once) and all builds + screens. The search ends in the eval phase (eval_phase() is
     called once more at the end; the caller wakes or stops the editor).
     max_candidates: at most this many candidates (None = threads x steps).
+    propose_parallel (2026-12-07, phases only): at most this many threads propose at the same time (None = all of
+    the step at once, as before). The threads of a step see the same history either way, so this changes only the
+    load on the editor server (40 sessions at once timed out; 8 at a time is what a 5 x 8 run does).
     Returns ranked(all candidates)."""
     gd = _out(rc, gen, out_dir)
     (gd / "programs").mkdir(exist_ok=True)
@@ -194,7 +198,8 @@ def inner_search(rc, gen: int, *, editor_factory, render_context, build_fn, scre
         if phases is not None and parallel > 1 and batch:
             history = list(cands.values())
             phases.editor_phase()
-            with ThreadPoolExecutor(max_workers=len(batch)) as ex:      # all proposals at once (one editor server)
+            n_prop = len(batch) if not propose_parallel else max(1, min(len(batch), int(propose_parallel)))
+            with ThreadPoolExecutor(max_workers=n_prop) as ex:          # all proposals at once (one editor server)
                 props = list(ex.map(lambda tc: propose(tc[0], tc[1], history), batch))
             n_eval = max(1, int(phases.eval_phase() or parallel))
             with ThreadPoolExecutor(max_workers=min(n_eval, len(batch))) as ex:

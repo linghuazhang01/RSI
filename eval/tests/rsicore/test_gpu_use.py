@@ -132,6 +132,40 @@ class TwoPhaseSearchTest(unittest.TestCase):
                                     phases=Phases(), out_dir=rc.run_dir)
         self.assertEqual(([c.cid for c in again], events), ([c.cid for c in ranked], [("eval",)]))
 
+    def test_propose_parallel_caps_concurrent_sessions(self):
+        # (2026-12-07) 10 threads, at most 4 proposing at once; None = all at once (as before)
+        def peak(pp):
+            rc = SimpleNamespace(run_dir=Path(tempfile.mkdtemp()))
+            lock, live, top = threading.Lock(), [0], [0]
+
+            class Ed:
+                def __init__(self, th):
+                    self.th = th
+
+                def propose(self, msg):
+                    with lock:
+                        live[0] += 1
+                        top[0] = max(top[0], live[0])
+                    time.sleep(0.05)
+                    with lock:
+                        live[0] -= 1
+                    return f"prog {self.th}"
+
+            class Phases:
+                def editor_phase(self):
+                    pass
+
+                def eval_phase(self):
+                    return 2
+            out = search.inner_search(rc, 1, editor_factory=Ed, render_context=lambda h, th: "",
+                                      build_fn=lambda program, cid: ({"cid": cid}, None),
+                                      screen_fn=lambda art, cid: (0.0, {}), threads=10, steps=1, parallel=2,
+                                      phases=Phases(), out_dir=rc.run_dir, propose_parallel=pp)
+            self.assertEqual(len(out), 10)
+            return top[0]
+        self.assertLessEqual(peak(4), 4)
+        self.assertGreater(peak(None), 4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

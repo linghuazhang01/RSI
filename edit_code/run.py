@@ -55,7 +55,8 @@ from edit_code.common import (candidate_args, candidate_groups, deep_merge, erro
                               free_cuda, gpu_layout, kl_eval_cfg,
                               load_processed, program_note, read_json, read_jsonl, record_text, search_settings, tail,
                               with_kl_chunk_cap, write_json)
-from edit_code.problem import QuantProblem, add_self_generated, check_packed_run, kl_texts_for  # noqa: E402
+from edit_code.problem import (QuantProblem, add_self_generated, check_packed_run, kl_texts_for,  # noqa: E402
+                               size_gib)
 from edit_code.prompts import archive_row, archive_text, history_row, make_render_context, system_prompt  # noqa: E402
 from edit_code.quant import schema, sizes  # noqa: E402
 from edit_code import report_kl as RK  # noqa: E402
@@ -208,9 +209,10 @@ def kl_candidate(prob, art: dict, cid: str, log: GateLog) -> dict:
     """ONE KL evaluation of a built candidate on the fixed KL set -> prob.kl_stats; recorded in `log`. A config over
     the budget is refused without evaluation (QuantProblem.build already refuses those); the incumbent's own config
     is no change (gain 0, not evaluated again)."""
-    if art["bytes_gib"] > prob.budget_gib + 1e-9:
-        g = {"passed": False, "reason": f"size {art['bytes_gib']:.3f} GiB > budget {prob.budget_gib:.3f}: refused "
-             "without evaluation", "bytes_gib": art["bytes_gib"]}
+    if size_gib(art) > prob.budget_gib + 1e-9:      # exact size (2026-12-07; was the 4-decimal display value)
+        over = (size_gib(art) - prob.budget_gib) * 2 ** 30
+        g = {"passed": False, "reason": f"size {size_gib(art):.6f} GiB is {over:,.0f} bytes over the budget "
+             f"{prob.budget_gib:.6f} GiB: refused without evaluation", "bytes_gib": art["bytes_gib"]}
         log.add(cid, False, g)
         return g
     inc = prob.incumbent or {}
@@ -589,7 +591,7 @@ class Runner:
         prob.kl_parallel = max(1, min(int(ss["threads"]), int(ss["max_candidates"] or ss["threads"])))
         return S.inner_search(self.rc, gen, threads=ss["threads"], steps=ss["steps"],
                               max_candidates=ss["max_candidates"], out_dir=gdir, parallel=max(2, prob.n_slots),
-                              phases=phases, **fns)
+                              phases=phases, propose_parallel=self.cfg["search"].get("propose_parallel"), **fns)
 
     # ------------------------------------------------------------------ baseline (generation 0)
     def baseline(self):

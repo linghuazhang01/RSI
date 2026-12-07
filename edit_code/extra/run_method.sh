@@ -12,5 +12,7 @@ need_idle_gpus
 "$PY" -I edit_code/extra/prereg.py check || die "pre-registration missing or changed (edit_code/extra/prereg.py)"
 DST="$(method_run "$K")"
 [ -f "$DST/state.json" ] || "$PY" -I edit_code/extra/clone_gen0.py --src "$R" --dst "$DST"
-launch_and_wait "${N_TAG[$((K - 1))]}" 5 "$MAIN_CFG" "${N_CFG[$((K - 1))]}" "$REPORT_CFG"
-cat "$DST/report_kl/summary.json"
+launch_and_wait "${N_TAG[$((K - 1))]}${VER_SUF}" 5 "$MAIN_CFG" "${N_CFG[$((K - 1))]}" "$REPORT_CFG" \
+  ${VER_CFG[@]+"${VER_CFG[@]}"}
+# (2026-12-07) blind rule: the report-set KL is not printed any more (it stays in the file)
+say "report-set KL written to $DST/report_kl/summary.json (not printed: read it only in run_final)"

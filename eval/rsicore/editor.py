@@ -14,7 +14,8 @@ One Editor per thread (its own history). One proposal = one call of propose():
     calls), then one forced final turn with tool_choice "none" (a notice is appended to the last tool message,
     never a new user message). The proposal ends with a reply WITHOUT tool calls that holds a ```python block.
     Empty / cut-at-length / unparsed "<tool_call>" replies get up to 2 nudges during the tool rounds and one
-    more on the forced final turn (still tool_choice "none"). A final program that check_program rejects
+    more on the forced final turn (still tool_choice "none"). (2026-12-07) A tool-round reply that still has no
+    program after both nudges, with no fallback block either, forces the final turn (forced_by "no_program"). A final program that check_program rejects
     (2026-11-22: syntax error, no def main(api), skeleton / `...` placeholders, no return value, names bound
     nowhere in the program, helpers reading `api` as a global) gets ONE repair turn (CHECK_NUDGE with the
     problem; same budgets); stats["check"] records what is still wrong with the submitted program (None = ok).
@@ -98,12 +99,14 @@ NUDGE = {
     "tool_text": "Your function call was not recognised (it arrived as plain text). Either call the function "
                  "properly, or reply with a short plan and exactly one ```python block.",
     "empty": "Your reply was empty. Reply with a short plan and exactly one ```python block.",
+    "no_code": "Your reply had no ```python block. Reply with a short plan and exactly one ```python block.",
     "tool_text_final": "Function calls are not available any more (your call arrived as plain text). Reply "
                        "with a short plan and exactly one ```python block.",
 }
 FORCED_WHY = {"rounds": "tool-round limit reached", "tool_calls": "tool-call limit reached",
               "tokens": "token budget of this proposal used up", "wall": "time limit of this proposal reached",
-              "context": "context nearly full", "http400": "context full", "timeout": "model reply timed out"}
+              "context": "context nearly full", "http400": "context full", "timeout": "model reply timed out",
+              "no_program": "no program after two reminders"}
 STOP_TEXT = {"length": "final reply cut at max_tokens while thinking", "no_code": "final reply had no code block",
              "fallback": "used the last code block written during the tool rounds"}
 # (2026-11-22) the one repair turn after a final program that check_program rejects
@@ -886,6 +889,17 @@ class Editor:
                     emit({"p": p, "role": "event", "kind": "nudge", "detail": {"reason": reason, "final": final}})
                     emit({"p": p, "role": "user", "content": text, "nudge": True})
                     continue
+            if not code and not final and not (good_fallback or fallback):
+                # (2026-12-07) both tool-round nudges used and still no program: the forced final turn (max_tokens,
+                # no function calls, one more nudge) instead of ending the proposal empty. Before, a session whose
+                # un-forced answer was cut at turn_max_tokens never got the final turn's larger cap.
+                forced_by = "no_program"
+                loop.append({"t": "nasst", "content": r.content})
+                why = "length" if r.finish == "length" else "empty" if not r.content.strip() else "no_code"
+                loop.append({"t": "nuser", "content": NUDGE[why], "notice": ""})
+                emit({"p": p, "r": st["rounds"], "role": "assistant", "content": r.content, "reasoning": r.reasoning,
+                      "usage": r.usage, "finish_reason": r.finish, "nudge": "to_final"})
+                continue
             problem = check_program(code) if code else None
             if problem and not repaired:            # one repair turn, inside the same budgets
                 repaired = True
