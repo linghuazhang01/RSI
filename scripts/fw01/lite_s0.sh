@@ -9,7 +9,7 @@
 # Rerunning resumes (finished items / sessions are skipped). Exit 2 = editor smoke failed (S1 refuses to start).
 source "$(dirname "$0")/lite_common.sh"
 roles
-"$PY" -I fw01/smoke.py sandbox --out "$OUT/s0_sandbox" ${MFLAG[@]+"${MFLAG[@]}"} 2>&1 | tee "$OUT/logs/s0_sandbox.log" \
+"$PY" -I fw01/smoke.py sandbox --out "$OUT/s0_sandbox" --model "$MODEL" ${MFLAG[@]+"${MFLAG[@]}"} 2>&1 | tee "$OUT/logs/s0_sandbox.log" \
   || { echo "[fw01-lite] sandbox self-check failed: $OUT/s0_sandbox/sandbox/self_check.json"; exit 2; }
 # 1-2. calibration (the budget file must not steer its own generation)
 ( unset FW01_BUDGET

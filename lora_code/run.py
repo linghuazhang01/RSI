@@ -21,6 +21,7 @@ Every step is recorded in state.json (rsicore.state.RunState); rerunning the sam
 from __future__ import annotations
 
 import json
+import os
 import queue
 import shutil
 import sys
@@ -946,7 +947,7 @@ class Run:
         from lora_code import diagnostics as D
         from lora_code.prompts import ContextRenderer, system_prompt, task_text
         from lora_code.prompts import screen_text
-        from lora_code.tools import (editor_chat_tools, editor_mock_policy, paper_tools_enabled, program_build,
+        from lora_code.tools import (editor_chat_tools, editor_mock_policy, paper_tools_enabled, program_build, program_dry_check,
                                      screen_tools_enabled, search_settings, tensor_compute_enabled)
         rc, cfg = self.rc, self.cfg
         ev, ws = ctx_objects()
@@ -1036,9 +1037,19 @@ class Run:
                     "gpu_ids": [int(x) for x in (getattr(srv, "gpu_ids", None) or [])] if srv is not None else None,
                     "tool_device": f"replica {k}" if tools_on_replicas(cfg) else "train GPU"}
                 self.write_fw01_session(gd, session)
+            policy = policy_for(th)
+            validator = None
+            if os.environ.get("RSI_API_CONTRACT_V2") == "1" and policy is None:
+                def validator(code, ctx):
+                    return program_dry_check(ws, code, ctx["cid"],
+                                             timeout_s=int(sb.get("timeout_s", 1800)),
+                                             mem_gb=int(sb.get("mem_gb", 16)),
+                                             workdir=gd / "drycheck" / ctx["cid"],
+                                             require_nonempty=os.environ.get("RSI_API_CONTRACT_V3") == "1")
             made[th] = Editor(ev.endpoints[k], name, system_prompt=sysmsg, seed=rc.seed + 1000 * g + th,
-                              transcript=gd / "editor" / f"thread_{th}.jsonl", mock_policy=policy_for(th), tools=tools,
-                              **ekw, **diag_kw)
+                              transcript=gd / "editor" / f"thread_{th}.jsonl", mock_policy=policy, tools=tools,
+                              program_validator=validator,
+                              **({**ekw, "max_runtime_repairs": 4} if os.environ.get("RSI_API_CONTRACT_V3") == "1" else ekw), **diag_kw)
             return made[th]
         made: dict = {}
 

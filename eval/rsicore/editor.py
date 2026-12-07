@@ -397,10 +397,13 @@ class Editor:
                  context_tokens: int | None = None, tool_result_chars: int = 6000, compact_at: float = 0.6,
                  keep_tool_rounds: int = 8, keep_reasoning_rounds: int = 2, reasoning_passback: str = "think_tag",
                  history_keep: int | None = None, clock=None, diagnosis_first: str | None = None,
-                 diagnosis_done: str | None = None, infra_retries: int = 2):
+                 diagnosis_done: str | None = None, infra_retries: int = 2,
+                 program_validator=None, max_runtime_repairs: int = 2):
         # infra_retries (audit-01 #15): live re-runs of a proposal whose EditorReplyError is an infrastructure failure
         # (INFRA_MARK: the final turn timed out), same user message and seed
         self.infra_retries = max(0, int(infra_retries or 0))
+        self.program_validator = program_validator
+        self.max_runtime_repairs = max(0, int(max_runtime_repairs))
         # diagnosis_first (2026-12-05, FW-01 RP interface): the first request of every proposal goes out without
         # tools (tool_choice none) with this text appended to the user message; its reply stays in the proposal's
         # context, followed by diagnosis_done, and the tool loop starts after it. Not a tool round.
@@ -729,6 +732,13 @@ class Editor:
         try:
             if not self.loop:
                 final, stats = self._single(base, p)
+                if os.environ.get("RSI_API_CONTRACT_V3") == "1" and self.program_validator is not None:
+                    code = final.get("code") or ""
+                    problem = check_program(code) if code else "no code"
+                    if not problem:
+                        problem = self.program_validator(code, ctx or {})
+                    if problem:
+                        raise EditorReplyError("single-turn program failed validation: " + str(problem))
             else:
                 final, stats = self._run_loop(base, p, ctx or {}, emit)
         except EditorReplyError as e:   # recorded as a failed proposal (complete, outside the history)
@@ -785,6 +795,8 @@ class Editor:
         # tool turn, or the code of a run_python call) that passes check_program; repaired = the one repair turn
         # after a final program that check_program rejects was used
         good_fallback, repaired = "", False
+        runtime_repairs, final_runtime_repaired = 0, False
+        validated_code = None
 
         if self.diagnosis_first:
             dbase = base[:-1] + [dict(base[-1], content=str(base[-1]["content"]) + "\n\n" + self.diagnosis_first)]
@@ -845,6 +857,8 @@ class Editor:
         def give_up(why: str):
             """The final turn failed (context / timeout): the fallback block if any, else EditorReplyError."""
             fb = good_fallback or fallback
+            if os.environ.get("RSI_API_CONTRACT_V3") == "1" and self.program_validator is not None:
+                raise EditorReplyError("no validated program: " + why)
             if not fb:
                 raise EditorReplyError(why)
             st.update(stop="fallback", finish_reason=None, forced_by=forced_by, wall_s=round(elapsed(), 2),
@@ -994,8 +1008,48 @@ class Editor:
                 emit({"p": p, "role": "event", "kind": "check", "detail": {"problem": problem, "final": final}})
                 emit({"p": p, "role": "user", "content": text, "nudge": True})
                 continue
+            if (code and not problem and self.program_validator is not None
+                    and (runtime_repairs < self.max_runtime_repairs or os.environ.get("RSI_API_CONTRACT_V3") == "1")
+                    and (not (final and final_runtime_repaired) or os.environ.get("RSI_API_CONTRACT_V3") == "1")
+                    and (wall_left() is None or wall_left() > 0)
+                    and (not self.proposal_tokens or st["completion_tokens"] < int(self.proposal_tokens))):
+                rt_problem = self.program_validator(code, ctx or {})
+                if not rt_problem:
+                    validated_code = code
+                if rt_problem:
+                    if os.environ.get("RSI_API_CONTRACT_V3") == "1" and runtime_repairs >= self.max_runtime_repairs:
+                        raise EditorReplyError("runtime validation failed after repair limit: " + str(rt_problem))
+                    runtime_repairs += 1
+                    st["runtime_repairs"] = runtime_repairs
+                    final_runtime_repaired = final_runtime_repaired or final
+                    source_lines = code.splitlines()
+                    matches = re.findall(r'File "program.py", line (\d+)', str(rt_problem))
+                    line_no = int(matches[-1]) if matches else len(source_lines)
+                    lo, hi = max(0, line_no - 3), min(len(source_lines), line_no + 2)
+                    context = "\n".join(f"{i + 1}: {source_lines[i]}" for i in range(lo, hi))
+                    text = ("Your submitted main(api) failed its build-sandbox runtime dry check:\n"
+                            + str(rt_problem) + "\nCode context:\n" + context + "\nThe dry check uses the full build API and charges your "
+                            "candidate's build budget. Temporary handles and saved-edit changes are discarded. ")
+                    text += ("Tools are closed. Reply directly with the corrected complete ```python``` "
+                             "def main(api): code block." if final else
+                             "You may call run_python(code) to print and inspect actual return structures, "
+                             "or reply directly with the corrected complete ```python``` def main(api): code block.")
+                    loop += [{"t": "nasst", "content": r.content},
+                             {"t": "nuser", "content": text, "notice": ""}]
+                    emit({"p": p, "r": st["rounds"], "role": "assistant", "content": r.content,
+                          "reasoning": r.reasoning, "usage": r.usage, "finish_reason": r.finish,
+                          "nudge": "runtime_check"})
+                    emit({"p": p, "role": "event", "kind": "runtime_check",
+                          "detail": {"problem": rt_problem, "final": final, "attempt": runtime_repairs}})
+                    emit({"p": p, "role": "user", "content": text, "nudge": True})
+                    continue
             break
         problem = check_program(code) if code else None
+        if os.environ.get("RSI_API_CONTRACT_V3") == "1" and self.program_validator is not None:
+            if not code or problem:
+                raise EditorReplyError("final program failed static validation: " + str(problem or "no code"))
+            if validated_code != code:
+                raise EditorReplyError("final program was not runtime validated within the proposal limits")
         if code and problem and good_fallback and check_program(code, names=False):
             code, stop = good_fallback, "fallback"  # still structurally broken after the repair turn
         elif code:

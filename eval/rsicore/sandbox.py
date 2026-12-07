@@ -44,6 +44,7 @@ from .config import ROOT
 
 CHILD = Path(__file__).resolve().parent / "_sandbox_child.py"
 _NET_PREFIX = None
+_NET_PREFIX_LOCK = threading.RLock()
 
 
 class BudgetExceeded(Exception):
@@ -100,11 +101,23 @@ class ToolAPI:
     def remaining(self) -> dict:
         return {k: self.budget[k] - self.spent.get(k, 0.0) for k in self.budget}
 
-    def call(self, name: str, kwargs: dict):
+    def call(self, name: str, kwargs: dict, args=()):
         if name not in self._tools:
             raise KeyError(f"unknown tool {name!r}; available: {self.names()}")
         fn, cost, _, cost_fn, dedupe_key_fn = self._tools[name]
         kwargs = kwargs or {}
+        if args:
+            sig = inspect.signature(fn)
+            bound = sig.bind(*args, **kwargs)
+            kwargs = {}
+            for key, value in bound.arguments.items():
+                kind = sig.parameters[key].kind
+                if kind == inspect.Parameter.VAR_KEYWORD:
+                    kwargs.update(value)
+                elif kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.VAR_POSITIONAL):
+                    raise TypeError(f"api.{name}: positional-only and variadic positional parameters are unsupported")
+                else:
+                    kwargs[key] = value
         dkey = None
         if dedupe_key_fn is not None:
             try:
@@ -148,7 +161,7 @@ class ToolAPI:
             self.log.append(entry)
 
     def describe(self) -> str:
-        lines = ["Tools (call as api.<name>(keyword=value, ...); results are JSON):"]
+        lines = ["Tools (call as api.<name>(keyword=value, ...), or use positional arguments in signature order; results are JSON):"]
         for name in self.names():
             fn, cost, doc, cost_fn, dedupe_key_fn = self._tools[name]
             try:
@@ -195,6 +208,11 @@ def _network_prefix() -> tuple[list[str], str]:
 
 
 def _probe_network_prefix() -> tuple[list[str], str]:
+    with _NET_PREFIX_LOCK:
+        return _probe_network_prefix_locked()
+
+
+def _probe_network_prefix_locked() -> tuple[list[str], str]:
     global _NET_PREFIX
     if _NET_PREFIX is not None:
         return _NET_PREFIX
@@ -492,7 +510,7 @@ def _pump(rf, send, proc, api: ToolAPI, deadline: float, info: dict, want: str =
 def _serve(api: ToolAPI, msg: dict) -> dict:
     rid = msg.get("id")
     try:
-        res = api.call(msg.get("tool"), msg.get("kwargs") or {})
+        res = api.call(msg.get("tool"), msg.get("kwargs") or {}, msg.get("args") or ())
         try:
             enc = json.loads(json.dumps(res, allow_nan=False))
         except (TypeError, ValueError) as e:
@@ -501,7 +519,12 @@ def _serve(api: ToolAPI, msg: dict) -> dict:
     except BudgetExceeded as e:
         return {"id": rid, "ok": False, "error_type": "BudgetExceeded", "error": str(e)}
     except Exception as e:  # noqa: BLE001 - every tool failure goes back to the program
-        return {"id": rid, "ok": False, "error_type": type(e).__name__, "error": str(e)[:4000]}
+        detail = str(e)
+        name = msg.get("tool")
+        if isinstance(e, TypeError) and name in api._tools:
+            fn, _, doc, _, _ = api._tools[name]
+            detail += f"; api.{name}{inspect.signature(fn)}. {doc}"
+        return {"id": rid, "ok": False, "error_type": type(e).__name__, "error": detail[:4000]}
 
 
 # ---------------------------------------------------------------------------- self check (audit-02 #11)

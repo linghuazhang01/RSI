@@ -132,10 +132,8 @@ class _API:
             raise AttributeError(f"api has no tool {name!r}; available: {sorted(self._tools)}")
 
         def call(*args, **kwargs):
-            if args:
-                raise TypeError(f"api.{name}: pass arguments by keyword")
             self._n += 1
-            REQ.write(json.dumps({"type": "call", "id": self._n, "tool": name, "kwargs": kwargs}) + "\n")
+            REQ.write(json.dumps({"type": "call", "id": self._n, "tool": name, "args": args, "kwargs": kwargs}) + "\n")
             line = RESP.readline()
             if not line:
                 raise ToolError("parent closed the channel")

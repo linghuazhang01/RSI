@@ -43,6 +43,7 @@ without the GPU tools; it never charges the generation's budgets, and its handle
 from __future__ import annotations
 
 import json
+import functools
 import math
 import re
 import threading
@@ -53,17 +54,17 @@ from . import mock as M
 from .common import stable_hash, write_json
 
 TOOL_DOCS = {
-    "modules": "modules(layer=None, leaf=None, group=None) -> list of {module, layer, layer_type, leaf, group, out, in} (the only valid module names)",
+    "modules": "modules(layer=None, leaf=None, group=None) -> list of {module, layer, layer_type, leaf, group, out, in}; layer is an integer, leaf is a leaf-name string such as 'down_proj', group is a group-name string. layer_type is a returned field, not a filter: filter rows in Python, e.g. [r for r in api.modules() if r['layer_type'] == value]. May be empty, check before indexing. Use the full module string from a row, e.g. layers.12.self_attn.q_proj, not self_attn.q_proj alone",
     "diagnostics": "diagnostics(module=None, layer=None, top=20, sort='w_norm') -> rows of the fixed diagnostics table (a list; can be EMPTY for a module or layer without a row: check before indexing)",
     "train_ids": "train_ids(n=None) -> ids of the fixed training set (the same items every generation; the only items activation tools accept)",
     "train_example": "train_example(id) -> {prompt, target} of one train item (truncated)",
-    "svd": "svd(module, k=8) -> {handle, S, shape}: top-k singular triplets of the CURRENT weight W",
+    "svd": "svd(module, k=8) -> {'handle': 'S3', 'S': [float, ...], 'shape': [out, in]}; direction refs are handle + '.u0' or '.v0', not S floats; top-k singular triplets of CURRENT weight W",
     "acts": "acts(module, ids=None, k=4) -> {handle, in_norm, out_norm, pc_var, tokens}: activation stats on train "
-            "items, over the first 1,024 tokens of each item (longer items are truncated; padding excluded; k >= 1)",
+            "items, over the first 1,024 tokens of each item (longer items are truncated; padding excluded; k >= 1). Example: {'handle':'A2', 'in_norm':1.0, 'out_norm':1.0, 'pc_var':[0.5], 'tokens':10}; pc_var contains floats, not vector refs. Vector refs are strings formed from handle, e.g. result['handle'] + '.out_mean', '.in_mean', '.pc0'; these are not result keys",
     "new_lora": "new_lora() -> {lora}: an empty LoRA",
     "rank1": "rank1(lora, module, u, v, s) -> {lora}: add s * u v^T (normalised vector refs of the SAME module: u output side, length out: S.u*, A.out_mean; v input side, length in: S.v*, A.in_mean, A.pc*)",
     "from_direction": "from_direction(lora, module, direction, key, alpha) -> {lora}: dW = alpha d k^T/|k|^2 so dW k = alpha d (direction d: output side, length out: S.u*, A.out_mean; key k: input side, length in: S.v*, A.in_mean, A.pc*)",
-    "scale_singular": "scale_singular(lora, module, svd, idx, factors) -> {lora}: dW = sum_i (f_i-1) s_i u_i v_i^T",
+    "scale_singular": "scale_singular(lora, module, svd, idx, factors) -> {lora}: svd is api.svd(...)['handle']; idx is an integer or list of integer indices in 0..k-1; factors is a number or list of equal length. Example: lora = api.scale_singular(lora, m, svd['handle'], [0, 1], [0.8, 0.8])['lora']. Operators return new handles; they do not modify lora in place.",
     "scale": "scale(lora, s, modules=None) -> {lora} (modules: exact module names or whole dot-separated segments, "
              "e.g. 'mlp', 'layers.40'; 'layers.1' does not select layers.10; an unknown selector is an error)",
     "interpolate": "interpolate(a, b, lam) -> {lora}: (1-lam) a + lam b",
@@ -157,7 +158,7 @@ PAPER_DOCS = {
     "list_edits": "list_edits() -> list of {name, kind, modules, max_rank, created}: the objects saved for this candidate",
     "drop_edit": "drop_edit(name) -> {dropped}: delete a saved object of this candidate",
     "output_matrices": "output_matrices(layer) -> list of {module, kind, shape}: the modules of `layer` that write into "
-                       "the residual stream (kind o_proj | out_proj | down_proj; shape [out, in], out = hidden size)",
+                       "the residual stream (kind o_proj | out_proj | down_proj; shape [out, in], out = hidden size). Example {'module':'layers.12.mlp.down_proj','kind':'down_proj','shape':[out,in]}; no handle field; may be empty",
     "unit": "unit(ref) -> {vector: 'T5.unit', size}: the vector ref normalised to length 1",
     "direction": "direction(a, b) -> {vector: 'T5.dir', size, norm}: (a - b) / ||a - b|| of two vector refs of equal "
                  "length (S / A / T refs, e.g. two acts handles' 'A3.out_mean' and 'A4.out_mean')",
@@ -167,7 +168,7 @@ PAPER_DOCS = {
                    "weight-edit target (mode weights) a low-rank op; the usual caps apply",
 }
 ACTS_OWN_DOC = ("acts(module, ids=None, k=4, source='prompt', sample=0) -> {handle, in_norm, out_norm, pc_var, tokens}: "
-                "activation stats (vectors 'A.in_mean', 'A.out_mean', 'A.pc*') over the first 1,024 tokens of each "
+                "activation stats, e.g. {'handle':'A2','in_norm':1.0,'out_norm':1.0,'pc_var':[0.5],'tokens':10}. pc_var is floats, not vectors; build vector refs as result['handle'] + '.out_mean', '.in_mean', or '.pc0'; these are not result keys. Over the first 1,024 tokens of each "
                 "given item's text (anything longer is truncated; padding excluded; tokens = the count used; k >= 1). "
                 "source='prompt': the item prompts (train ids, or screen ids); source='own': the prompt PLUS your own "
                 "sampled answer on a screen item (thinking included, so with a long prompt or thinking only its "
@@ -272,6 +273,10 @@ def tools_for_mode(mode: str, cfg: dict | None = None) -> dict:
     if rp_on(cfg) or "candidate" not in out:        # FW-01: RP wording; no mention of a switched-off api.candidate
         # E3(c): the recipient docs (audit-02 R2-5), so api.describe() matches the system prompt's tool list
         out = rp_tool_docs(out, rp=rp_on(cfg), recipient=recipient_on(cfg))
+    if "screen_results" in out:
+        out["screen_results"] += (" Example row: {'id':'item', 'answers':[None, '42'], 'cut':['thinking', None], "
+                                  "'scores':[0.0, 1.0]}. answers are strings or None, not objects; use row['cut'] "
+                                  "for per-sample cut states and check empty lists before indexing.")
     return out
 
 
@@ -808,6 +813,7 @@ class Workspace:
             self._local.explore = True
 
         def bound(fn):
+            @functools.wraps(fn)
             def call(**kwargs):
                 bind()
                 return fn(**kwargs)
@@ -841,6 +847,7 @@ class Workspace:
     ALWAYS_UNLOCKED = ("tensor_compute",)   # every mode: a CPU subprocess of up to minutes (2026-11-21)
 
     def _wrap(self, name, fn):
+        @functools.wraps(fn)
         def call(**kwargs):
             if name in self.ALWAYS_UNLOCKED:
                 with self._lock:
@@ -854,6 +861,10 @@ class Workspace:
 
     # ------------------------------------------------------------------ info tools
     def t_modules(self, layer=None, leaf=None, group=None):
+        for name, value in (("leaf", leaf), ("group", group)):
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"modules {name} must be a string or None, got {type(value).__name__}; "
+                                "valid parameters are layer, leaf, group; layer_type is an output field")
         out = []
         for m in self.store.modules():
             inf = self.store.info(m)
@@ -1081,7 +1092,22 @@ class Workspace:
 
     def t_scale_singular(self, lora, module, svd, idx, factors):
         base = self._get(lora, "lora")
+        if isinstance(svd, dict):
+            raise TypeError("svd must be the handle string from api.svd(...)['handle'], not the result dictionary")
         s = self._get(svd)
+        n = len(s["S"])
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            idx = [idx]
+        if not isinstance(idx, (list, tuple)) or any(not isinstance(i, int) or isinstance(i, bool) for i in idx):
+            raise TypeError(f"idx must be an integer or list of integer indices in 0..{n-1}; got {idx!r}")
+        if any(i < 0 or i >= n for i in idx):
+            raise ValueError(f"idx values must be in 0..{n-1}; got {idx!r}")
+        if isinstance(factors, (int, float)) and not isinstance(factors, bool):
+            factors = [factors] * len(idx)
+        if not isinstance(factors, (list, tuple)) or any(not isinstance(f, (int, float)) or isinstance(f, bool) or not math.isfinite(f) for f in factors):
+            raise TypeError("factors must be a finite number or a list of finite numbers")
+        if len(factors) != len(idx):
+            raise ValueError(f"factors must have the same length as idx ({len(idx)}); got {len(factors)}")
         if s["module"] != module:
             raise ValueError(f"svd handle is for {s['module']}, not {module}")
         if self.mock:
@@ -2616,6 +2642,76 @@ def edit_summary(lo, rep: dict) -> dict:
     if len(out) > EDIT_GROUPS:
         res["more_groups"] = len(out) - EDIT_GROUPS
     return res
+
+
+def program_dry_check(ws: Workspace, program: str, cid: str, *, timeout_s: int, mem_gb: int,
+                      workdir: Path, require_nonempty: bool = False) -> str | None:
+    """Execute the full build API without publishing a candidate or retaining saved edits.
+
+    Dry handles belong to a separate tag; GPU charges share the candidate's root build
+    ledger. Exploration's saved objects remain readable, and are restored even on failure.
+    A candidate's Editor invokes this synchronously between exploration turns.
+    """
+    import shutil
+    import tempfile
+    from rsicore.sandbox import run_program
+
+    root = ws._root(cid)
+    if root in ("", "_") or "/" in root or "\\" in root or root.startswith("."):
+        raise ValueError("dry check requires a valid candidate cid")
+    with ws._lock:
+        attempts = getattr(ws, "_drycheck_attempts", {})
+        attempts[root] = attempts.get(root, 0) + 1
+        ws._drycheck_attempts = attempts
+        dry_cid = f"{root}~drycheck{attempts[root]}"
+    timeout_s = min(int(timeout_s), 180)
+    saved = ws.out_dir / "saved" / root
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    previous = dict(vars(ws._local))
+    # Outside the candidate's saved directory: backup files never count toward MAX_SAVED.
+    with tempfile.TemporaryDirectory(prefix="drycheck-", dir=workdir) as tmp:
+        backup = Path(tmp) / "saved"
+        existed = saved.exists()
+        if existed:
+            shutil.copytree(saved, backup)
+        try:
+            ws.begin_program(dry_cid, timeout_s=timeout_s)
+            ws._local.explore = False
+            ws._local.xkey = None
+            res = run_program(program, ws.api, timeout_s=timeout_s, mem_gb=mem_gb,
+                              workdir=workdir / dry_cid)
+            if not res.ok:
+                return f"program failed: {res.error}\n{(res.stderr or '')[-3000:]}"
+            with ws._lock:
+                try:
+                    lo = ws.resolve_result(res.result)
+                except (KeyError, TypeError, ValueError) as e:
+                    suffix = (" S0 requires a non-empty edit; LoRA operators do not modify their inputs in place. "
+                              "Capture the returned handle with lora = api.<op>(...)['lora'] and return {'lora': lora}."
+                              if require_nonempty else "")
+                    return f"bad return value: {e}" + suffix
+                ok, rep = ws.check(lo)
+                if not ok:
+                    return "sandbox checks failed: " + "; ".join(rep["errors"][:8])
+                if require_nonempty and (not lo.modules() or not any(float(v.get("rel_norm", 0)) > 0 for v in rep.get("modules", {}).values())):
+                    return ("S0 requires a non-empty, non-zero edit; main returned an empty or zero-norm result. "
+                            "LoRA editing operators do not modify their input handle in place: capture and return the "
+                            "new handle, e.g. lora = api.<op>(...)['lora']; return {'lora': lora}. "
+                            "An explicit keep/None result is not a buildable S0 editor candidate.")
+            return None
+        finally:
+            try:
+                ws.end_program(dry_cid)
+                if saved.exists():
+                    shutil.rmtree(saved)
+                if existed:
+                    shutil.copytree(backup, saved)
+                write_json(ws.out_dir / "budget_sessions" / f"{root}.json",
+                           dict(ws.session_record(cid), cid=dry_cid, isolated=ws._isolated))
+            finally:
+                vars(ws._local).clear()
+                vars(ws._local).update(previous)
 
 
 def program_build(ws: Workspace, program: str, cid: str, *, timeout_s: int, mem_gb: int, workdir: Path):

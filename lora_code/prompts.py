@@ -373,6 +373,38 @@ def system_prompt(cfg: dict, *, budget: dict, mode: str = "scratch", gate_n: int
         if rcp:                              # E3(c): every part above is a recipient template; the system prompt
             from .fw01_hooks import check_recipient   # holds no item text, so the whole of it is checked
             check_recipient(out, "system prompt")
+    if any((cfg.get("fw01") or {}).get(k) for k in ("api_contract_v1", "api_contract_v2")):
+        import inspect
+        from .tools import Workspace
+        signatures = []
+        for name in sorted(have):
+            fn = getattr(Workspace, "t_" + name, None)
+            if fn is not None:
+                params = list(inspect.signature(fn).parameters.values())[1:]
+                signatures.append("api." + name + str(inspect.Signature(params)))
+        out += "\n\nAPI calling contract (exact implementation signatures; keyword arguments recommended):\n"
+        out += "\n".join(signatures)
+        out += """
+Return schemas are listed in Tools above. Positional arguments are mapped in signature order; never duplicate them with keywords.
+api.modules() returns a LIST of row dictionaries, not a dictionary keyed by module.
+Its only filters are layer, leaf, group. There is NO layer_type argument.
+Example discovery (inside main(api), or directly in run_python):
+    rows = api.modules()
+    names = [row["module"] for row in rows]
+    selected = [row for row in rows if row["module"].endswith(".down_proj")]
+    if selected:
+        m = selected[0]["module"]
+        info = api.svd(module=m, k=2)
+        svd_handle = info["handle"]
+Use the FULL exact row["module"] string for every tool. Never pass a suffix such as
+self_attn.q_proj, mlp.down_proj, or a wildcard. Filter returned rows in Python.
+For activation statistics: api.acts(module=m, ids=api.train_ids(n=2), k=2).
+For LoRA handles: api.new_lora()["lora"]; operations returning {lora: ...} produce a
+new handle, which must be saved and returned. SVD and acts return the key "handle".
+Read the Tools return structures above before accessing fields.
+This is calling syntax only, not a prescribed edit. Choose the edit using the available
+diagnostics; keep the existing rank/norm/time/data limits and do not invent API arguments.
+"""
     return out
 
 
