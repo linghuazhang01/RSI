@@ -6,7 +6,9 @@
 #                                         # GPU_HOURS=<h> overrides the measured mean)
 #   edit_code/extra/run_search.sh tpe     # (2026-12-08) Solver-TPE: Optuna's TPE tunes the knapsack's arguments, 5 gens x 8
 #                                         # = 40 full evaluations, stopped at GPU_HOURS (default 48, the method's);
-#                                         # needs optuna in $PY's environment                          -> tpe_s*/
+#                                         # needs optuna in $PY's environment                         -> tpe2_s*/
+#                                         # (tpe2 since 2026-12-08: duplicates ignored + random fill; the first
+#                                         # runs stay in tpe_s*/ and are not resumed)
 #   GPU_HOURS=48 edit_code/extra/run_search.sh gpu     # the equal-GPU-hour EvoPress-style arm at the same 48 GPU-h
 #   SEEDS="0 1 2" edit_code/extra/run_search.sh matched   # (2026-12-07) the EvoPress-style search once per seed, stopped at
 #                                         # the method's GPU-hours: writes b5b_s*/best_gpuh.json from the b5a_s* run
@@ -87,10 +89,12 @@ b=json.load(open(sys.argv[1])); sys.exit(0 if float(b.get('gpu_hours') or 0) >= 
     done ;;
   tpe)
     "$PY" -c "import optuna" 2>/dev/null || die "optuna is not installed for $PY (pip install optuna)"
+    # (2026-12-08) tpe2_s$s: the duplicate handling of solver_tpe.py changed after the first server runs (seeds 0 and 1
+    # stopped after two generations on duplicates); a new name keeps those records (tpe_s$s) and does not resume them
     for s in $SEEDS; do
       say "Solver-TPE seed $s (5 generations x 8, at most ${GPU_HOURS:-48} GPU-h)"
       "$PY" -I edit_code/extra/search_baseline.py --run-dir "$R" --gpus "$GPUS" --proposer solver_tpe --start uniform \
-        --gens 5 --per-gen 8 --gpu-hours "${GPU_HOURS:-48}" --seed "$s" --name "tpe_s$s" 2>&1 | tee -a "$X/logs/tpe_s$s.log"
+        --gens 5 --per-gen 8 --gpu-hours "${GPU_HOURS:-48}" --seed "$s" --name "tpe2_s$s" 2>&1 | tee -a "$X/logs/tpe2_s$s.log"
     done ;;
   *) die "argument must be evals, gpu, matched or tpe" ;;
 esac

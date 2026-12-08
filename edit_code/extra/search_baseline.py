@@ -17,8 +17,10 @@ Proposers
                arguments (quantizer, group sizes, allowed bits, 1-4 random selector weights in [1/4, 4]).
   solver_tpe   (2026-12-08) Optuna's TPE sampler tunes the arguments of the measurement-only knapsack (the allocator
                of B4(c)) with the KL feedback of this loop; the search space and the sampler settings are in
-               edit_code/extra/solver_tpe.py. Needs `optuna` in the environment. A proposal whose config was scored
-               before is told its KL without a GPU and replaced, so a generation scores --per-gen new configs.
+               edit_code/extra/solver_tpe.py. Needs `optuna` in the environment. Each config is one observation of the
+               sampler; a proposal whose config was scored before is ignored by the sampler (FAIL) and replaced, and a
+               slot stuck on duplicates is filled at random, so a generation scores --per-gen new configs (dedupe v2,
+               2026-12-08; search.json "dedupe"; a directory of an older version is refused, use another --name).
                search.json also records the arguments of every scored config and the sampler's counts.
   evopress     (2026-12-03, B5) EvoPress's multi-step selection on the same level switches: per generation --lam
                children of the incumbent are scored on --coarse-traces random traces of the SELECTION set (one
@@ -138,6 +140,12 @@ def main(argv=None):
             raise SystemExit("--proposer solver_tpe needs optuna in this environment (pip install optuna)") from None
     install_exit_handlers()
     rc, cfg = open_run(a.run_dir, a.gpus)
+    if a.proposer == "solver_tpe":                       # (2026-12-08) never resume a run of another dedupe version
+        from edit_code.extra.solver_tpe import DEDUPE
+        old = read_json(Path(rc.run_dir) / "extra" / a.name / "search.json")
+        if old is not None and old.get("dedupe") != DEDUPE:
+            raise SystemExit(f"{a.name}/search.json was written with dedupe {old.get('dedupe')!r}, this code is "
+                             f"{DEDUPE!r}: use another --name (e.g. tpe2_s<seed>) instead of resuming it")
     logf = Path(rc.run_dir) / "extra" / a.name / "log.txt"
     logf.parent.mkdir(parents=True, exist_ok=True)
 
@@ -197,7 +205,7 @@ def main(argv=None):
         save_best(prob.out_dir / "best_gpuh.json")
     tpe = None
     if a.proposer == "solver_tpe":
-        from edit_code.extra.solver_tpe import SolverTPE
+        from edit_code.extra.solver_tpe import DEDUPE as tpe_dedupe, SolverTPE   # dedupe: tells old and new runs apart
         tpe = SolverTPE(prob.spec, prob.space, prob.budget_gib, prob.tables,
                         hfull_rows=read_json(Path(rc.run_dir) / "extra" / "tables" / "hessian_full.json"),
                         seed=a.seed, per_gen=a.per_gen, gs_factor=(cfg.get("solver") or {}).get("group_size_factor"))
@@ -257,7 +265,8 @@ def main(argv=None):
             + (" (new)" if acc else " (kept)") + f"; {gpu_hours(g):.2f} GPU-h")
         write_json(prob.out_dir / "search.json", {"proposer": a.proposer, "start": a.start, "seed": a.seed,
                                                   "budget_gib": prob.budget_gib, "n_gpus": ngpu,
-                                                  "gpu_hours_budget": a.gpu_hours, "trajectory": traj})
+                                                  "gpu_hours_budget": a.gpu_hours, "trajectory": traj,
+                                                  **({"dedupe": tpe_dedupe} if tpe is not None else {})})
         save_best(prob.out_dir / f"best_gen{g:02d}.json")
         if a.gpu_hours is not None and gpu_hours(g) <= a.gpu_hours:
             save_best(prob.out_dir / "best_gpuh.json")

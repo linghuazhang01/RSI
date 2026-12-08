@@ -22,18 +22,48 @@ The quantizer is GPTQ (as in B1-B4); embed and lm_head stay BF16.
 Sampler: optuna.samplers.TPESampler(seed, multivariate=True, group=True, constant_liar=True, n_startup_trials=8), the
 library's documented settings for batches; everything else is its default. The first trial is the solver's default
 (CENTER: profile proxy, every bit width and group size, the configured group-size factors, all weights 1), the other
-seven of the first generation are the sampler's random start-up trials. A proposal whose config was already scored is
-told its known KL at once and replaced (CPU only), so every generation sends per_gen new configs to the GPUs; a proposal
-the knapsack cannot solve is told as failed. Resuming replays the same trials: the sampler is seeded and the scores come
-from the evaluation cache.
+seven of the first generation are the sampler's random start-up trials. Many argument sets solve to the same config, so
+each distinct config enters the study as a COMPLETE observation at most once: the trial sent to the GPUs is told its
+(finite) KL; the first proposal that solves to a config scored outside the study (the start config, registered by
+search_baseline.py in `known`) is told that known KL; every later duplicate (a config scored before, or a twin within the
+generation) is told as FAIL and replaced at once (CPU only). TPE ignores FAIL trials entirely (TPESampler._sample reads
+COMPLETE, PRUNED and RUNNING trials only), so the sampler's model is exactly TPE over the distinct evaluated configs and
+n_startup_trials counts real observations only. Duplicates therefore do not steer the sampler away from a plateau: what
+gets a stuck slot moving is the random fill. If a slot gets no new config after FILL_AFTER consecutive proposals, it is
+filled from a seeded uniform draw over the same search space; a draw is solved and hashed first and retried (at most
+FILL_DRAWS) until its config is solvable and new, and only that accepted draw enters the study (enqueue_trial + ask), so
+the sampler learns from its score like any other trial; counts() reports these as random_fill. A proposal the knapsack
+cannot solve is told as FAIL. So every generation sends per_gen new configs to the GPUs. Resuming replays the same
+trials: the sampler and the fill draws are seeded and the scores come from the evaluation cache.
+
+Note (2026-12-08): the duplicate handling above was changed AFTER the first server results of this baseline were seen.
+Before, every duplicate was told its known KL as a COMPLETE trial; when the best config sat on a large plateau of argument
+sets solving to it (about a third of random argument sets solve to the uniform start), TPE piled best-valued observations
+onto it and proposed only duplicates: seeds 0 and 1 stopped after two generations (13 and 12 evaluations instead of
+41), seed 2 finished 5 x 8. Now duplicates are ignored by the sampler (FAIL) and a stuck slot is filled at random. The
+search space, the sampler and its settings, the first (CENTER) trial and the per-generation size are unchanged; those
+runs are kept under tpe_s*, the new ones go to tpe2_s* (run_search.sh tpe).
 """
 from __future__ import annotations
+
+import math
+import random
 
 PROXIES = ["hessian", "profile", "hessian_norm"]
 MIN_BITS, MAX_BITS, MIN_GS = [2, 3, 4], [4, 8, 16], [32, 64, 128]
 LOG2_W = 2.0                       # weights in [2 ** -2, 2 ** 2]
 DEPTH = 2.0
-MAX_ASKS_PER_SLOT = 50             # proposals drawn for one slot before the generation is left short
+FILL_AFTER = 16                    # (2026-12-08) sampler proposals for one slot before it is filled at random
+FILL_DRAWS = 200                   # random draws for one slot before the generation is left short
+DEDUPE = f"v2: one observation per config, later duplicates ignored (FAIL), random fill after {FILL_AFTER} asks"
+
+
+def finite(x) -> bool:
+    """A usable KL: a real number, not None / NaN / inf."""
+    try:
+        return x is not None and math.isfinite(float(x))
+    except (TypeError, ValueError):
+        return False
 
 
 def unit_classes(spec, packed: bool) -> list[tuple[str, ...]]:
@@ -74,8 +104,11 @@ class SolverTPE:
         self.study = optuna.create_study(direction="minimize", sampler=sampler)
         self.study.enqueue_trial(self.center)
         self.per_gen = int(per_gen)
+        self.seed = int(seed)
+        self.fill_after = FILL_AFTER
         self.known: dict[str, float] = {}                   # config hash -> KL (scored)
-        self.n_asked = self.n_dup = self.n_failed = 0
+        self.observed: set[str] = set()                     # config hashes with a COMPLETE trial in the study
+        self.n_asked = self.n_dup = self.n_failed = self.n_told_known = self.n_fill = self.n_fill_draws = 0
 
     @staticmethod
     def wname(cls: tuple[str, ...]) -> str:
@@ -126,48 +159,107 @@ class SolverTPE:
         show = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in p.items()}
         return A.allocate(self.spec, self.space, self.budget, dmg, bits=bits, group_sizes=gss, note=f"solver_tpe {show}")
 
+    def random_params(self) -> dict:
+        """One uniform draw over the search space of suggest(), seeded from the run seed and a counter (replays)."""
+        rng = random.Random(f"{self.seed}:solver_tpe_fill:{self.n_fill_draws}")
+        self.n_fill_draws += 1
+        p = {"proxy": rng.choice(PROXIES), "min_bits": rng.choice(MIN_BITS), "max_bits": rng.choice(MAX_BITS),
+             "min_gs": rng.choice(MIN_GS), "gs_source": rng.choice(self.gs_sources)}
+        if p["gs_source"] == "factor":
+            p["r64"] = rng.uniform(0.5, 1.0)
+            p["r32_q"] = rng.uniform(0.5, 1.0)
+        for c in self.free:
+            p[self.wname(c)] = rng.uniform(-LOG2_W, LOG2_W)
+        p["depth_a"] = rng.uniform(-DEPTH, DEPTH)
+        p["depth_b"] = rng.uniform(-DEPTH, DEPTH)
+        return p
+
     # ---------------------------------------------------------------------------------------------- one generation
+    def _propose(self, trial, config_hash, pending: dict, out: list) -> bool:
+        """Suggest, solve and file one sampler trial; True when it is a new config (appended to out). Every other trial
+        is finished here (COMPLETE once for a config scored outside the study, FAIL otherwise), none stays RUNNING."""
+        St = self.optuna.trial.TrialState
+        try:
+            p = self.suggest(trial)
+            c = self.config(p)
+            h = config_hash(c)
+        except Exception:  # noqa: BLE001 - the knapsack has no solution for these arguments / config not valid
+            self.study.tell(trial, state=St.FAIL)
+            self.n_failed += 1
+            return False
+        if h in self.known and h not in self.observed and finite(self.known[h]):
+            self.study.tell(trial, float(self.known[h]))     # scored outside the study (the start): observed once
+            self.observed.add(h)
+            self.n_told_known += 1
+        elif h in self.known or h in pending:               # a later duplicate: ignored by the sampler
+            self.study.tell(trial, state=St.FAIL)
+            self.n_dup += 1
+        else:
+            pending[h] = {"trial": trial, "params": p, "config": c, "hash": h}
+            out.append(pending[h])
+            return True
+        return False
+
+    def _fill(self, config_hash, pending: dict, out: list) -> bool:
+        """One random draw for a stuck slot: solved and hashed first; only a solvable new config enters the study."""
+        p = self.random_params()
+        try:
+            c = self.config(p)
+            h = config_hash(c)
+        except Exception:  # noqa: BLE001 - no solution / not valid: draw again, the study is not touched
+            return False
+        if h in self.known or h in pending:
+            return False
+        self.study.enqueue_trial(p, user_attrs={"random_fill": True})
+        trial = self.study.ask()
+        self.n_asked += 1
+        assert trial.user_attrs.get("random_fill"), "the enqueued random draw was not the trial asked"
+        q = self.suggest(trial)                              # registers the fixed values with the trial
+        assert q == p, (q, p)
+        pending[h] = {"trial": trial, "params": p, "config": c, "hash": h}
+        out.append(pending[h])
+        self.n_fill += 1
+        return True
+
     def ask(self, config_hash) -> list[dict]:
         """per_gen proposals with configs not scored before: [{"trial", "params", "config", "hash"}]. config_hash(cfg)
-        -> the hash, raising when the config is invalid or over the budget. Fewer than per_gen only when the sampler
-        keeps returning scored or unsolvable proposals."""
-        St = self.optuna.trial.TrialState
+        -> the hash, raising when the config is invalid or over the budget. A slot that gets no new config from
+        fill_after sampler proposals is filled by a seeded uniform draw (enqueued, so the sampler sees it); fewer than
+        per_gen only when FILL_DRAWS random draws in a row are scored or unsolvable."""
+        if int(self.fill_after) < 1:
+            raise ValueError("fill_after must be >= 1")
         out, pending = [], {}
-        for _ in range(self.per_gen * MAX_ASKS_PER_SLOT):
-            if len(out) >= self.per_gen:
-                break
-            trial = self.study.ask()
-            self.n_asked += 1
-            p = self.suggest(trial)
-            try:
-                c = self.config(p)
-                h = config_hash(c)
-            except Exception:  # noqa: BLE001 - the knapsack has no solution for these arguments / config not valid
-                self.study.tell(trial, state=St.FAIL)
-                self.n_failed += 1
-                continue
-            if h in self.known:                              # scored before: its KL is known without a GPU
-                self.study.tell(trial, self.known[h])
-                self.n_dup += 1
-            elif h in pending:                               # the same config twice in this generation
-                pending[h]["twins"].append(trial)
-                self.n_dup += 1
-            else:
-                pending[h] = {"trial": trial, "params": p, "config": c, "hash": h, "twins": []}
-                out.append(pending[h])
+        for _ in range(self.per_gen):
+            got = False
+            for _ in range(int(self.fill_after)):
+                trial = self.study.ask()
+                self.n_asked += 1
+                if self._propose(trial, config_hash, pending, out):
+                    got = True
+                    break
+            for _ in range(0 if got else FILL_DRAWS):
+                if self._fill(config_hash, pending, out):
+                    break
         return out
 
     def tell(self, proposals: list[dict], kls: list) -> None:
-        """The KL of each proposal of ask() (None = the evaluation failed)."""
+        """The KL of each proposal of ask(); None or a non-finite value = the evaluation failed (FAIL, not remembered,
+        so the config can be proposed again)."""
         St = self.optuna.trial.TrialState
+        if len(proposals) != len(kls):                       # (not zip(strict=True): the server's Python may be < 3.10)
+            raise ValueError(f"{len(proposals)} proposals but {len(kls)} scores")
         for pr, kl in zip(proposals, kls):
-            for t in [pr["trial"]] + pr["twins"]:
-                if kl is None:
-                    self.study.tell(t, state=St.FAIL)
-                else:
-                    self.study.tell(t, float(kl))
-            if kl is not None:
+            if finite(kl):
+                self.study.tell(pr["trial"], float(kl))
                 self.known[pr["hash"]] = float(kl)
+                self.observed.add(pr["hash"])
+            else:
+                self.study.tell(pr["trial"], state=St.FAIL)
 
     def counts(self) -> dict:
-        return {"asked": self.n_asked, "already_scored": self.n_dup, "unsolvable": self.n_failed}
+        """asked: trials asked from the study (accepted random fills included); already_scored: sampler duplicates
+        told as FAIL; known_told: configs scored outside the study told once as COMPLETE; unsolvable: sampler proposals
+        without a solution (FAIL); random_fill: slots filled by a random draw; fill_draws: random draws made (rejected
+        ones never enter the study)."""
+        return {"asked": self.n_asked, "already_scored": self.n_dup, "known_told": self.n_told_known,
+                "unsolvable": self.n_failed, "random_fill": self.n_fill, "fill_draws": self.n_fill_draws}
