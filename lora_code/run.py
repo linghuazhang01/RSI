@@ -963,6 +963,7 @@ class Run:
             from rse.guard import install_workspace_guard
             rse_guard = RH.guard_for(cfg)
             install_workspace_guard(ws, rse_guard)
+            ws.lineage_on = True    # iter-1: sandbox lineage (lora_code.tools) is recorded for rse launches only
         if tools_on_replicas(cfg) and not ws.devs:
             # (2026-11-22) only for the search: editor session k runs its tools on replica k mod n's GPU (an HF copy
             # of the current model and a weight store there), in the order of the editor endpoints; the copies load
@@ -1026,6 +1027,7 @@ class Run:
         rse_assign, rse_tools, rse_seeds, rse_reps = {}, {}, {}, {}
         if rse_on:                  # iter-0: thread -> arm (balanced per replica), per-arm chat tools behind the guard
             rse_assign = RH.assign_arms(cfg, ss["threads"], len(ev.endpoints))
+            RH.write_allocation(gd, cfg, rse_assign, rc.seed)   # iter-1: the fixed allocation, before any session
             rse_tools = {a: RH.chat_tools_for(ws, cfg, a, rse_guard, tools) for a in RH.arms(cfg)}
         ekw = editor_kwargs(cfg, server_args=main_server_args(cfg))
 

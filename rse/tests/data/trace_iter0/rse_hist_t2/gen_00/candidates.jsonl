@@ -1,0 +1,1 @@
+{"cid": "g00_t2_s00", "thread": 2, "artifact": {"modules": 5, "max_rank": 1, "edit": {"groups": [{"type": "mlp.down_proj", "n": 5, "layers": "15-19", "rank": "1", "rel_norm": "0.0426-0.0592"}]}}}

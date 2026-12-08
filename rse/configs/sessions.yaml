@@ -1,4 +1,4 @@
-# iter-0 editor sessions (research-plan/iter-0/plan.md §2.1-2.3): Paper B sessions-only launch with the RP interface
+# iter-1 editor sessions (research-plan/iter-1/plan.md; layout of research-plan/iter-0/plan.md §2.1-2.3): Paper B sessions-only launch with the RP interface
 # (FW-01's reconstruction of SELFWRITE's submitted interface: 30 tool rounds, no train_loss / compare, a tool-free
 # diagnosis turn), the screen = S (500 items, the only set the editor sees), nothing gated; candidates are scored
 # offline (rse/score.py). The scripts set rse.stage / rse.arms / search.threads per stage.
@@ -16,6 +16,11 @@ rse:
   stage: history
   arms: [none]
   manifest: rse/data/sets_v1.json
+decoding:                    # iter-1 C4: M_0 answers S at 64k (the scripts also pass these as --set after the profile's)
+  screen:
+    max_tokens: 65536
+  gate:
+    max_tokens: 65536
 search:
   threads: 8
   steps: 1

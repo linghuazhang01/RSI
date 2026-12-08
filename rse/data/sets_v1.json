@@ -2217,7 +2217,7 @@
    "ff9430b5feacc8ac0655b2cf63d4eecff37a44af538810c1b25c46369e10dcaa",
    "ff94aa383807f34ebe491e86ad989d47c2dbb46acac10a476e3e6c1c91d0e773"
   ],
-  "note": "Stage C only; no iter-0 step reads the id list (rse.sets.sealed_probe_ids: guard check)"
+  "note": "Stage C only; no iter-0 / iter-1 step reads the id list (the guard holds the per-id hashes)"
  },
  "forbidden_id_sha256": {
   "E_a": [

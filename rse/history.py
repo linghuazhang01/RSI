@@ -2,14 +2,21 @@
 directory its search_history / read_record tools read (presented as generation 0, rsicore.chat_tools layout:
 candidates.jsonl, programs/<cid>.py, feedback/<cid>.json).
 
-raw-native (SELFWRITE as is, problem ids removed): the 8 history editor candidates -- program (construction note
-  stripped: notes are the attr treatment), score = total gain Δacc@64k on E_a, feedback = accuracy, reference accuracy,
-  gain with 95% interval, fixed / broken item COUNTS (no ids). Prompt: the 2 best programs by total gain with gain,
-  interval and fixed / broken counts.
-attr: the experience notes (written by M_0) in the prompt; the evidence ledger to look up: every card (editor and
-  random) as feedback/<cid>.json with its construction note, and the aggregated tables as read_record('g00_ledger');
-  no programs.
-Both directories are scanned by the access guard after writing (no held-out problem id may be in them).
+Same construction information for both arms (iter-1 decision 13): for every history editor candidate both arms get
+the SAME text, rse.cards.construction_text = final program (construction note stripped) + verified construction trace
+(the recovered code only when the three-way check passed, else the sandbox lineage). raw-native reads it with
+read_record(cid, 'program'); attr reads it inside the card (read_record(cid, 'feedback')). The only difference between
+the arms stays the attribution (cards, ledger, notes; construction notes are part of the attr treatment).
+raw-native (SELFWRITE as is, problem ids removed): score = total gain Δacc@64k on E_a, feedback = accuracy, reference
+  accuracy, gain with 95% interval, mean fixed / broken item COUNTS (symmetric rule; no ids). Prompt: the 2 best
+  candidates' construction texts by total gain with gain, interval and fixed / broken counts.
+attr: the experience notes (written by M_0; card names mapped to the cids the tools show) in the prompt; the evidence
+  ledger to look up: every card (editor and random) as feedback/<cid>.json with its full construction note and the
+  construction text, and the aggregated tables as read_record('g00_ledger').
+Scans of what is ACTUALLY sent to each arm (prompt text + every file of its directory): held-out problem ids (access
+guard; S ids may appear inside an editor's own code) and word 8-gram / verbatim overlap with the E_a and P problem
+texts and answers; a hit stops the stage. The E_b check is the separate blind audit after publication (rse.notes).
+A digest of each arm's inputs is returned (recorded in the experience completion record).
 """
 from __future__ import annotations
 
@@ -39,15 +46,44 @@ def _write_dir(d: Path, recs: list[dict], programs: dict, feedback: dict):
         (d / "feedback" / f"{cid}.json").write_text(json.dumps(f, indent=1, ensure_ascii=False))
 
 
-def _scan(d: Path):
-    from rse.guard import AccessGuard
-    g = AccessGuard.from_manifest()
-    for p in d.rglob("*"):
+def _arm_texts(d: Path, prompt_file: Path) -> dict:
+    out = {str(prompt_file.name): prompt_file.read_text()}
+    for p in sorted(d.rglob("*")):
         if p.is_file():
-            g.check_text(p.read_text(), str(p))
+            out[str(p.relative_to(d.parent))] = p.read_text()
+    return out
 
 
-def build(score_dir: Path, card_dir: Path, out: Path) -> dict:
+def scan_arm(texts: dict, leak, guard) -> dict:
+    """ids (access guard) and E_a / P text overlap of everything one arm is sent; raises PermissionError on a hit."""
+    hits = {}
+    for name, t in texts.items():
+        h = guard.scan(t)
+        lk = leak.check(t) if leak is not None else []
+        if h or lk:
+            hits[name] = {"heldout_ids": h, "text_overlap": lk}
+    if hits:
+        raise PermissionError(f"rse access guard: experience scan refused ({list(hits)[:5]}: {list(hits.values())[:2]})")
+    return {"ok": True, "n_texts": len(texts)}
+
+
+def arm_digest(texts: dict) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    for k in sorted(texts):
+        h.update(k.encode())
+        h.update(texts[k].encode())
+    return h.hexdigest()
+
+
+def map_names(text: str, cid: dict) -> str:
+    """Card names (H_t01, HR_t03) -> the cids the editor's tools show (g00_h1, g00_r1)."""
+    import re
+    return re.sub(r"\b(?:[A-Za-z]+_t\d+)\b", lambda m: cid.get(m.group(0), m.group(0)), text)
+
+
+def build(score_dir: Path, card_dir: Path, out: Path, mock: bool = False) -> dict:
+    from rse.cards import construction_text
     cj = json.loads((Path(score_dir) / "candidates.json").read_text())
     cards = {c["card"]: c for c in json.loads((Path(card_dir) / "cards.json").read_text())}
     rows = [r for r in cj["rows"] if r["kind"] == "editor"]
@@ -58,7 +94,11 @@ def build(score_dir: Path, card_dir: Path, out: Path) -> dict:
     for r in rows:
         c = cards[r["name"]]
         g = c["numbers"]["total_gain"]
-        prog = N.strip(Path(r["program_file"]).read_text()) if Path(r["program_file"]).exists() else ""
+        if r.get("program_stripped") is None and Path(r["program_file"]).exists():
+            r = dict(r, program_stripped=N.strip(Path(r["program_file"]).read_text()))
+        prog = construction_text(r) or (r.get("program_stripped") or "")
+        if (c.get("trace") or {}).get("text") not in (None, prog):
+            raise SystemExit(f"rse.history: {r['name']}: the card's construction text differs from raw-native's")
         k = cid[r["name"]]
         recs.append({"cid": k, "thread": r["thread"], "step": 0, "program": f"programs/{k}.py",
                      "artifact": _sanitized_artifact(r) if r["status"] == "ok" else None,
@@ -69,7 +109,8 @@ def build(score_dir: Path, card_dir: Path, out: Path) -> dict:
                                         "samples_per_problem": 2, "accuracy_points": c["accuracy"]["cand"],
                                         "reference_accuracy_points": c["accuracy"]["ref"],
                                         "gain_points": round(g["mean"], 2), "gain_ci95_points": [round(g["lo"], 2), round(g["hi"], 2)],
-                                        "fixed_problems": c["topics"]["n_fixed"], "broken_problems": c["topics"]["n_broken"]},
+                                        "fixed_problems_mean": c["topics"]["n_fixed"], "broken_problems_mean": c["topics"]["n_broken"],
+                                        "fixed_broken_rule": c["topics"].get("rule")},
                   "status": r["status"]}
     raw_dir = out / "raw-native"
     _write_dir(raw_dir, recs, progs, fbs)
@@ -80,8 +121,10 @@ def build(score_dir: Path, card_dir: Path, out: Path) -> dict:
                f"(generation 0, no experience), each scored after its session on {n_items} held-out problems x 2 samples "
                "against the current model through a zero adapter (gain in accuracy points; 95% interval over problems). "
                f"search_history lists them as generation 0 (cids g00_h1 ... g00_h{n_ed}, score = gain / 100); "
-               "read_record(cid, 'program' | 'feedback') shows a program or its result.",
-               "The two best history programs by total gain:"]
+               "read_record(cid, 'program' | 'feedback') shows a program (the final program followed by the verified "
+               "construction trace of the edit it submitted) or its result.",
+               "The two best history programs (final program + construction trace) by total gain (fixed / broken = mean "
+               "counts over the reference replicas):"]
     for r in best:
         c = cards[r["name"]]
         raw_txt.append(f"### {cid[r['name']]}: gain {fmt_ci(c['numbers']['total_gain'])} points; fixed "
@@ -105,20 +148,25 @@ def build(score_dir: Path, card_dir: Path, out: Path) -> dict:
     fbs["g00_ledger"] = {"cid": "g00_ledger", "ledger": (Path(card_dir) / "ledger.md").read_text()}
     attr_dir = out / "attr"
     _write_dir(attr_dir, recs, {}, fbs)
-    notes = (Path(card_dir) / "notes.md").read_text()
+    allcid = dict(cid, **rcid)
+    notes = map_names((Path(card_dir) / "notes.md").read_text(), allcid)
     attr_txt = (f"Experience notes (written by the model itself from the attribution cards of the history pool: {n_ed} "
                 f"candidates of earlier independent sessions and {n_rnd} matched random directions, scored on held-out "
                 "problems; numbers are accuracy points with 95% intervals):\n\n" + notes.strip() +
                 "\n\nThe evidence ledger can be looked up with search_history / read_record: generation 0 lists every "
                 f"card (editor candidates g00_h1 ... g00_h{n_ed}, random directions g00_r1 ...; read_record(cid, 'feedback') "
-                "shows the full card with its construction note) and read_record('g00_ledger', 'feedback') shows the "
-                "aggregated tables. Programs are not part of the ledger.")
+                "shows the full card with its full construction note and its construction trace) and "
+                "read_record('g00_ledger', 'feedback') shows the aggregated tables. Each editor card includes that "
+                "candidate's construction text (its final program followed by the construction trace of its edit); "
+                "there are no separate program files (read_record(cid, 'program') is empty here).")
     (out / "attr.txt").write_text(attr_txt + "\n")
-    for d in (raw_dir, attr_dir):
-        _scan(d)
     from rse.guard import AccessGuard
+    from rse.notes import LeakIndex, problem_items
     g = AccessGuard.from_manifest()
-    for f in ("raw-native.txt", "attr.txt"):
-        g.check_text((out / f).read_text(), f)
-    return {"raw-native": {"dir": str(raw_dir), "text": str(out / "raw-native.txt")},
-            "attr": {"dir": str(attr_dir), "text": str(out / "attr.txt")}}
+    leak = LeakIndex(problem_items(mock, roles=("E_a", "P")))
+    res = {}
+    for arm, d in (("raw-native", raw_dir), ("attr", attr_dir)):
+        texts = _arm_texts(d, out / f"{arm}.txt")
+        res[arm] = {"dir": str(d), "text": str(out / f"{arm}.txt"), "scan": scan_arm(texts, leak, g),
+                    "inputs_sha256": arm_digest(texts)}
+    return res

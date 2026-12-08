@@ -7,10 +7,13 @@ from pathlib import Path
 
 EVAL_DIR = Path(__file__).resolve().parents[1]
 ROOT = EVAL_DIR.parent
-DATA_DIR = ROOT / "data"
+# RSI_DATA_VIEW (2026-12-08, rse iter-1): a read-only data root that replaces data/ for processed items and split files
+# of this process tree (an rse session launch reads an S-only view, rse/items.py); unset = data/ (Paper A / B, FW-01).
+_VIEW = os.environ.get("RSI_DATA_VIEW")
+DATA_DIR = Path(_VIEW).resolve() if _VIEW else ROOT / "data"
 PROC_DIR = DATA_DIR / "processed"
 SPLIT_DIR = DATA_DIR / "splits"
-RAW_DIR = DATA_DIR / "raw"
+RAW_DIR = ROOT / "data" / "raw"
 THIRD_PARTY = EVAL_DIR / "third_party"
 CACHE_DIR = EVAL_DIR / ".cache"
 

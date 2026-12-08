@@ -183,6 +183,27 @@ class GuardedChatTools:
         return res
 
 
+# ---------------------------------------------------------------- synthetic probes / sealed hash membership (iter-1)
+def synthetic_probes(guard: AccessGuard, k: int = 2) -> list[str]:
+    """k random 'dapo/<uuid>' ids registered as forbidden (role 'synthetic') in `guard`: the self-check probes the
+    sealed-style refusal with them, so the sealed id list itself is never read."""
+    import uuid
+    ids = [f"{guard.prefix}{uuid.uuid4()}" for _ in range(k)]
+    for i in ids:
+        guard.by_hash[_h(i)] = "synthetic"
+    return ids
+
+
+def sealed_membership(guard: AccessGuard, manifest: dict) -> dict:
+    """Every per-id sealed hash of the manifest is a forbidden hash of the guard (role 'sealed'), and their number is
+    the manifest's sealed size."""
+    hs = list((manifest.get("sealed") or {}).get("id_sha256") or [])
+    n = int((manifest.get("sealed") or {}).get("n") or 0)
+    missing = sum(1 for h in hs if guard.by_hash.get(h) != "sealed")
+    return {"ok": bool(hs) and missing == 0 and len(set(hs)) == n, "n_hashes": len(hs), "n_manifest": n,
+            "missing_from_guard": missing}
+
+
 # ---------------------------------------------------------------- self check
 def _refused(fn) -> tuple[bool, str]:
     try:

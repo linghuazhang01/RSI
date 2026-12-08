@@ -42,8 +42,9 @@ without the GPU tools; it never charges the generation's budgets, and its handle
 """
 from __future__ import annotations
 
-import json
 import functools
+import hashlib
+import json
 import math
 import re
 import threading
@@ -527,6 +528,7 @@ class Workspace:
             for h in [h for h, o in self._owner.items() if o == cid and h not in keep]:
                 self._h.pop(h, None)
                 self._owner.pop(h, None)
+                self._lin_table().pop(h, None)
         self._local.cid = None
         self._local.dev = None
         self._local.t0 = None
@@ -852,12 +854,205 @@ class Workspace:
             if name in self.ALWAYS_UNLOCKED:
                 with self._lock:
                     self._log(name, kwargs)
-                return fn(**kwargs)
+                res = fn(**kwargs)
+                self._record_lineage(name, kwargs, res)
+                return res
             with self._tool_lock():
                 self._log(name, kwargs)
-                return fn(**kwargs)
+                res = fn(**kwargs)
+                self._record_lineage(name, kwargs, res)
+                return res
         call.__name__ = name
         return call
+
+    # ------------------------------------------------------------------ lineage (rse iter-1, plan §3.2 / C7)
+    # OFF unless the launch has an `rse:` config block (lora_code.run sets ws.lineage_on = True for rse launches only;
+    # Paper B / FW-01 launches record and write nothing new). When on, every object handle a tool returns (LoRA 'L',
+    # weight edit 'W', svd 'S', acts 'A', vector 'T', incl. the vectors a tensor_compute call registers) gets one op
+    # record in the side table self._lin: {"h", "op", "args", "parents"}; parents = the handles named in the call's
+    # arguments (vector refs 'T5.dir' / 'A2.out_mean' count as their handle). acts records the module and the item ids
+    # (the train / screen items the editor may see). save_edit writes the saved object's op log to a SIDECAR file
+    # <name>.lineage.json after (and independently of) the save itself: a lineage failure never changes save_edit's
+    # result. Every save gets a version id; load_edit records {"name", "saved_by", "version"} and keeps the saved
+    # version's log once in a versions table (no nesting: a version loaded twice is stored once). Exports are
+    # size-capped (LIN_MAX_BYTES; an oversized log is replaced by {"truncated": true} and is unverifiable).
+    LIN_MAX_NODES = 4000
+    LIN_MAX_LIST = 512
+    LIN_MAX_BYTES = 2_000_000
+
+    def _lin_table(self) -> dict:
+        t = self.__dict__.get("_lin")
+        if t is None:
+            t = self.__dict__.setdefault("_lin", {})
+        return t
+
+    def _lin_versions(self) -> dict:
+        t = self.__dict__.get("_lin_ver")
+        if t is None:
+            t = self.__dict__.setdefault("_lin_ver", {})
+        return t
+
+    def _lin_refs(self, x, out: set, depth: int = 0):
+        if depth > 4:
+            return
+        if isinstance(x, str):
+            h = x.split(".", 1)[0] if "." in x else x
+            if h in self._lin_table() or h in self._h:
+                out.add(h)
+        elif isinstance(x, dict):
+            for v in x.values():
+                self._lin_refs(v, out, depth + 1)
+        elif isinstance(x, (list, tuple)):
+            for v in list(x)[: self.LIN_MAX_LIST]:
+                self._lin_refs(v, out, depth + 1)
+
+    def _lin_arg(self, k, v):
+        if isinstance(v, bool) or v is None or isinstance(v, (int, float)):
+            return v
+        if isinstance(v, str):
+            if k == "code" or len(v) > 200:
+                return {"sha256": hashlib.sha256(v.encode()).hexdigest()[:16], "chars": len(v)}
+            return v
+        if isinstance(v, (list, tuple)):
+            v = list(v)
+            if all(isinstance(x, (int, float, str, bool)) or x is None for x in v[: self.LIN_MAX_LIST]):
+                out = [x if not isinstance(x, str) or len(x) <= 200 else x[:200] for x in v[: self.LIN_MAX_LIST]]
+                return out if len(v) <= self.LIN_MAX_LIST else {"first": out, "n": len(v)}
+        if isinstance(v, dict):
+            return {str(a): self._lin_arg(a, b) for a, b in list(v.items())[:64]}
+        return repr(v)[:200]
+
+    @staticmethod
+    def _lin_result_handles(res) -> list[str]:
+        if not isinstance(res, dict):
+            return []
+        out = []
+        for k in ("lora", "edit", "handle"):
+            if isinstance(res.get(k), str):
+                out.append(res[k])
+        if isinstance(res.get("vector"), str):
+            out.append(res["vector"].split(".", 1)[0])
+        vs = res.get("vectors")                      # tensor_compute: {"vectors": {name: "T5.name"}}
+        if isinstance(vs, dict):
+            for ref in vs.values():
+                if isinstance(ref, str) and ref.split(".", 1)[0] not in out:
+                    out.append(ref.split(".", 1)[0])
+        return out
+
+    def _record_lineage(self, name, kwargs, res) -> None:
+        if not self.__dict__.get("lineage_on"):
+            return
+        try:
+            hs = self._lin_result_handles(res)
+            if not hs or name in ("save_edit", "list_edits", "drop_edit"):
+                return
+            with self._lock:
+                parents: set = set()
+                skip = {"name"} if name == "load_edit" else set()
+                for k, v in (kwargs or {}).items():
+                    if k not in skip:
+                        self._lin_refs(v, parents)
+                args = {str(k): self._lin_arg(k, v) for k, v in (kwargs or {}).items()}
+                extra = {}
+                if name == "acts":
+                    ids = (kwargs or {}).get("ids")
+                    if ids is None and (kwargs or {}).get("source", "prompt") == "prompt":
+                        try:
+                            ids = list(self.train.ids())[:64]
+                        except Exception:  # noqa: BLE001
+                            ids = None
+                    if isinstance(ids, (str, int)):
+                        ids = [ids]
+                    extra["items"] = [str(i) for i in ids][: self.LIN_MAX_LIST] if ids is not None else None
+                    extra["n_items"] = len(ids) if ids is not None else None
+                if name == "tensor_compute" and isinstance(res.get("vectors"), dict):
+                    extra["vectors"] = sorted(str(k) for k in res["vectors"])[:64]
+                if name == "load_edit":
+                    extra["loaded"] = self._lin_load_record((kwargs or {}).get("name"))
+                for h in hs:
+                    if h in parents:
+                        continue
+                    self._lin_table()[h] = {"h": h, "op": name, "args": args, "parents": sorted(parents), **extra}
+        except Exception:  # noqa: BLE001 - lineage is bookkeeping: never fail a tool call over it
+            pass
+
+    def _lin_load_record(self, name) -> dict:
+        """{"name", "saved_by", "version"} of a load_edit; the saved version's log (and every version it references)
+        goes into the versions table once."""
+        try:
+            _, pm = self._saved_paths(name)
+            meta = json.loads(pm.read_text())
+            side = json.loads(pm.with_name(pm.name[:-len(".meta.json")] + ".lineage.json").read_text())
+            ver = side.get("version")
+            if not ver:
+                raise ValueError("sidecar without a version")
+            tab = self._lin_versions()
+            for v, lin in (side.get("versions") or {}).items():
+                tab.setdefault(v, lin)
+            tab.setdefault(ver, side.get("lineage"))
+            return {"name": name, "saved_by": meta.get("saved_by"), "version": ver}
+        except Exception as e:  # noqa: BLE001
+            return {"name": name, "version": None, "error": type(e).__name__}
+
+    def lineage(self, handle) -> list[dict]:
+        """Op log of a handle: its ancestors' records then its own (parents first); [] when unknown or off."""
+        if not self.__dict__.get("lineage_on"):
+            return []
+        try:
+            if isinstance(handle, dict):
+                handle = handle.get("lora") or handle.get("edit")
+            tab = self._lin_table()
+            with self._lock:
+                out, seen = [], set()
+
+                def visit(h, depth=0):
+                    if h in seen or h not in tab or len(out) >= self.LIN_MAX_NODES or depth > 500:
+                        return
+                    seen.add(h)
+                    node = tab[h]
+                    for p in node.get("parents") or []:
+                        visit(p, depth + 1)
+                    out.append(json.loads(json.dumps(node, default=str)))
+                visit(handle)
+                return out
+        except Exception:  # noqa: BLE001
+            return []
+
+    def lineage_export(self, handle) -> dict:
+        """{"lineage": [...], "versions": {version: lineage}} with every version the log references (transitively)
+        once; {"truncated": True, ...} when it exceeds LIN_MAX_NODES / LIN_MAX_BYTES (unverifiable downstream)."""
+        lin = self.lineage(handle)
+        tab = self._lin_versions()
+        vers, todo = {}, [n for n in lin if n.get("op") == "load_edit"]
+        while todo:
+            n = todo.pop()
+            v = (n.get("loaded") or {}).get("version")
+            if not v or v in vers or v not in tab:
+                continue
+            vers[v] = tab[v]
+            todo += [x for x in (tab[v] or []) if isinstance(x, dict) and x.get("op") == "load_edit"]
+        out = {"lineage": lin, "versions": vers}
+        size = len(json.dumps(out, default=str))
+        if len(lin) >= self.LIN_MAX_NODES or size > self.LIN_MAX_BYTES:
+            return {"truncated": True, "n_nodes": len(lin), "bytes": size, "lineage": [], "versions": {}}
+        return out
+
+    def _write_lineage_sidecar(self, handle, name, pm: Path) -> None:
+        """save_edit's op log -> <name>.lineage.json (a new version id per save); never raises."""
+        if not self.__dict__.get("lineage_on"):
+            return
+        side = pm.with_name(pm.name[:-len(".meta.json")] + ".lineage.json")
+        try:                                         # a stale sidecar of an earlier save of this name never survives
+            side.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            exp = self.lineage_export(handle)
+            body = json.dumps(exp, sort_keys=True, default=str)
+            ver = f"{name}@" + hashlib.sha256((body + str(self._cid()) + str(time.time_ns())).encode()).hexdigest()[:12]
+            write_json(side, {"version": ver, **exp})
+        except Exception:  # noqa: BLE001 - bookkeeping: the save itself already succeeded
+            pass
 
     # ------------------------------------------------------------------ info tools
     def t_modules(self, layer=None, leaf=None, group=None):
@@ -1752,6 +1947,7 @@ class Workspace:
         meta = {"name": name, "kind": kind, "modules": len(obj.modules()), "max_rank": obj.max_rank(),
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "tools": tools, "saved_by": str(self._cid())}
         write_json(pm, meta)
+        self._write_lineage_sidecar(handle, name, pm)   # rse iter-1 only (lineage_on); independent of the save
         return {k: meta[k] for k in ("name", "kind", "modules", "max_rank")}
 
     def t_load_edit(self, name):
@@ -1791,7 +1987,7 @@ class Workspace:
         p, pm = self._saved_paths(name)
         if not pm.exists():
             raise KeyError(f"no saved object {name!r} for this candidate")
-        for x in (p, pm):
+        for x in (p, pm, pm.with_name(pm.name[:-len(".meta.json")] + ".lineage.json")):   # + rse lineage sidecar
             x.unlink(missing_ok=True)
         return {"dropped": name}
 
@@ -2742,6 +2938,7 @@ def program_build(ws: Workspace, program: str, cid: str, *, timeout_s: int, mem_
             if not ok:
                 return None, "sandbox checks failed: " + "; ".join(rep["errors"][:8])
             path = ws.save_candidate(cid, lo)
+            _write_lineage(ws, cid, res.result)
         tools = ws.tool_log.get(cid, [])
         art = {"cid": cid, "path": str(path), "keep": not lo.modules(), "modules": len(lo.modules()),
                "max_rank": lo.max_rank(), "digest": lo.digest(), "kind": getattr(lo, "kind", "lora"),
@@ -2763,6 +2960,24 @@ def program_build(ws: Workspace, program: str, cid: str, *, timeout_s: int, mem_
                        dict(rec or ws.session_record(cid), cid=cid, isolated=ws._isolated))
         except Exception:           # noqa: BLE001 - bookkeeping must not fail a build
             pass
+
+
+def _write_lineage(ws: Workspace, cid: str, result) -> None:
+    """rse iter-1 (plan §3.2): the op log of the returned handle -> <out_dir>/lineage/<cid>.json (best effort; rse
+    launches only: nothing is written unless ws.lineage_on)."""
+    if not ws.__dict__.get("lineage_on"):
+        return
+    try:
+        h = None
+        if isinstance(result, dict):
+            h = result.get("lora") if isinstance(result.get("lora"), str) else result.get("edit")
+        elif isinstance(result, str):
+            h = result
+        if not isinstance(h, str):
+            return
+        write_json(Path(ws.out_dir) / "lineage" / f"{cid}.json", {"cid": cid, "handle": h, **ws.lineage_export(h)})
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail a build
+        pass
 
 
 BUDGET_EXHAUSTED = "budget exhausted (candidate outcome): "

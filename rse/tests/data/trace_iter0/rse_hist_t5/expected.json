@@ -1,0 +1,21 @@
+{
+ "loaded_name": "lora_final_candidate",
+ "rounds": [
+  10,
+  28,
+  29,
+  30
+ ],
+ "loads": [
+  [
+   "lora_math_trunc_fix",
+   1
+  ],
+  [
+   "lora_math_trunc_fix_final",
+   1
+  ]
+ ],
+ "literals": [],
+ "n_saves": 1
+}

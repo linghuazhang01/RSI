@@ -1,0 +1,1 @@
+{"cid": "g00_t5_s00", "thread": 5, "artifact": {"modules": 16, "max_rank": 3, "edit": {"groups": [{"type": "self_attn.o_proj", "n": 8, "layers": "3,7,11,15,19,23,27,31", "rank": "2-3", "rel_norm": "0.0131-0.0346"}, {"type": "self_attn.q_proj", "n": 8, "layers": "3,7,11,15,19,23,27,31", "rank": "2-3", "rel_norm": "0.0242-0.0316"}]}}}

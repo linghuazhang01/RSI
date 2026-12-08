@@ -14,6 +14,7 @@ and round 1 in Paper B, so the two sets are independent draws (different seeds; 
 Paper A's KL set is not a subset of Paper B's training set).
 """
 import json
+import os
 import random
 from pathlib import Path
 
@@ -53,6 +54,13 @@ _BUILT: dict[str, list[str]] = {}                   # eval set -> its ids, once 
 def build_eval_set(name: str) -> list[str]:
     """Build (data/scripts/build_eval_target.py; a no-op when up to date) the eval-set dataset `name` into
     data/processed/<name>.jsonl + data/splits/<name>/pool.json, once per process; returns its sorted ids."""
+    view = os.environ.get("RSI_DATA_VIEW")
+    if view and name not in _BUILT:
+        # rse iter-1: a prepared read-only data view (rse/items.py) is never (re)built; its split files are the truth
+        p = Path(view).resolve() / "splits" / name / "pool.json"
+        if not p.exists():
+            raise SystemExit(f"rsicore.draws: RSI_DATA_VIEW={view} has no {name} split ({p})")
+        _BUILT[name] = json.loads(p.read_text())
     if name not in _BUILT:
         import importlib.util
         spec = importlib.util.spec_from_file_location("build_eval_target",

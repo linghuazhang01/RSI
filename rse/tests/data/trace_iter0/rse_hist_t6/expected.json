@@ -1,0 +1,15 @@
+{
+ "loaded_name": "lora_final",
+ "rounds": [
+  28,
+  30
+ ],
+ "loads": [
+  [
+   "lora_combined_small",
+   1
+  ]
+ ],
+ "literals": [],
+ "n_saves": 2
+}

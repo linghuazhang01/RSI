@@ -14,7 +14,8 @@ from pathlib import Path
 LORA_DIR = Path(__file__).resolve().parent
 REPO = LORA_DIR.parent
 EVAL_DIR = REPO / "eval"
-DATA_DIR = REPO / "data"
+# RSI_DATA_VIEW (rse iter-1, see eval/evallib/common.py): the data root of an rse session launch (an S-only view)
+DATA_DIR = Path(os.environ["RSI_DATA_VIEW"]).resolve() if os.environ.get("RSI_DATA_VIEW") else REPO / "data"
 PROC_DIR = DATA_DIR / "processed"
 
 

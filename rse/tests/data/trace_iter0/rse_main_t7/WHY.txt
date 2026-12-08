@@ -1,0 +1,1 @@
+iter-0 rse_main thread 7: plain load. Trimmed to the run_python tool rows of editor/thread_7.jsonl (args, content, round, ts); program verbatim; candidates.jsonl row reduced to the artifact module groups; diagnostics.json reduced to the module table.

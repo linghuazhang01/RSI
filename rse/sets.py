@@ -14,9 +14,10 @@ Draw: candidates = sorted(pool - excluded); for role in DRAW_ORDER: sorted(rando
 n)), rest -= drawn. A pool too small for the sizes raises.
 
 The sealed test set (Stage C only): its id list is written to rse/data/sealed/sealed_test_ids.json and the manifest
-keeps its SHA-256 and per-id SHA-256 hashes (for the access guard). No iter-0 step reads the id list; the only reader
-is sealed_probe_ids(), used by the access-isolation check to pass a few sealed ids to the editor's tools and see them
-refused (plan §2.1 check 2).
+keeps its SHA-256 and per-id SHA-256 hashes (for the access guard). iter-1: no stage reads the id list (the access
+self-check uses synthetic forbidden ids plus the hash membership of the manifest's sealed hashes, rse.guard).
+`sets --check` re-derives the whole draw from the pool in memory (the sealed ids included, never written or used);
+the stage scripts run `sets --verify` instead, which checks the stored role files against the manifest hashes only.
 """
 from __future__ import annotations
 
@@ -108,7 +109,7 @@ def manifest_of(d: dict) -> dict:
     m["roles"] = {r: ids for r, ids in d["roles"].items() if r != "sealed"}
     m["sealed"] = {"n": len(sealed), "sha256": d["sha256"]["sealed"], "file": str(C.SEALED_FILE.relative_to(C.REPO)),
                    "id_sha256": sorted(id_hash(i) for i in sealed),
-                   "note": "Stage C only; no iter-0 step reads the id list (rse.sets.sealed_probe_ids: guard check)"}
+                   "note": "Stage C only; no iter-0 / iter-1 step reads the id list (the guard holds the per-id hashes)"}
     m["forbidden_id_sha256"] = {r: sorted(id_hash(i) for i in d["roles"][r]) for r in C.FORBIDDEN_ROLES
                                 if r != "sealed"}
     m["forbidden_id_sha256"]["sealed"] = m["sealed"]["id_sha256"]
@@ -158,22 +159,30 @@ def role_file(name: str, manifest: Path = C.MANIFEST) -> Path:
     return p
 
 
-def sealed_probe_ids(k: int = 3, manifest: Path = C.MANIFEST) -> list[str]:
-    """A few sealed ids for the access-isolation check ONLY (plan §2.1 check 2: the editor's tools are called with
-    sealed ids and must refuse). Never their items, answers or scores."""
-    p = manifest.parent / "sealed" / "sealed_test_ids.json"
-    ids = json.loads(p.read_text())
-    if sha(ids) != load(manifest)["sealed"]["sha256"]:
-        raise RuntimeError(f"{p} does not match the manifest's sealed sha256")
-    return sorted(ids)[:k]
+def verify_files(manifest: Path = C.MANIFEST) -> dict:
+    """The stored role files (roles/<role>.json; sealed excluded) against the manifest's hashes, without re-deriving
+    the draw (no sealed id is materialised)."""
+    d = load(manifest)
+    bad = []
+    for r in d["roles"]:
+        try:
+            role_file(r, manifest)
+        except (RuntimeError, OSError, ValueError) as e:
+            bad.append(f"{r}: {e}")
+    return {"ok": not bad, "problems": bad, "roles": sorted(d["roles"])}
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--verify", action="store_true")
     ap.add_argument("--manifest", default=str(C.MANIFEST))
     a = ap.parse_args(argv)
+    if a.verify and not (a.write or a.check):
+        r = verify_files(Path(a.manifest))
+        print(json.dumps(r))
+        return 0 if r["ok"] else 1
     d = build()
     man = Path(a.manifest)
     if a.write:

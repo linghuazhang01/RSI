@@ -30,6 +30,7 @@
 """
 import argparse
 import hashlib
+import os
 import json
 import math
 import random
@@ -74,6 +75,9 @@ class Mock:
                       "completions": 0, "lora_loads": 0}
         self.tasks = load_tasks(yaml.safe_load(open(EVAL_DIR / "configs" / "tasks.yaml")))
         names = [t for t in (a.tasks.split(",") if a.tasks else TRAIN_TASKS) if t]
+        if os.environ.get("RSI_DATA_VIEW"):
+            # a restricted data view (rse iter-1: S only) holds a subset of the datasets: index only those present
+            names = [n for n in names if (PROC_DIR / f"{self.tasks[n].dataset}.jsonl").exists()]
         self.index = self._index(names)
         self.items: dict[str, dict] = {}
         self.if_ok: dict[str, bool] = {}

@@ -104,9 +104,12 @@ def test_guard_refuses_heldout_ids_and_scans_text():
             g.check_ids([roles[r][0]], "acts")
         assert g.scan(f"look at {roles[r][3]} please") == [r]
         assert g.role_of(roles[r][0].split("/", 1)[1]) == r          # bare uuid form too
-    sealed = SE.sealed_probe_ids(2)
+    synth = GU.synthetic_probes(g, 2)                                # the sealed list itself is never read
     with pytest.raises(PermissionError):
-        g.check_ids(sealed, "train_example")
+        g.check_ids(synth, "train_example")
+    mem = GU.sealed_membership(g, SE.load())
+    assert mem["ok"] and mem["missing_from_guard"] == 0 and mem["n_hashes"] == mem["n_manifest"] > 0
+    assert not hasattr(SE, "sealed_probe_ids")
     g.check_ids(roles["S"][:5], "acts")                               # S passes
     assert g.scan(json.dumps(roles["S"][:5])) == []
 
@@ -122,7 +125,7 @@ def test_install_workspace_guard_and_selfcheck():
         ws.t_acts("layers.1.mlp.down_proj", ids=[roles["E_b"][0]])
     with pytest.raises(PermissionError, match="result would contain"):
         ws.t_screen_output(id=roles["S"][0] + " " + roles["E_b"][1])   # output scan: a held-out id in the result
-    probes = {"E_a": roles["E_a"][:1], "E_b": roles["E_b"][:1], "sealed": SE.sealed_probe_ids(1)}
+    probes = {"E_a": roles["E_a"][:1], "E_b": roles["E_b"][:1], "synthetic": GU.synthetic_probes(g, 1)}
     rep = GU.selfcheck(ws, {}, g, probes, roles["S"][0], module="layers.1.mlp.down_proj")
     assert rep["pass"] and rep["n_refused"] == rep["n_calls"] == 9 and rep["positive_control"]["ok"]
 
@@ -174,8 +177,9 @@ def test_note_extract_validate_strip():
     noexp = dict(GOOD, 预期="it will be better")
     msg = N.check_program(_prog(noexp))
     assert "gain:" in msg and "length:" in msg
-    long = dict(GOOD, 诊断="word " * 400)
+    long = dict(GOOD, 诊断="word " * 1100)            # iter-1 C8: at most 1,000 tokens (iter-0: 300)
     assert "too long" in N.check_program(_prog(long))
+    assert N.check_program(_prog(dict(GOOD, 诊断="word " * 400))) is None
     assert "dict literal" in N.check_program("CONSTRUCTION_NOTE = dict(a=1)\ndef main(api):\n    return 1\n")
     assert N.freeze(GOOD) == N.freeze(dict(GOOD))
 
@@ -277,8 +281,10 @@ def test_conservative_s_and_vs_random_formulas():
     b = R.boot(lambda d: 100 * d.mean(), [d64], idx)
     assert b["mean"] == pytest.approx(25.0) and b["lo"] <= 25.0 <= b["hi"]
     assert R.boot(lambda d: 100 * d.mean(), [np.array([0.1, -0.1, 0.0, 0.05])], idx)["tag"] == C.INSUFFICIENT
-    fb = R.fixed_broken(np.array([1.0, 0.0, 0.5]), np.array([0.0, 1.0, 0.5]), np.array([0, 0.5, 0]),
-                        np.array([0.5, 0, 0]), ["x", "y", "z"], {"x": "algebra", "y": "geometry"})
+    # candidate (acc, trunc) vs one reference replica (acc, trunc): symmetric 2-vs-2 sample comparison
+    fb = R.fixed_broken(np.array([1.0, 0.0, 0.5]), np.array([0.0, 1.0, 0.5]),
+                        [(np.array([0.0, 1.0, 0.0]), np.array([0.5, 0, 0]))], ["x", "y", "z"],
+                        {"x": "algebra", "y": "geometry"})
     assert fb["fixed"] == {"algebra": 1} and fb["broken"] == {"geometry": 1}
     assert fb["did_not_finish"] == {"fixed_ref_unfinished": 1, "broken_cand_unfinished": 1}
 
@@ -320,8 +326,9 @@ def test_notes_validator_leak_numbers_insufficient_length():
     allowed = NO.allowed_numbers(CARDS, LEDGER)
     leak = NO.LeakIndex({"dapo/1111": {"prompt": "Find the number of ordered pairs of positive integers whose sum is "
                                                  "twenty and whose product is a perfect square", "reference": "\\frac{3}{7}x"}})
-    good = ("- [编辑类] late down_proj → 有效 → +2.10 [+0.40, +3.80]（n=3） → 中置信度\n"
-            "- [流程类] 先诊断 → 可能有效 → +1.25 [-0.50, +3.00] 证据不足 → 低置信度")
+    # iter-1 rules (plan §3.3): support n=k on every entry, the actual layer set, at least half "可以尝试"
+    good = ("- [编辑类] 第 30-32 层 down_proj → 有效 → +2.10 [+0.40, +3.80]（n=3） → 方向: 尝试，中置信度\n"
+            "- [流程类] 先诊断 → 可能有效 → +1.25 [-0.50, +3.00] 证据不足（n=8） → 方向: 避免，低置信度，跳过诊断")
     v = NO.validate(good, allowed, leak)
     assert v["ok"], v
     v = NO.validate(good.replace("+2.10", "+2.70"), allowed, leak)
@@ -334,7 +341,8 @@ def test_notes_validator_leak_numbers_insufficient_length():
     assert NO.validate(good + " \\frac{3}{7}x", allowed, leak)["leak"]
     assert NO.validate(good + " see 1111", allowed, NO.LeakIndex({"dapo/1111": {"prompt": "", "reference": ""}}))["leak"]
     assert NO.validate(good + " 词" * 1600, allowed, leak)["length"]
-    v = NO.validate("- [编辑类] a → b → +1.25 → c\n- [编辑类] a → b → +1.25 → c\n- [编辑类] a → b → +1.25 → c", allowed, leak)
+    v = NO.validate("- [编辑类] a → b → +1.25 n=3 → 方向: 尝试\n- [编辑类] a → b → +1.25 n=3 → 方向: 尝试\n"
+                    "- [编辑类] a → b → +1.25 n=3 → 方向: 尝试", allowed, leak)
     assert any("[流程类]" in x for x in v["format"])
 
 
@@ -342,9 +350,14 @@ def test_write_notes_retries_then_fails(tmp_path, monkeypatch):
     (tmp_path / "cards.md").write_text(CARDS)
     (tmp_path / "ledger.md").write_text(LEDGER)
     (tmp_path / "ledger.json").write_text(json.dumps({"by_edit": [], "by_process": []}))
-    (tmp_path / "cards.json").write_text(json.dumps([{"kind": "editor"}, {"kind": "random"}]))
-    monkeypatch.setattr(NO, "problem_items", lambda mock: {})
-    good = ("- [编辑类] late → ok → +2.10 [+0.40, +3.80] → 中\n- [流程类] diag → maybe → +1.25 [-0.50, +3.00] 证据不足 → 低")
+    (tmp_path / "cards.json").write_text(json.dumps([{"card": "H_t00", "kind": "editor", "edit": {"layers": [30, 31, 32]},
+                                                      "numbers": {"d64": {"mean": 1.25, "lo": -0.5, "hi": 3.0}}},
+                                                     {"card": "R_t00", "kind": "random"}]))
+    (tmp_path / "ledger.json").write_text(json.dumps({"by_edit": [{"id": "E1", "cards": ["H_t00"], "lo": 0.4, "hi": 3.8,
+                                                                   "mean": 2.1, "n": 1}], "by_process": []}))
+    monkeypatch.setattr(NO, "problem_items", lambda mock, roles=None: {})
+    good = ("- [编辑类] 第 30-32 层 → ok → +2.10 [+0.40, +3.80] 证据不足 n=1 → 方向: 尝试 依据 E1\n"
+            "- [流程类] diag → maybe → +1.25 [-0.50, +3.00] 证据不足 n=1 → 方向: 避免 依据 H_t00")
     calls = []
 
     def writer(msgs):
@@ -376,12 +389,22 @@ def test_arm_assignment_balanced_and_replicas_paired():
         rows.append({"name": f"AT_t{k:02d}", "arm": "attr", "kind": "editor", "status": "ok" if k else "failed"})
         rows.append({"name": f"RA_t{k:02d}", "arm": "random-attr", "kind": "random", "paired_with": f"AT_t{k:02d}",
                      "status": "ok" if k else "source_failed"})
-    rep = assign_replicas(rows, 7)
-    for k in range(1, 12):
-        assert rep[f"RA_t{k:02d}"] == rep[f"AT_t{k:02d}"]
-    assert "AT_t00" not in rep and "RA_t00" not in rep
-    loads = [sum(1 for v in rep.values() if v == r) for r in range(7)]
-    assert max(loads) - min(loads) <= 2
+    order = [3, 0, 6, 1, 5, 2, 4]                                # a pre-registered (frozen) replica order
+    for o in (None, order):
+        rep = assign_replicas(rows, 7, o)
+        for k in range(12):
+            assert rep[f"RA_t{k:02d}"] == rep[f"AT_t{k:02d}"]   # random-attr stays with its attr source
+        # decision 3: every ALLOCATED row gets a replica (outcome-independent), failures included
+        assert "AT_t00" in rep and "RA_t00" in rep and len(rep) == len(rows)
+        per = {arm: [sum(1 for r in rows if r["arm"] == arm and rep[r["name"]] == k) for k in range(7)]
+               for arm in ("raw-native", "attr", "random-attr")}
+        # audit round 2 B8: both editor arms get the SAME quota on every replica (remainder on the same replicas)
+        assert per["raw-native"] == per["attr"] == per["random-attr"], per
+        assert max(per["attr"]) - min(per["attr"]) <= 1
+        first = (o or list(range(7)))[: 12 % 7]
+        assert all(per["attr"][k] == 2 for k in first) and sum(per["attr"]) == 12
+    with pytest.raises(SystemExit, match="permutation"):
+        assign_replicas(rows, 7, [0, 0, 1, 2, 3, 4, 5])
 
 
 def test_rewrite_system_and_profile():
@@ -422,14 +445,16 @@ def test_editor_rejects_submission_without_note_then_accepts_repair(tmp_path):
 def test_mock_end_to_end(tmp_path):
     """Every stage of scripts/rse in mock mode, ending in the decision report."""
     import subprocess
-    env = dict(os.environ, RSE_OUT=str(tmp_path / "rse_mock"), RSE_N_BOOT="100")
+    env = dict(os.environ, RSE_OUT_BASE=str(tmp_path), RSE_N_BOOT="100")     # iter-1: one dir per scenario
     env.pop("FW01_MODEL", None)
-    r = subprocess.run(["bash", str(REPO / "scripts" / "rse" / "mock_e2e.sh")], env=env, capture_output=True, text=True,
-                       timeout=900)
+    env.pop("RSE_OUT", None)
+    r = subprocess.run(["bash", str(REPO / "scripts" / "rse" / "mock_e2e.sh"), "healthy"], env=env, capture_output=True,
+                       text=True, timeout=900)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
-    rep = (tmp_path / "rse_mock" / "analysis" / "report.md").read_text()
+    out = tmp_path / "healthy" / "rse_mock"
+    rep = (out / "analysis" / "report.md").read_text()
     assert "触发的分支" in rep and "MOCK RUN" in rep
-    sm = json.loads((tmp_path / "rse_mock" / "smoke" / "report" / "smoke_report.json").read_text())
+    sm = json.loads((out / "smoke" / "report" / "smoke_report.json").read_text())
     assert sm["pass"]
-    an = json.loads((tmp_path / "rse_mock" / "analysis" / "analysis.json").read_text())
+    an = json.loads((out / "analysis" / "analysis.json").read_text())
     assert an["arms"]["attr"]["k"] == 12 and an["arms"]["raw-native"]["k"] == 12 and an["arms"]["random-attr"]["k"] == 12
