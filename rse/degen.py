@@ -304,7 +304,7 @@ def run_calibration(out_dir: Path, model_path: str | None, gpus: list[int], mock
             from lora_code.primitives.weights import WeightStore
             from rsicore.config import resolve_model
 
-            from rse.score import zero_lora
+            from rse.score import MAX_LORAS, zero_lora
             mp = Path(resolve_model(str(model_path)))
             store = WeightStore(mp)
             ad = out_dir / "adapters"
@@ -314,7 +314,9 @@ def run_calibration(out_dir: Path, model_path: str | None, gpus: list[int], mock
             for k, lo in enumerate(tiny):
                 save_peft(lo, ad / f"tiny_{k}", store, base_model=str(mp), dtype="bfloat16")
             save_peft(broken, ad / "guard_broken", store, base_model=str(mp), dtype="bfloat16")
-            srvs = start_servers(mp, gpus, out_dir, max_loras=4, extra=C.profile().server_args())
+            # the same fixed --max-loras as every scoring launch (rse.score.MAX_LORAS; >= the 2 adapters per replica
+            # loaded here; not part of the runtime identity): the later scoring starts can reuse the compile cache
+            srvs = start_servers(mp, gpus, out_dir, max_loras=MAX_LORAS, extra=C.profile().server_args())
             n = len(srvs)
             for k in range(7):
                 rep_of[f"zero_r{k}"] = k % n

@@ -13,7 +13,9 @@ Any failed check stops at engineering repair (the idea is not changed).
   5 throughput  GPU-hours per trajectory from the per-pass throughput ledgers (rse.score: seconds and NEW trajectories
                 recorded when the work was done; a rerun of a complete stage adds nothing) vs the plan's 0.00335; more
                 than 30% above -> STOP and write report/throughput_stop.json. Continuing needs the user's confirmation
-                of THIS on-disk report: RSE_CONFIRM_THROUGHPUT=<value>@<sha256[:16] of throughput_stop.json>
+                of THIS on-disk report: RSE_CONFIRM_THROUGHPUT=<value>@<sha256[:16] of throughput_stop.json>.
+                Appended to the check's report, descriptive only (no rule reads it): generation_only_descriptive =
+                GPU-h of the generation phase alone and busy replica-hours per new trajectory
   6 guard       iter-1: the v3 calibration exists (stable set re-derived from its 8 x 20 parent runs, hash = the run
                 lock's); 7 zero adapters + 3 tiny random directions pass, the broken adapter is rejected
   7 trace       iter-1: every built candidate has a sandbox lineage; a FIXED load-chain probe (save / load / save
@@ -188,7 +190,55 @@ def ledger_problems(score_dirs: list[Path]) -> list[str]:
     return bad
 
 
+def generation_only(score_dirs: list[Path]) -> dict:
+    """DESCRIPTIVE ONLY (never read by the stop rule, the confirmation or the authorization): from the 'descriptive'
+    field of the settled ledger lines (rse.score.phase_record), the GPU-hours of the generation phase alone (natural +
+    BF generation run x GPUs; without export, server start, adapter loads, guard, topic labels, job start-up) and the
+    busy replica-hours (>= 1 generation request in flight on that replica), each per NEW trajectory of the same
+    lines. Lines without the field (killed and settled later, or older code) are counted in `lines_without_timing`."""
+    from rse import score as SC
+    gen_h = busy_h = 0.0
+    n_all = n_gen = n_busy = 0
+    lines = missing = no_busy = 0
+    for d in score_dirs:
+        for e in SC.ledger_entries(Path(d)):
+            if e["type"] != "close":
+                continue
+            lines += 1
+            new = int(e.get("new_trajectories") or 0)
+            n_all += new
+            ds = e.get("descriptive") or {}
+            if ds.get("generation_seconds") is None:
+                missing += 1
+                continue
+            gen_h += float(ds["generation_seconds"]) * int(e.get("gpus") or 0) / 3600
+            n_gen += new
+            if ds.get("busy_replica_seconds") is None:
+                no_busy += 1
+            else:
+                busy_h += float(ds["busy_replica_seconds"]) / 3600
+                n_busy += new
+    return {"note": "descriptive only: NOT used by the throughput stop rule above (which uses the full pass time incl. "
+                    "export, server start and guard); for the user's judgement of a stop",
+            "generation_gpu_hours": round(gen_h, 4), "new_trajectories_with_timing": n_gen,
+            "generation_gpu_h_per_trajectory": (gen_h / n_gen) if n_gen else None,
+            "busy_replica_hours": round(busy_h, 4) if lines - missing - no_busy > 0 else None,
+            "busy_replica_h_per_trajectory": (busy_h / n_busy) if n_busy else None,
+            "plan_estimate": C.GPU_H_PER_TRAJ_EST, "settled_lines": lines, "lines_without_timing": missing,
+            "lines_without_busy_time": no_busy, "new_trajectories_all_lines": n_all}
+
+
 def check_throughput(score_dirs: list[Path], mock: bool, out: Path | None = None) -> dict:
+    """The stop rule (throughput_rule, unchanged) plus, appended last, the descriptive generation-only figures."""
+    res = throughput_rule(score_dirs, mock, out)
+    try:
+        res["generation_only_descriptive"] = generation_only(score_dirs)
+    except Exception as e:  # noqa: BLE001  (a descriptive figure never changes or breaks the check)
+        res["generation_only_descriptive"] = {"note": "descriptive only", "error": str(e)[:300]}
+    return res
+
+
+def throughput_rule(score_dirs: list[Path], mock: bool, out: Path | None = None) -> dict:
     h, n, inputs = throughput_inputs(score_dirs)
     lp = ledger_problems(score_dirs)
     if lp:

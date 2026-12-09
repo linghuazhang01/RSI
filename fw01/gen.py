@@ -475,7 +475,12 @@ class Job:
         member leaves a damaged member; anything appended after it would be unreadable. So before generating:
         (1) rewrite each token file with its readable prefix (atomic replace); (2) a block with a sample whose BF is
         still to run but whose token ids are not readable is dropped from the records, so todo() regenerates it (a
-        block whose BF is complete keeps its records; smoke checks that read tokens fail loudly instead)."""
+        block whose BF is complete keeps its records; smoke checks that read tokens fail loudly instead).
+        A job with nothing left to do (no (item, block) to generate, no BF to run) is skipped: this run appends
+        nothing to its token files and needs none of its token ids, so neither (1) nor (2) can change anything
+        (readers of a damaged file keep its readable prefix either way: load_tokens / fw01.analyze.load_tokens)."""
+        if not self.todo() and not self.bf_todo():
+            return
         d = self.out / "tokens"
         have = set()
         for p in (sorted(d.glob("block*.jsonl.gz")) if d.exists() else []):

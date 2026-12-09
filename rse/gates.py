@@ -29,13 +29,14 @@ def _complete_sha(score_dir: Path) -> str | None:
 
 def run(score_dir: Path, role: str, n_boot: int = C.N_BOOT) -> dict:
     from rse import readouts as R
-    from rse import reference as REF
     score_dir = Path(score_dir)
     res = {"role": role, "checks": []}
     try:
         R.verify_score_dir(score_dir, role)
+        # R.Scores runs the reference's full check (REF.verify_manifest of the stored manifest) itself, with the same
+        # arguments: eval set = the score dir's = `role` (verify_score_dir above refuses another), its mode and model
+        # path; the second, identical call that followed here was removed (efficiency, iter-1)
         sc = R.Scores(score_dir)
-        REF.verify_manifest(sc.ref_manifest, score_dir, role, sc.cj["mock"], sc.cj.get("model_path"))
         aa = R.aa_check(sc, R.item_index(len(sc.ids), n_boot))
         dr = R.drift_check(sc, n_boot)
         res["aa"], res["drift"] = aa, dr

@@ -35,7 +35,8 @@ iter-1:
   seconds incl. server start, GPUs, NEW trajectories}); an attempt left open by a hard kill is settled by the next
   pass before it starts anything (end = the last file write in the score dir, marked estimated); a rerun of a
   complete stage starts nothing and adds nothing; the smoke throughput check refuses an open attempt or a missing
-  ledger;
+  ledger. A close line also carries a 'descriptive' field (phase_record: generation-only seconds, busy
+  replica-seconds) that no rule reads;
 - completion (decision 2): score_complete.json (records / candidates hashes, the scoring CONTRACT: reference kind,
   source and version, GPU count and identity, calibration, run lock) only when every job is complete, there are no
   errors and no UNRESOLVED grading fault (rse.grading.resolve settles a fault unit once its grading is complete);
@@ -62,6 +63,14 @@ DRIFT = C.DRIFT_ZERO
 TINY = "guard_tiny"
 NO_PROGRESS_ENV, DEADLINE_ENV = "RSE_NO_PROGRESS_S", "RSE_STAGE_DEADLINE_S"
 NO_PROGRESS_S, DEADLINE_S = 2 * 3600, 48 * 3600
+# --max-loras of EVERY rse scoring and guard-calibration server (efficiency, iter-1): one value, so a later launch can
+# reuse the torch.compile cache of an earlier one (the cache key changes with the flag; the benefit is to be confirmed
+# on the server). It covers the largest stage: E_b puts up to 6 candidates on a replica (12 per editor arm on 7
+# replicas, random-attr with its source) + the 2 guard controls (zero_drift, guard_tiny) + 1 fresh zero adapter
+# (--fresh-reference) = 9 (the value the old per-stage max(...) + 3 gave E_b). --max-loras is not part of the runtime
+# identity (fw01.gen._VOLATILE_FLAGS / effective_args), so job locks, the run lock and the reference import are
+# unaffected. A stage that would need more refuses before anything starts (lora_slots_needed / check_max_loras).
+MAX_LORAS = 9
 
 
 def _read(p: Path, default=None):
@@ -116,6 +125,21 @@ def replica_counts(rows: list[dict], rep: dict, n: int, only_usable: bool = Fals
         if k is not None:
             out[k][r["arm"]] = out[k].get(r["arm"], 0) + 1
     return {str(k): v for k, v in out.items()}
+
+
+def lora_slots_needed(rows: list[dict], rep: dict, n: int, fresh: bool) -> list[int]:
+    """Adapters resident per replica, from the ALLOCATION (outcome-independent, an upper bound of what is loaded):
+    every allocated row on that replica + zero_drift + guard_tiny (+ its fresh zero_r<k>)."""
+    return [sum(1 for r in rows if rep.get(r["name"]) == k) + 2 + (1 if fresh else 0) for k in range(n)]
+
+
+def check_max_loras(rows: list[dict], rep: dict, n: int, fresh: bool, max_loras: int = MAX_LORAS) -> list[int]:
+    need = lora_slots_needed(rows, rep, n, fresh)
+    if need and max(need) > max_loras:
+        k = need.index(max(need))
+        raise SystemExit(f"rse.score: replica {k} would hold {need[k]} adapters, above the fixed --max-loras "
+                         f"{max_loras} (rse.score.MAX_LORAS); refusing before any server starts")
+    return need
 
 
 def gpu_identity(gpus: list[int], mock: bool) -> list[dict]:
@@ -262,6 +286,35 @@ def export(rows: list[dict], out: Path, model_path: Path, mock: bool, n_rep: int
     return ads
 
 
+def adapter_plan(ads: dict, rep: dict, n_rep: int, fresh: bool) -> list[list[tuple[str, str]]]:
+    """Per replica, the (name, adapter dir) loads in the order they were always issued: first the candidates placed
+    on it (in the order of `ads`), then zero_drift, guard_tiny and (fresh reference) its zero_r<k>."""
+    plan = [[] for _ in range(n_rep)]
+    for name in ads:
+        if name in rep:
+            plan[rep[name]].append((name, ads[name]))
+    for k in range(n_rep):
+        plan[k] += [(DRIFT, ads[DRIFT]), (TINY, ads[TINY])]
+        if fresh:
+            plan[k].append((ZERO.format(k=k), ads[ZERO.format(k=k)]))
+    return plan
+
+
+def load_adapters(srvs, ads: dict, rep: dict, n_rep: int, fresh: bool) -> None:
+    """Load every replica's adapters: replicas in parallel (independent server processes), the loads WITHIN one
+    server sequential and in adapter_plan's fixed order. The first error is raised after every replica finished."""
+    from concurrent.futures import ThreadPoolExecutor
+    plan = adapter_plan(ads, rep, n_rep, fresh)
+
+    def one(k):
+        for name, d in plan[k]:
+            srvs[k].load_lora(name, Path(d))
+    with ThreadPoolExecutor(max_workers=max(1, n_rep)) as ex:
+        futs = [ex.submit(one, k) for k in range(n_rep)]
+    for f in futs:
+        f.result()
+
+
 def pair_deployed(rows: list[dict], ads: dict) -> None:
     """A random direction whose source is over its cap AS DEPLOYED is not scored either (same rule as a source over the
     cap at build: the pair counts as two zero edits; rse.collect matches the random direction from below the source's
@@ -385,6 +438,17 @@ class Progress:
 
     def __init__(self):
         self.inflight, self.mark = {}, {}
+        # descriptive only (throughput ledger; never read by the watchdog or any rule): per endpoint, any phase, the
+        # wall seconds with at least one generation / BF request in flight
+        self.busy_n, self.busy_since, self.busy_s = {}, {}, {}
+
+    def busy_seconds(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        out = dict(self.busy_s)
+        for u, n in self.busy_n.items():
+            if n > 0:
+                out[u] = out.get(u, 0.0) + (now - self.busy_since[u])
+        return out
 
     @staticmethod
     def key(url: str):
@@ -402,6 +466,10 @@ class Progress:
         if not self.inflight.get(k):
             self.mark[k] = time.time()
         self.inflight[k] = self.inflight.get(k, 0) + 1
+        u = k[0]
+        if not self.busy_n.get(u):
+            self.busy_since[u] = time.time()
+        self.busy_n[u] = self.busy_n.get(u, 0) + 1
         return k
 
     def end(self, k, ok: bool):
@@ -410,6 +478,11 @@ class Progress:
         self.inflight[k] = max(0, self.inflight.get(k, 1) - 1)
         if ok:
             self.mark[k] = time.time()
+        u = k[0]
+        if self.busy_n.get(u):
+            self.busy_n[u] -= 1
+            if not self.busy_n[u]:
+                self.busy_s[u] = self.busy_s.get(u, 0.0) + (time.time() - self.busy_since[u])
 
     def stalled(self, now: float, no_progress_s: float) -> list:
         return [k for k, n in self.inflight.items() if n > 0 and now - self.mark.get(k, now) > no_progress_s]
@@ -499,12 +572,44 @@ def _append_ledger(out: Path, rec: dict) -> None:
         os.fsync(f.fileno())
 
 
-def n_trajectories(out: Path, fresh: bool) -> int:
+DESCRIPTIVE_NOTE = ("descriptive only, NOT used by the smoke throughput rule (which reads seconds / gpu_hours / "
+                    "new_trajectories of this line, unchanged)")
+
+
+def phase_record(phase: dict, prog: "Progress | None", srvs) -> dict:
+    """The 'descriptive' field of a ledger close line: wall seconds per phase of the pass (setup = export + server
+    start + adapter loads, guard, topics, jobs = job start-up, generation = the natural + BF generation run only) and,
+    real runs, per replica the seconds with >= 1 generation / BF request in flight (busy replica-seconds). Never
+    raises (it is written from the ledger's finally block)."""
+    try:
+        return _phase_record(phase, prog, srvs)
+    except Exception as e:  # noqa: BLE001
+        return {"note": DESCRIPTIVE_NOTE, "error": str(e)[:300]}
+
+
+def _phase_record(phase: dict, prog, srvs) -> dict:
+    busy = prog.busy_seconds() if prog is not None else None
+    per = None
+    if busy is not None:
+        idx = {str(s.endpoint).rstrip("/"): k for k, s in enumerate(srvs or [])}
+        per = {str(idx.get(u, u)): round(v, 1) for u, v in sorted(busy.items(), key=lambda x: str(idx.get(x[0], x[0])))}
+    return {"note": DESCRIPTIVE_NOTE, "phase_seconds": {k: round(v, 1) for k, v in phase.items()},
+            "generation_seconds": round(phase["generation"], 1) if "generation" in phase else None,
+            "busy_replica_seconds": round(sum(busy.values()), 1) if busy is not None else None,
+            "busy_seconds_per_replica": per}
+
+
+def n_trajectories(out: Path, fresh: bool, known: dict | None = None) -> int:
+    """Trajectories on disk. known = {job dir (str): count} already counted from the same, unchanged records files in
+    this call (rse.score.run, after generation ended): those are not parsed again."""
     n = 0
     globs = list((Path(out) / "gen").glob("*/records.jsonl"))
     if fresh:
         globs += list((Path(out) / "reference" / "gen").glob("*/records.jsonl"))
     for d in globs:
+        if known and str(d.parent) in known:
+            n += int(known[str(d.parent)])
+            continue
         from rse.readouts import load_records
         n += sum(len(v) for v in load_records(d.parent).values())
     return n
@@ -556,14 +661,14 @@ def write_complete(out: Path, cj: dict, cal_hash: str, man: dict | None, rep_rec
     from rse import grading as GR
     from rse import readouts as R
     (out / "candidates.json").write_text(json.dumps(cj, indent=1, ensure_ascii=False))
-    GR.resolve(out)                                   # settle the fault units whose grading is now complete
-    R.verify_score_dir(out, cj["eval_set"], require_complete=False)
+    res = GR.resolve(out)                             # settle the fault units whose grading is now complete
+    R.verify_score_dir(out, cj["eval_set"], require_complete=False)   # reads only: the fault log is unchanged
     names = [r["name"] for r in cj["rows"] if r.get("usable")] + [DRIFT]
     rec = {"eval_set": cj["eval_set"], "finished": time.strftime("%F %T"), "guard_calibration": cal_hash,
            "reference_manifest_sha256": (man or {}).get("sha256"), "replicas_sha256": hashlib.sha256(
                json.dumps(rep_rec["replicas"], sort_keys=True).encode()).hexdigest(),
            "run_lock_core_sha": (lock or {}).get("core_sha"), "contract": ctr,
-           "grading": {"faults_resolved": GR.resolve(out)["faults"], "parser_exceptions": GR.parser_exceptions(out)},
+           "grading": {"faults_resolved": res["faults"], "parser_exceptions": GR.parser_exceptions(out)},
            "candidates_sha256": _sha_bytes(out / "candidates.json"),
            "records_sha256": {n: _sha_bytes(out / "gen" / n / "records.jsonl") for n in names}}
     (out / R.COMPLETE).write_text(json.dumps(rec, indent=1))
@@ -643,6 +748,7 @@ def run(out: Path, gpus: list[int], mock: bool, concurrency: int = 32, timeout: 
     rep = rep_rec["replicas"]
     cj["replica_assignment"] = {k: rep_rec.get(k) for k in ("n_replicas", "allocation_sha256", "replicas",
                                                              "replica_order", "gpus")}
+    check_max_loras(rows, rep, n_rep, fresh_reference)   # fixed --max-loras: refuse before the ledger / any server
     settle_stale(out, fresh_reference)          # an attempt killed earlier is settled before anything starts
     attempt = hashlib.sha256(f"{out}|{time.time()}|{os.getpid()}".encode()).hexdigest()[:12]
     _append_ledger(out, {"type": "open", "attempt": attempt, "started": time.strftime("%F %T"),
@@ -652,24 +758,34 @@ def run(out: Path, gpus: list[int], mock: bool, concurrency: int = 32, timeout: 
     srvs, errs, stalled = [], [], None
     rt = REF.mock_runtime() if mock else None
     restore = None
-    n_before, n_new = {}, {}
+    n_before, n_new, n_now = {}, {}, {}
+    phase = {}                                  # descriptive wall seconds per phase (ledger; not used by any rule)
+    prog = None if mock else Progress()
+
+    def prepare():
+        """CPU only: PEFT export, deployed digests, model fingerprint (no server is touched)."""
+        a = export(rows, out, model_path, mock, n_rep)
+        d = freeze_deployed(out, {n: DEG.deployed_digest(x, mock, None) for n, x in a.items()})
+        return a, d, G.model_fingerprint(model_path, mock)
     try:
-        ads = export(rows, out, model_path, mock, n_rep)
-        dep = freeze_deployed(out, {n: DEG.deployed_digest(d, mock, None) for n, d in ads.items()})
-        fp = G.model_fingerprint(model_path, mock)
-        if not mock:
+        if mock:
+            ads, dep, fp = prepare()
+        else:
+            # the CPU export runs in a worker thread while the servers start (they need none of its results: the
+            # --max-loras value is fixed); everything after this block sees both finished, exactly as before
+            from concurrent.futures import ThreadPoolExecutor
+
             from fw01.score import start_servers
-            per = [sum(1 for r in rows if rep.get(r["name"]) == k and r["name"] in ads) + 3 for k in range(n_rep)]
-            srvs = start_servers(model_path, gpus, out, max_loras=max(per), extra=C.profile().server_args())
-            for name in ads:
-                if name in rep:
-                    srvs[rep[name]].load_lora(name, Path(ads[name]))
-            for k in range(n_rep):
-                srvs[k].load_lora(DRIFT, Path(ads[DRIFT]))
-                srvs[k].load_lora(TINY, Path(ads[TINY]))
-                if fresh_reference:
-                    srvs[k].load_lora(ZERO.format(k=k), Path(ads[ZERO.format(k=k)]))
+            ex = ThreadPoolExecutor(max_workers=1)
+            fut = ex.submit(prepare)
+            try:
+                srvs = start_servers(model_path, gpus, out, max_loras=MAX_LORAS, extra=C.profile().server_args())
+            finally:
+                ex.shutdown(wait=True)          # the export is always finished (or failed) before going on
+            ads, dep, fp = fut.result()
+            load_adapters(srvs, ads, rep, n_rep, fresh_reference)
             rt = G.runtime_identity(srvs, mock)
+        phase["setup"] = time.time() - t0
         RL.add(root, "runtime", RL.runtime_key(rt, mock))
         if man is not None:
             REF.verify_runtime(man, rt, mock)
@@ -677,7 +793,9 @@ def run(out: Path, gpus: list[int], mock: bool, concurrency: int = 32, timeout: 
                   "digest": dep.get(r["name"])} for r in rows]
         controls = [{"name": n, "buildable": True, "replica": k, "digest": dep.get(n), "control": True}
                     for k in range(n_rep) for n in (DRIFT, TINY)]
+        t_g = time.time()
         guards = asyncio.run(DEG.check(srvs, grows + controls, out, cal, mock))
+        phase["guard"] = time.time() - t_g
         bad_ctl = [f"{c['name']}@replica{c['replica']}" for c in controls
                    if (guards.get(DEG.guard_key(c)) or {}).get("reject") or not guards.get(DEG.guard_key(c))]
         if bad_ctl:
@@ -685,8 +803,11 @@ def run(out: Path, gpus: list[int], mock: bool, concurrency: int = 32, timeout: 
                              "not reliable on this launch; stop (no candidate is scored)")
         apply_guard(rows, {r["name"]: guards.get(DEG.guard_key(r)) for r in grows}, rep)
         if label_topics_flag:
+            t_l = time.time()
             label_topics(ids, out / "topics.json", [s.endpoint for s in srvs] if srvs else None, mock, cj["eval_set"])
+            phase["topics"] = time.time() - t_l
         if not only_guard:
+            t_b = time.time()
             specs = job_specs(rows, rep, ids, out, n_rep, mock, fp, fresh_reference)
             specs = [dict(s, runtime=rt) for s in specs]
             if not mock:
@@ -695,14 +816,19 @@ def run(out: Path, gpus: list[int], mock: bool, concurrency: int = 32, timeout: 
             jobs = build_jobs(specs, cj["eval_set"], mock)
             n_before = {str(j.out): n_samples(j) for j in jobs}
             eps = [G.Endpoint(s.endpoint, concurrency) for s in srvs]
+            phase["jobs"] = time.time() - t_b
+            t_gen = time.time()
             try:
                 errs = asyncio.run(supervised(jobs, eps, timeout, float(os.environ.get(NO_PROGRESS_ENV, NO_PROGRESS_S)),
-                                              float(os.environ.get(DEADLINE_ENV, DEADLINE_S)), mock))
+                                              float(os.environ.get(DEADLINE_ENV, DEADLINE_S)), mock, prog))
             except Stalled as e:
                 stalled = str(e)
                 errs = [{"error": stalled}]
+            finally:
+                phase["generation"] = time.time() - t_gen
             for j in jobs:                      # what this pass generated (records on disk are the truth)
-                n_new[str(j.out)] = sum(len(v) for v in R.load_records(j.out).values()) - n_before.get(str(j.out), 0)
+                n_now[str(j.out)] = sum(len(v) for v in R.load_records(j.out).values())
+                n_new[str(j.out)] = n_now[str(j.out)] - n_before.get(str(j.out), 0)
             if fresh_reference and not errs:
                 man = REF.fresh_manifest(out, cj["eval_set"], mock=mock, model_path=str(model_path) if model_path else None)
     finally:
@@ -716,8 +842,8 @@ def run(out: Path, gpus: list[int], mock: bool, concurrency: int = 32, timeout: 
         _append_ledger(out, {"type": "close", "attempt": attempt, "finished": time.strftime("%F %T"),
                              "seconds": round(secs, 1), "gpus": n_rep, "gpu_hours": round(secs * n_rep / 3600, 4),
                              "new_trajectories": new_traj, "mock": bool(mock), "errors": len(errs),
-                             "stalled": stalled})
-    n_traj = n_trajectories(out, fresh_reference)
+                             "stalled": stalled, "descriptive": phase_record(phase, prog, srvs)})
+    n_traj = n_trajectories(out, fresh_reference, known=n_now)     # the job dirs just counted are not re-parsed
     led = ledger_state(out)
     meta = {"finished": time.strftime("%F %T"), "seconds": round(secs, 1), "gpus": gpus, "gpu_identity": gpu_ids,
             "gpu_hours": led["gpu_hours"], "n_trajectories": n_traj, "throughput_ledger": led,
@@ -725,6 +851,7 @@ def run(out: Path, gpus: list[int], mock: bool, concurrency: int = 32, timeout: 
             else None,
             "eval_set": cj["eval_set"], "replicas": rep, "errors": len(errs), "stalled": stalled, "mock": mock,
             "describe": C.describe(), "server_args": C.profile().server_args(), "gdn_prefill_backend": backend,
+            "max_loras": None if mock else MAX_LORAS,
             "runtime": rt, "guard": "v3", "guard_calibration": cal["hash"], "guard_stable_prompts": cal["stable"],
             "per_replica_arm_counts": {"allocated": replica_counts(rows, rep, n_rep),
                                        "scored": replica_counts(rows, rep, n_rep, only_usable=True)},

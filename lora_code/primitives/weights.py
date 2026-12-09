@@ -28,6 +28,7 @@ class WeightStore:
         self._lru: OrderedDict = OrderedDict()
         self._lru_lock = threading.Lock()     # tensor_compute reads outside the workspace lock (2026-11-21)
         self._max_cached = max_cached
+        self._norms: dict = {}                  # module -> (shard stamp, ||W||_F); see norm()
         idx = self.model_dir / "model.safetensors.index.json"
         if idx.exists():
             self.weight_map = json.load(open(idx))["weight_map"]
@@ -205,8 +206,25 @@ class WeightStore:
                 self._lru.popitem(last=False)
         return w
 
+    def _shard_stamp(self, short: str) -> tuple:
+        """Identity of the bytes a module's weight is read from: (device, dev, inode, size, mtime_ns) of its shard
+        (resolved, so a hard link / symlink to a changed file is seen)."""
+        st = (self.model_dir / self.weight_map[self.key(short)]).resolve().stat()
+        return (str(self.device), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
     def norm(self, short: str) -> float:
-        return float(self.weight(short).norm())
+        """||W||_F in fp32 on the store's device. Cached per module and keyed by the store's device and the shard
+        file's identity (inode, size, mtime_ns): a changed or replaced shard, or another device, is recomputed;
+        the value is exactly what float(self.weight(short).norm()) returns on the same bytes."""
+        stamp = self._shard_stamp(short)
+        with self._lru_lock:
+            hit = self._norms.get(short)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        v = float(self.weight(short).norm())
+        with self._lru_lock:
+            self._norms[short] = (stamp, v)
+        return v
 
     def svd(self, short: str, k: int = 16):
         """Top-k singular triplets of W (U [out,k], S [k], V [in,k]); exact for small matrices,

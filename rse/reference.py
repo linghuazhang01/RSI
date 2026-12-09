@@ -22,7 +22,9 @@ recorded. make_mock_reference() writes a synthetic iter-0-like source dir for th
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import locale
 import shutil
 from pathlib import Path
 
@@ -57,17 +59,33 @@ def backend_of(runtime: dict | None) -> str | None:
     return None
 
 
+def _read_records(p: Path) -> tuple[str, str]:
+    """(text, sha256) of a records file from ONE read: the parse and the hash are of the same bytes. The text is
+    decoded as Path.read_text() would (locale encoding, universal newlines)."""
+    raw = Path(p).read_bytes()
+    text = io.TextIOWrapper(io.BytesIO(raw), encoding=locale.getpreferredencoding(False)).read()
+    return text, hashlib.sha256(raw).hexdigest()
+
+
 def job_fingerprint(job_dir: Path) -> dict:
     """What an fw01.gen job dir was generated with."""
+    return _fingerprint_and_records(job_dir)[0]
+
+
+def _fingerprint_and_records(job_dir: Path) -> tuple[dict, dict]:
+    """(job_fingerprint, rse.readouts.load_records) of a job dir from one read and one parse of its records.jsonl
+    (the records: per item the samples sorted by j, the last line of an item wins, exactly as load_records)."""
     job_dir = Path(job_dir)
     lock = json.loads((job_dir / "job_lock.json").read_text())
     meta = json.loads((job_dir / "meta.json").read_text()) if (job_dir / "meta.json").exists() else {}
-    js, ids = set(), []
-    for x in (job_dir / "records.jsonl").read_text().splitlines():
+    text, sha = _read_records(job_dir / "records.jsonl")
+    js, ids, recs = set(), [], {}
+    for x in text.splitlines():
         if x.strip():
             r = json.loads(x)
             ids.append(r["id"])
             js.add(tuple(sorted(int(s["j"]) for s in r["samples"])))
+            recs[r["id"]] = sorted(r["samples"], key=lambda s: s["j"])
     ident = str(lock.get("identity") or "")
     return {"model_fp": ident.split(":", 1)[1] if ":" in ident else ident, "identity": ident,
             "ids_sha256": hashlib.sha256(json.dumps(sorted(set(ids))).encode()).hexdigest(), "n_items": len(set(ids)),
@@ -80,7 +98,7 @@ def job_fingerprint(job_dir: Path) -> dict:
             "bf_protocol": lock.get("bf_protocol"), "mock": bool(lock.get("mock")),
             "bf_caps": meta.get("bf_caps"), "kind": ident.split(":", 1)[0] if ":" in ident else None,
             "model": lock.get("model"), "tok_model": lock.get("tok_model"),
-            "records_sha256": _sha(job_dir / "records.jsonl")}
+            "records_sha256": sha}, recs
 
 
 def expected(eval_set: str, mock: bool, model_path: str | None) -> dict:
@@ -142,7 +160,7 @@ def check_jobs(root: Path, eval_set: str, exp: dict, n_zero: int = C.REFERENCE_S
         if not (jd / "records.jsonl").exists() or not (jd / "job_lock.json").exists():
             bad.append(f"{n}: missing records.jsonl / job_lock.json under {jd}")
             continue
-        fps[n] = job_fingerprint(jd)
+        fps[n], recs = _fingerprint_and_records(jd)
         bad += compare(fps[n], exp, list(range(C.PARENT_SAMPLES if n == PARENT else 2)), n,
                        kind=None if exp["mock"] else ("m0" if n == PARENT else "zero"))
         # canonical job identity (audit round 2): the dir name is the served name of its own job, tokenizer of m0
@@ -150,9 +168,8 @@ def check_jobs(root: Path, eval_set: str, exp: dict, n_zero: int = C.REFERENCE_S
         if fps[n].get("model") != want_model or fps[n].get("tok_model") != "m0":
             bad.append(f"{n}: job lock model {fps[n].get('model')!r} / tok_model {fps[n].get('tok_model')!r}, expected "
                        f"{want_model!r} / 'm0' (a copied or renamed job dir is refused)")
-        from rse.readouts import check_records, load_records
-        sp = check_records(load_records(jd), sorted(load_records(jd)), list(range(C.PARENT_SAMPLES if n == PARENT
-                                                                                   else 2)), n)
+        from rse.readouts import check_records
+        sp = check_records(recs, sorted(recs), list(range(C.PARENT_SAMPLES if n == PARENT else 2)), n)
         bad += [x for x in sp if "schema" in x]
     shas = {}
     for n, fp in fps.items():
@@ -185,7 +202,8 @@ def verify_source(src: Path, eval_set: str, mock: bool, model_path: str | None,
     if bad:
         raise SystemExit("rse.reference: REFUSED to import the reference trajectories of " + str(src) + ":\n  - "
                          + "\n  - ".join(bad[:40]))
-    hashes = {n: _sha(src / "gen" / n / "records.jsonl") for n in [PARENT] + zero_names(n_zero)}
+    # the records' SHA-256 were taken by check_jobs in this call, from the same read as their full check
+    hashes = {n: fps[n]["records_sha256"] for n in [PARENT] + zero_names(n_zero)}
     return {"fps": fps, "source_sha256": hashes, "exp": exp}
 
 
@@ -217,6 +235,7 @@ def import_reference(src: Path, eval_set: str, dst_score: Path, mock: bool, mode
         raise SystemExit(f"rse.reference: {src} differs from the run lock's source hashes (changed since preflight)")
     names = [PARENT] + zero_names(n_zero)
     files = {}
+    n_traj = 0
     for n in names:
         jd, od = src / "gen" / n, dst / "gen" / n
         od.mkdir(parents=True, exist_ok=True)
@@ -226,6 +245,7 @@ def import_reference(src: Path, eval_set: str, dst_score: Path, mock: bool, mode
                 r = json.loads(x)
                 out.append(json.dumps({"id": r["id"], "samples": [{k: s[k] for k in KEEP if k in s}
                                                                   for s in r["samples"]]}))
+                n_traj += len(r["samples"])            # = the samples of the line written for it
         (od / "records.jsonl").write_text("\n".join(out) + "\n")
         for f in ("job_lock.json", "meta.json"):
             if (jd / f).exists():
@@ -238,8 +258,7 @@ def import_reference(src: Path, eval_set: str, dst_score: Path, mock: bool, mode
                                                "block_n", "cap", "orig_caps", "backend", "grader", "dataset", "mock",
                                                "bf_protocol")},
            "runtime": {"vllm": one.get("vllm"), "backend": one.get("backend"), "runtime": one.get("runtime")},
-           "files": files, "n_trajectories": sum(len(json.loads(x)["samples"]) for n in names for x in
-                                                  (dst / "gen" / n / "records.jsonl").read_text().splitlines() if x.strip()),
+           "files": files, "n_trajectories": n_traj,
            "expected": {k: v for k, v in vs["exp"].items() if k != "grader"}, "fresh": False}
     man["sha256"] = manifest_sha(man)
     dst.mkdir(parents=True, exist_ok=True)

@@ -110,6 +110,21 @@ Run integrity (iter-1 audit round 2)
   analysis reports allocated vs scored per arm per replica and a D2 sensitivity readout on replicas where both arms
   have scored candidates (descriptive; the §6 decision rule is unchanged).
 
+Efficiency (iter-1, approved as "cannot alter any measured number"; requests, seeds, decoding, caps, placement,
+batching, guard and records unchanged)
+- One fixed `--max-loras` (`rse.score.MAX_LORAS = 9`: E_b's up to 6 candidates per replica + the 2 guard controls +
+  an optional fresh zero adapter) for every scoring and guard-calibration server, so later starts can hit vLLM's
+  torch.compile cache (iter-0 logs: cold start 7.2-8.5 min, warm 3.5 min). The cache-hit benefit is INFERRED from the
+  iter-0 cache-directory names and timings: confirm it on the server (`~/.cache/vllm/torch_compile_cache`, and
+  launch-to-ready times in `<score>/servers/*.log`). `--max-loras` is not part of the runtime identity, so job locks,
+  the run lock and the reference import are unaffected. A stage whose allocation would need more slots on a replica
+  refuses before any server starts.
+- Scoring: the CPU adapter export runs while the servers start; adapters load on all replicas in parallel (per server
+  in the same fixed order as before); a finished job does not re-read its token files at start-up.
+- The throughput check's report carries `generation_only_descriptive` (GPU-h of the generation phase alone and busy
+  replica-hours, per new trajectory; from the ledgers' additive `descriptive` field). It is NOT used by the stop rule:
+  it is there so the user can judge a throughput stop.
+
 Environment variables
 - `RSE_REFERENCE_DIR`: the iter-0 reference score dirs (see above).
 - `RSE_ITEMS_DIR`: the exported item files (see above).
