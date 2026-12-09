@@ -109,6 +109,9 @@ def main(argv=None):
     ap.add_argument("--write-margins", default=None, help="noise step: write the per-family margins (JSON)")
     ap.add_argument("--margins", default=None, help="final step: per-family margins (JSON from --write-margins)")
     ap.add_argument("--project-samples", default="1,2,4,8,16,32", help="noise step: sample counts to project")
+    ap.add_argument("--superiority", default=None, help="(2026-12-09, W3 of paper_a_fix1.md) families, e.g. "
+                    "aime,math500: per model 'improved' only when every one has a 95%% lower bound > 0 vs the reference "
+                    "and is rejected by Holm at 0.025 over the families of --tasks")
     a = ap.parse_args(argv)
     models = [(x.split("=", 1)[0], Path(x.split("=", 1)[1])) for x in a.ref]
     tasks = a.tasks.split(",")
@@ -154,8 +157,10 @@ def main(argv=None):
             if m is not None:
                 r["margin"] = m
                 r["p_noninf"] = max(sum(1 for x in diffs if x <= -m) / n, 1 / n)
+            if a.superiority:      # 2026-12-09: one-sided p of 'difference <= 0', from the same draws
+                r["p_sup"] = max(sum(1 for x in diffs if x <= 0) / n, 1 / n)
             rows[f] = r
-        for key, alpha in (("p_two_sided", 0.05), ("p_noninf", 0.025)):
+        for key, alpha in (("p_two_sided", 0.05), ("p_noninf", 0.025), ("p_sup", 0.025)):
             fs = [f for f in rows if key in rows[f]]
             if fs:
                 for f, rej in zip(fs, holm([rows[f][key] for f in fs], alpha)):
@@ -170,6 +175,27 @@ def main(argv=None):
                 ni = "; no margin (descriptive)"
             print(f"  {name:14s} {f:13s} {r['est']:+6.2f} [{r['lo']:+.2f}, {r['hi']:+.2f}] p={r['p_two_sided']:.4f}"
                   f"{' (Holm: differs)' if r['holm_p_two_sided'] else ''}{ni}")
+    if a.superiority:      # 2026-12-09: the W3 accuracy claim (paper_a_fix1.md), read conservatively: every listed
+        # family has a 95% lower bound > 0 vs the reference AND its one-sided superiority p is rejected by Holm at
+        # 0.025 over ALL the families of --tasks (the S4 sets); both pieces are printed
+        fs = [f for f in a.superiority.split(",") if f]
+        if not fs:
+            raise SystemExit("--superiority needs at least one family")
+        out["superiority"] = {}
+        print(f"\nSuperiority over {ref} (every one of {', '.join(fs)}: 95% lower bound > 0 and Holm-rejected one-sided "
+              f"p at 0.025 over the {len(fams)} families)")
+        for name, rows in out["models"].items():
+            miss = [f for f in fs if f not in rows]
+            lo_ok = {f: rows[f]["lo"] > 0 for f in fs if f in rows}
+            holm_ok = {f: bool(rows[f].get("holm_p_sup")) for f in fs if f in rows}
+            ok = None if miss else all(lo_ok.values()) and all(holm_ok.values())
+            out["superiority"][name] = {"improved": ok, "lower_bound_above_0": lo_ok, "holm_rejected": holm_ok,
+                                        "missing": miss}
+            parts = "; ".join(f"{f}: lower bound {'> 0' if lo_ok[f] else '<= 0'}, p={rows[f]['p_sup']:.4f} "
+                              f"{'Holm-rejected' if holm_ok[f] else 'not rejected after Holm'}" for f in lo_ok)
+            verdict = ("n/a (missing " + ", ".join(miss) + ")" if miss else
+                       "improved" if ok else "not shown: report the intervals and margins (S4)")
+            print(f"  {name:14s} {verdict}" + (f" ({parts})" if parts else ""))
     if a.write_margins:
         if len(models) < 2:
             raise SystemExit("--write-margins needs BF16 first and Q_0 second")

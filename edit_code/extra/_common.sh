@@ -50,6 +50,15 @@ if [ -n "$VER" ]; then
   [ -f "${VER_CFG[0]}" ] || { echo "VER=$VER: ${VER_CFG[0]} not found" >&2; exit 1; }
 fi
 method_run() { echo "$RUNS/${RID_PREFIX}_${N_TAG[$(($1 - 1))]}${VER_SUF}"; }   # method run k (1..3) directory
+w3_run() { echo "$RUNS/${RID_PREFIX}_kl_8x1_g5_w3_n$1${VER_SUF}"; }   # (2026-12-09) W3 run k, as run_w3.sh names it
+# (2026-12-09) run_done <dir> <gen>: generation <gen> finished = its incumbent.json AND the mark genNN/done in
+# state.json (run.py writes incumbent.json at the gate, before export, report scoring and the done mark)
+run_done() {
+  local g; g="$(printf %02d "$2")"
+  [ -f "$1/gen_$g/incumbent.json" ] && [ -f "$1/state.json" ] || return 1
+  "$PY" -I -c "import json,sys; sys.exit(0 if 'gen%s/done' % sys.argv[2] in json.load(open(sys.argv[1])) else 1)" \
+    "$1/state.json" "$g"
+}
 
 need_report_sets() {
   local d="${1:-$R}"

@@ -121,6 +121,9 @@ def pick_b4c(run: Path) -> None:
         c.get("note", "")
     write_config(run / "extra" / "configs" / "blind" / "b4c_best.json", c)
     print(f"[make_blind] B4(c) = {best['cid']} (selection KL {best['kl']}) -> extra/configs/blind/b4c_best.json")
+    # 2026-12-09 (paper_a_fix1.md): every grid cell counts on its own; the distinct configs are reported too
+    print(f"[make_blind] grid: {len(sc['rows'])} cells, {len(rows)} scored, "
+          f"{len({r.get('config_hash') for r in rows})} distinct configs among the scored cells")
     for r in sorted(rows, key=lambda r: r["kl"])[:5]:
         print(f"    {r['cid']:32s} {r['kl']}")
 

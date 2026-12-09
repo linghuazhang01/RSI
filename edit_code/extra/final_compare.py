@@ -18,6 +18,16 @@ original-prompt main run); the blind baselines of extra/configs/blind (b1*, b2*,
 2026-12-05 (F1, judge-03): --method-runs takes LABEL=DIR (n1=... n2=... n3=...), so a missing run cannot shift the
 names; summary reports 'not judgeable' with the missing inputs instead of judging on what happens to be there (see
 summary()); S3 is a real Holm correction.
+
+2026-12-09 (fix1 round, plan/prereg/paper_a_fix1.md):
+  --tag T     every output of picks / score / summary is version-tagged (configs/final_T/, configs/final_T_index.json,
+              final_T_<set>_r<i>/, final_summary_T.json); without --tag the names stay final* as before
+  --no-b5a    B5(a) (the 40-full-evaluation EvoPress-style arm) was not run: picks skip b5a_s*, and the criteria
+              needing it (S1-A, S1-S) read 'not tested as registered (B5(a) not run)'; every other criterion as before
+  posthoc_tpe Solver-TPE (tpe2_s*/best_gen05.json, and the first version's tpe_s*/best_gen05.json where it exists) is
+              picked and scored like the others, shown in a descriptive section only, never in a criterion
+  w3-picks / w3-summary   the W3 judgment of paper_a_fix1.md on the W3-1 run's directory (default --tag w3)
+  preview     selection-set-only summary of the method runs (no report set is read)
 """
 from __future__ import annotations
 
@@ -38,7 +48,15 @@ def rj(p: Path):
     return json.loads(p.read_text()) if p.exists() else None
 
 
-def picks(run: Path, method_runs: list[str], e4b: str | None, e4c: str | None) -> list[dict]:
+def prefix(tag: str = "") -> str:
+    """(2026-12-09) 'final' (the registered outputs, unchanged) or 'final_<tag>' (e.g. final_fix1, final_w3)."""
+    return f"final_{tag}" if tag else "final"
+
+
+POSTHOC_TPE = (("tpe2", "best_gen05.json"), ("tpe", "best_gen05.json"))   # (2026-12-09) dedupe v2 first, then v1
+
+
+def picks(run: Path, method_runs: list[str], e4b: str | None, e4c: str | None, no_b5a: bool = False) -> list[dict]:
     X = run / "extra"
     out = []
 
@@ -64,6 +82,9 @@ def picks(run: Path, method_runs: list[str], e4b: str | None, e4c: str | None) -
     # to 81 evaluations for A1, keeps them): B5(a) after 41 full evaluations, B5(b) the last incumbent within the
     # GPU-hour budget, B6 after generation 5 (41 evaluations)
     for kind, fname in (("b5a", "best_full40.json"), ("b5b", "best_gpuh.json"), ("b6", "best_gen05.json")):
+        if kind == "b5a" and no_b5a:          # 2026-12-09: B5(a) not run (user decision), its criteria not tested
+            print("[final] b5a_s*: skipped (--no-b5a)")
+            continue
         for d in sorted(X.glob(f"{kind}_s*")):
             p = d / fname
             add(d.name, kind, (rj(p) or {}).get("config"), p)
@@ -71,14 +92,48 @@ def picks(run: Path, method_runs: list[str], e4b: str | None, e4c: str | None) -
         if d:
             p = Path(d) / "gen_01" / "incumbent.json"
             add(name, name, (rj(p) or {}).get("config"), p)
+    # 2026-12-09: Solver-TPE, added after the method's results were seen: role posthoc_tpe, descriptive only
+    for kind, fname in POSTHOC_TPE:
+        for d in sorted(X.glob(f"{kind}_s*")):
+            p = d / fname
+            if p.exists():
+                add(d.name, "posthoc_tpe", (rj(p) or {}).get("config"), p)
+            else:
+                print(f"[final] {d.name}: no {fname} (post hoc Solver-TPE, not picked)")
     return out
 
 
-def load_scores(X: Path, s: str):
+def picks_w3(run: Path, w3_runs: list[str]) -> list[dict]:
+    """(2026-12-09) the W3 judgment's picks on the W3-1 run's directory: its own Q_0 (W3 uniform GPTQ), the W3 method
+    runs' generation-5 incumbents (w3n1, w3n2 registered; w3n3 exploratory), its blind baselines with B4(c) (best of
+    the 27 grid cells on the selection set) and the B6 reference row(s) (descriptive)."""
+    X = run / "extra"
+    out = []
+
+    def add(name, role, cfg, src):
+        if cfg:
+            out.append({"name": name, "role": role, "config": cfg, "src": str(src)})
+        else:
+            print(f"[final-w3] {name}: not found ({src})")
+    q0 = rj(run / "baseline/q0/record.json") or {}
+    add("q0", "q0", q0.get("config"), run / "baseline/q0/record.json")
+    for d in w3_runs:
+        label, d = d.split("=", 1)
+        p = Path(d) / "gen_05" / "incumbent.json"
+        add(label, "w3_method" if label in W3_RUNS else "w3_explore", (rj(p) or {}).get("config"), p)
+    for p in sorted((X / "configs" / "blind").glob("*.json")):
+        add(p.stem, "b4c" if p.stem == "b4c_best" else "blind", rj(p), p)
+    for d in sorted(X.glob("b6_s*")):
+        p = d / "best_gen05.json"
+        add(d.name, "b6", (rj(p) or {}).get("config"), p)
+    return out
+
+
+def load_scores(X: Path, s: str, pre: str = "final"):
     """-> (name -> trace -> mean KL over the repeats of set s, name -> [repeat means], name -> {repeat: trace ids},
-    the repeats found for s)."""
+    the repeats found for s). pre (2026-12-09): the output prefix (prefix(tag))."""
     per, means, cover = {}, {}, {}
-    sps = sorted(X.glob(f"final_{s}_r*/scores.json"))
+    sps = sorted(X.glob(f"{pre}_{s}_r*/scores.json"))
     reps = [sp.parent.name.rsplit("_r", 1)[-1] for sp in sps]
     for sp, rep in zip(sps, reps):
         for r in (rj(sp) or {}).get("rows", []):
@@ -143,22 +198,35 @@ def expected_traces(run: Path, s: str) -> set:
     return {f"{it.get('ds')}:{it['id']}" for it in (rj(d / "traces.json") or {}).get("items", [])}
 
 
-def summary(run: Path) -> str:
+NOT_TESTED = "not tested as registered (B5(a) not run)"     # 2026-12-09, --no-b5a
+NEEDS_B5A = ("S1-A", "S1-S")                                # the registered criteria that read the B5(a) seeds
+
+
+def summary(run: Path, tag: str = "", no_b5a: bool = False) -> str:
     """The pre-registered criteria on the report sets. 2026-12-05 (F1, judge-03): a criterion whose inputs are not all
     there -- the three N, three seeds of each search baseline it names, every repeat (3) of every config it reads, every
     trace of the set -- is 'not judgeable' (listing what is missing), never 'holds'; S3 is a real Holm correction over
     the two out-of-domain sets (paired-bootstrap p-values); the best blind baseline is picked on heldout_math itself
-    (the minimum over the blind configs: conservative for the method)."""
+    (the minimum over the blind configs: conservative for the method). 2026-12-09: tag -> version-tagged inputs and
+    final_summary_<tag>.json; no_b5a -> S1-A / S1-S read NOT_TESTED; posthoc_tpe rows in a descriptive section only."""
     X = run / "extra"
-    idx = rj(X / "configs" / "final_index.json") or []
+    P = prefix(tag)
+    idx = rj(X / "configs" / f"{P}_index.json") or []
     role = {p["name"]: p["role"] for p in idx}
     pre = rj(Path(__file__).resolve().parents[2] / "plan" / "prereg" / "paper_a.json") or {}
     delta = float((pre.get("criteria") or {}).get("delta", 0.03))
     md = [f"# Paper A final comparison (delta {delta:.0%}, pre-registered {pre.get('frozen_at', 'NOT FROZEN')})", ""]
+    if tag:
+        md += [f"Version `{tag}` (plan/prereg/paper_a_fix1.md): reported separately from the registered runs.", ""]
+    if no_b5a:
+        md += ["B5(a) (40 full evaluations, EvoPress-style) was not run: S1-A and S1-S are not tested as registered.",
+               ""]
     res = {"delta": delta, "sets": {}, "criteria": {}, "status": {}, "missing": {}}
+    if tag or no_b5a:
+        res.update(tag=tag, no_b5a=no_b5a)
     tr, mean, cover, reps = {}, {}, {}, {}
     for s in SETS:
-        tr[s], mean[s], cover[s], reps[s] = load_scores(X, s)
+        tr[s], mean[s], cover[s], reps[s] = load_scores(X, s, P)
     want = {s: expected_traces(run, s) for s in SETS}
 
     def complete(n: str, s: str) -> str | None:
@@ -235,6 +303,9 @@ def summary(run: Path) -> str:
     st, miss = {}, {}
 
     def decide(name, missing, fn, no="fails"):
+        if no_b5a and name in NEEDS_B5A:      # 2026-12-09: never 'holds' / 'fails' without the registered arm
+            miss[name], st[name] = ["B5(a) not run (--no-b5a)"], NOT_TESTED
+            return
         miss[name] = missing
         st[name] = "not judgeable" if missing else ("holds" if fn() else no)
 
@@ -291,13 +362,220 @@ def summary(run: Path) -> str:
     if gaps:
         md += ["", "S5 (E4b vs each method run): " + ", ".join(f"{n} {100 * g:+.1f}%" for n, g in gaps.items())]
     res["status"], res["missing"] = st, miss
-    res["criteria"] = {k: (None if v == "not judgeable" else v == "holds") for k, v in st.items()}
+    res["criteria"] = {k: (None if v in ("not judgeable", NOT_TESTED) else v == "holds") for k, v in st.items()}
     res["s3"] = s3
-    (X / "final_summary.json").write_text(json.dumps(res, indent=1, default=str))
+    tpe = [n for n in names if role.get(n) == "posthoc_tpe"]
+    if tpe:                                   # 2026-12-09: after every criterion above; reads nothing they read
+        md += posthoc_tpe_section(tpe, H, [n for n in METHOD if n in H and not complete(n, "heldout_math")],
+                                  lambda n: complete(n, "heldout_math"), res)
+    (X / (f"final_summary_{tag}.json" if tag else "final_summary.json")).write_text(
+        json.dumps(res, indent=1, default=str))
     return "\n".join(md)
 
 
-def score(run: Path, gpus: str, repeats: int) -> None:
+def posthoc_tpe_section(tpe: list[str], H: dict, meth: list[str], incomplete, res: dict) -> list[str]:
+    """(2026-12-09) Solver-TPE, descriptive only: per seed and seed-mean heldout_math KL, each complete method run vs
+    the per-trace mean of the complete tpe2 seeds (the same paired bootstrap as S1). Not an input of any criterion."""
+    md = ["", "## Post hoc: Solver-TPE (descriptive; not part of any pre-registered criterion)", "",
+          "Solver-TPE (Optuna TPE over the knapsack's arguments, 5 x 8 evaluations) was added after the method's "
+          "results had been seen, and its duplicate handling was changed (dedupe v2, runs tpe2_s*) after the first "
+          "Solver-TPE results (tpe_s*, shown per seed only). It enters no criterion above.", ""]
+    out = {"seeds": {}}
+    for n in tpe:
+        why = incomplete(n)
+        kl = statistics.mean(H[n].values()) if n in H and H[n] else None
+        out["seeds"][n] = {"heldout_math_kl": kl, "incomplete": why}
+        md.append(f"- {n}: heldout_math KL {'n/a' if kl is None else f'{kl:.6f}'}" + (f" (incomplete: {why})" if why
+                                                                                       else ""))
+    ok = [n for n in tpe if n.startswith("tpe2_") and not incomplete(n)]
+    if ok:
+        pooled = avg_traces([H[n] for n in ok])
+        out["seed_mean"] = {"seeds": ok, "heldout_math_kl": statistics.mean(pooled.values())}
+        md.append(f"- tpe2 seed mean ({', '.join(ok)}): heldout_math KL {out['seed_mean']['heldout_math_kl']:.6f}")
+        out["method_vs_seed_mean"] = {}
+        for n in meth:
+            e, lo, hi = boot_rel(H[n], pooled)
+            out["method_vs_seed_mean"][n] = (e, lo, hi)
+            md.append(f"- {n} vs tpe2 seed mean: {100 * e:+.2f}% [{100 * lo:+.2f}, {100 * hi:+.2f}]")
+    else:
+        md.append("- no complete tpe2 seed: no seed mean")
+    res["posthoc_tpe"] = out
+    return md
+
+
+W3_RUNS = ("w3n1", "w3n2")                  # paper_a_fix1.md: the registered W3 judgment uses the first two runs
+W3_REL_MAX = 0.03                            # upper CI bound of (KL - KL_B4c) / KL_B4c must be <= 3%
+
+
+def boot_abs(a: dict, b: dict, n: int = 5000, seed: int = 0) -> tuple[float, float, float]:
+    """(2026-12-09) paired bootstrap of mean(a) - mean(b) over the common traces, the same draws as rescore.boot_rel
+    (seed 0, 5000 draws, percentile 95% interval)."""
+    import random
+    keys = sorted(set(a) & set(b))
+    xa, xb = [a[k] for k in keys], [b[k] for k in keys]
+    rng = random.Random(seed)
+    m = len(keys)
+    vals = []
+    for _ in range(n):
+        idx = [rng.randrange(m) for _ in range(m)]
+        vals.append((sum(xa[i] for i in idx) - sum(xb[i] for i in idx)) / m)
+    vals.sort()
+    return sum(xa) / m - sum(xb) / m, vals[int(0.025 * n)], vals[int(0.975 * n) - 1]
+
+
+def summary_w3(run: Path, tag: str = "w3") -> str:
+    """(2026-12-09) the W3 judgment of plan/prereg/paper_a_fix1.md, on the W3-1 run's directory (picks of w3-picks,
+    scores of `score --tag w3`). On heldout_math, every config scored 3 times, KL averaged per trace over the repeats,
+    5000 paired bootstraps. Each of W3-1 and W3-2 must have (1) the 95% upper bound of KL - KL_Q0 < 0 (its own W3 Q_0)
+    and (2) the 95% upper bound of (KL - KL_B4c) / KL_B4c <= 3% (W3's own B4(c)). A run lacking complete data
+    (3 repeats, every trace, for itself, Q_0 and B4(c)) is 'pending'; joint: 'fails' when a complete run fails, else
+    'pending' when a run is pending, else 'holds'. w3n3 (exploratory) and B6 are descriptive. Does not touch the W4
+    criteria (summary())."""
+    X = run / "extra"
+    P = prefix(tag)
+    idx = rj(X / "configs" / f"{P}_index.json") or []
+    role = {p["name"]: p["role"] for p in idx}
+    names = [p["name"] for p in idx]
+    s = "heldout_math"
+    tr, mean, cover, reps = load_scores(X, s, P)
+    want = expected_traces(run, s)
+
+    def complete(n: str) -> str | None:
+        if n not in role:
+            return f"{n}: not picked"
+        if len(reps) < REPEATS_NEEDED:
+            return f"{s}: {len(reps)} of {REPEATS_NEEDED} repeats scored"
+        got = cover.get(n) or {}
+        miss = [r for r in reps if r not in got]
+        if miss:
+            return f"{n} on {s}: repeat(s) {', '.join(miss)} missing"
+        if not want:
+            return f"{s}: no traces.json"
+        for r, ids in sorted(got.items()):
+            if ids != want:
+                return f"{n} on {s} r{r}: {len(want - ids)} trace(s) missing, {len(ids - want)} unexpected"
+        return None
+    md = ["# Paper A W3 judgment (plan/prereg/paper_a_fix1.md; heldout_math, 3 fresh scorings averaged per trace, "
+          "5000 paired bootstraps)", "", f"Run directory: {run}", "",
+          "| pick | role | heldout_math KL (repeats) |", "|---|---|---|"]
+    for n in names:
+        ks = mean.get(n) or []
+        md.append(f"| {n} | {role.get(n)} | " + ("" if not ks else f"{statistics.mean(ks):.6f}"
+                                                 + (f" ±{statistics.stdev(ks):.6f}" if len(ks) > 1 else "")
+                                                 + f" ({len(ks)})") + " |")
+    md += ["", "Criteria per run: (1) upper 95% bound of KL - KL(W3 Q_0) < 0; (2) upper 95% bound of "
+           f"(KL - KL(W3 B4(c))) / KL(W3 B4(c)) <= {W3_REL_MAX:.0%}.", ""]
+    res = {"tag": tag, "set": s, "runs": {}, "rel_max": W3_REL_MAX}
+    for n in [x for x in names if role.get(x) in ("w3_method", "w3_explore")] + \
+            [x for x in W3_RUNS if x not in role]:
+        missing = [m for m in (complete(x) for x in (n, "q0", "b4c_best")) if m]
+        r = {"registered": n in W3_RUNS, "missing": missing}
+        if missing:
+            r["status"] = "pending"
+        else:
+            r["vs_q0_abs"] = boot_abs(tr[n], tr["q0"])
+            r["vs_q0_rel"] = boot_rel(tr[n], tr["q0"])
+            r["vs_b4c_rel"] = boot_rel(tr[n], tr["b4c_best"])
+            r["c1"] = r["vs_q0_abs"][2] < 0
+            r["c2"] = r["vs_b4c_rel"][2] <= W3_REL_MAX
+            r["status"] = "holds" if r["c1"] and r["c2"] else "fails"
+        res["runs"][n] = r
+        if missing:
+            md.append(f"- {n}{'' if n in W3_RUNS else ' (exploratory)'}: pending ({'; '.join(missing[:4])})")
+        else:
+            a, q, b = r["vs_q0_abs"], r["vs_q0_rel"], r["vs_b4c_rel"]
+            md.append(f"- {n}{'' if n in W3_RUNS else ' (exploratory)'}: vs W3 Q_0 {a[0]:+.6f} [{a[1]:+.6f}, "
+                      f"{a[2]:+.6f}] ({100 * q[0]:+.2f}% [{100 * q[1]:+.2f}, {100 * q[2]:+.2f}]) -> (1) "
+                      f"{'yes' if r['c1'] else 'no'}; vs W3 B4(c) {100 * b[0]:+.2f}% [{100 * b[1]:+.2f}, "
+                      f"{100 * b[2]:+.2f}] -> (2) {'yes' if r['c2'] else 'no'}; {r['status']}")
+    reg = [res["runs"][n]["status"] for n in W3_RUNS]
+    joint = "fails" if "fails" in reg else ("pending" if "pending" in reg else "holds")
+    res["joint"] = joint
+    md += ["", f"**W3 joint criterion (W3-1 and W3-2): {joint}** (a complete run that misses a condition fails it; "
+           "otherwise missing data leaves it pending)"]
+    if "fails" in reg and "pending" in reg:   # 2026-12-09 (audit): say which rule decided
+        md += ["", "One run fails, the other is pending: the joint verdict is 'fails'."]
+    md += ["", "Rule read from paper_a_fix1.md: \"任一次缺少完整数据时，结论为待定。任一次完整结果未达到判据时，联合判据未通过。\" "
+           "(when either run lacks complete data the conclusion is pending; when either run's complete result misses "
+           "the criterion the joint criterion is not met). Read here: a complete failing run decides 'fails' even when "
+           "the other run is pending, because no data of the other run can make the joint criterion hold."]
+    desc = [n for n in names if role.get(n) in ("b6", "blind") and n in tr and not complete(n)]
+    if desc:
+        md += ["", "Descriptive (no criterion): " + "; ".join(
+            f"{n} {statistics.mean(tr[n].values()):.6f}" for n in desc)]
+    (X / (f"final_summary_{tag}.json" if tag else "final_summary.json")).write_text(json.dumps(res, indent=1, default=str))
+    return "\n".join(md)
+
+
+def preview(run: Path, method_runs: list[str], e4b: str | None, ref_runs: list[str]) -> str:
+    """(2026-12-09) selection-set-only preview (no report set, no report_kl/ is read): per method run the incumbent KL
+    of every generation (selection set), the candidates with a KL / without, and the final incumbent vs Q_0 and vs
+    B4(c) (paired bootstrap over the selection traces when the per-trace records are on disk); E4b's candidates;
+    ref_runs (e.g. the registered N1-N3) for comparison."""
+    X = run / "extra"
+    q0 = rj(run / "baseline/q0/record.json") or {}
+    b4 = None
+    sc = rj(X / "b4c_grid" / "scores.json") or {}
+    rows = [r for r in sc.get("rows", []) if r.get("kl") is not None]
+    if rows:
+        b4 = min(rows, key=lambda r: r["kl"])
+
+    def recs(p):
+        if not p or not Path(p).exists():
+            return None
+        out = {}
+        for line in Path(p).read_text().splitlines():
+            if line.strip():
+                x = json.loads(line)
+                out[f"{x.get('ds')}:{x['id']}"] = float(x["kl"])
+        return out or None
+    rq, rb = recs(q0.get("kl_records")), recs((b4 or {}).get("records"))
+    md = ["# Paper A preview: selection set only (no report set read)", "",
+          f"Q_0 selection KL {q0.get('kl')}; B4(c) = {(b4 or {}).get('cid')} selection KL {(b4 or {}).get('kl')}", "",
+          "| run | " + " | ".join(f"gen {g}" for g in range(1, 6)) + " | candidates with KL / all (per gen) | "
+          "gen 5 vs Q_0 | gen 5 vs B4(c) |", "|---|" + "---|" * 8]
+
+    def one(label, d):
+        d = Path(d)
+        summ = (rj(d / "summary.json") or {}).get("gens") or {}
+        kls, cands = [], []
+        for g in range(1, 6):
+            inc = rj(d / f"gen_{g:02d}" / "incumbent.json") or {}
+            kls.append("" if inc.get("kl") is None else f"{inc['kl']:.6f}" + ("*" if inc.get("accepted") else ""))
+            gs = summ.get(str(g)) or {}
+            ck = gs.get("candidate_kl") or {}
+            cands.append(f"{sum(1 for v in ck.values() if v is not None)}/{(gs.get('candidates') or {}).get('n', '?')}"
+                         if gs else "-")
+        inc = rj(d / "gen_05" / "incumbent.json") or {}
+        ri = recs(inc.get("kl_records"))
+
+        def vs(ref_kl, ref_recs):
+            if inc.get("kl") is None or not ref_kl:
+                return "n/a"
+            txt = f"{100 * (inc['kl'] / ref_kl - 1):+.2f}%"
+            if ri and ref_recs:
+                e, lo, hi = boot_rel(ri, ref_recs)
+                txt += f" [{100 * lo:+.2f}, {100 * hi:+.2f}]"
+            return txt
+        md.append(f"| {label} | " + " | ".join(kls) + f" | {' '.join(cands)} | {vs(q0.get('kl'), rq)} | "
+                  f"{vs((b4 or {}).get('kl'), rb)} |")
+    for m in method_runs:
+        one(*m.split("=", 1))
+    for m in ref_runs:
+        label, d = m.split("=", 1)
+        one(f"{label} (reference)", d)
+    md += ["", "(*) = a new incumbent accepted in that generation; candidates = with a selection KL / all submitted."]
+    if e4b:
+        gs = ((rj(Path(e4b) / "summary.json") or {}).get("gens") or {}).get("1") or {}
+        ck = gs.get("candidate_kl") or {}
+        ok = [v for v in ck.values() if v is not None]
+        inc = rj(Path(e4b) / "gen_01" / "incumbent.json") or {}
+        md += ["", f"E4b ({e4b}): {len(ok)} of {(gs.get('candidates') or {}).get('n', '?')} candidates with a selection "
+               f"KL; incumbent KL {inc.get('kl')}"]
+    return "\n".join(md)
+
+
+def score(run: Path, gpus: str, repeats: int, tag: str = "") -> None:
     """Every final config served once per repeat on one GPU slot, reading every set of that repeat."""
     import threading
     import time
@@ -319,12 +597,13 @@ def score(run: Path, gpus: str, repeats: int) -> None:
         if not v:
             raise SystemExit(f"no traces for set {s} ({set_dir[s]})")
     arts = {}
-    for p in config_files([str(X / "configs" / "final")]):
+    P = prefix(tag)                          # 2026-12-09: version-tagged inputs / outputs (final_<tag>)
+    for p in config_files([str(X / "configs" / P)]):
         arts[p.stem] = prob.build(read_config(p), p.stem, check_budget=True)
     lock = threading.Lock()
     for i in range(1, repeats + 1):
         sets = SETS if i == 1 else [s for s in SETS if s != "selection"]
-        outd = {s: X / f"final_{s}_r{i}" for s in sets}
+        outd = {s: X / f"{P}_{s}_r{i}" for s in sets}
 
         def rec_path(s, cid):     # keyed by the config hash too: a re-picked config under the same name is rescored
             return outd[s] / "evals" / f"{cid}_{arts[cid]['config_hash']}" / "kl.jsonl"
@@ -334,7 +613,7 @@ def score(run: Path, gpus: str, repeats: int) -> None:
             if not todo:
                 return
             art = arts[cid]
-            name = f"{rc.run_id}-final-r{i}-{art['config_hash']}"
+            name = f"{rc.run_id}-{P.replace('_', '-')}-r{i}-{art['config_hash']}"
             t0 = time.time()
             with prob.serve(art, name) as srv:
                 for s in todo:
@@ -360,34 +639,51 @@ def score(run: Path, gpus: str, repeats: int) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["picks", "score", "summary"])
+    ap.add_argument("cmd", choices=["picks", "score", "summary", "w3-picks", "w3-summary", "preview"])
     ap.add_argument("--gpus", default=None)
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--method-runs", nargs="*", default=[])
     ap.add_argument("--e4b-run", default=None)
     ap.add_argument("--e4c-run", default=None)
+    # 2026-12-09 (fix1 round)
+    ap.add_argument("--tag", default=None, help="version tag of the outputs (final_<tag>*); w3-*: default w3")
+    ap.add_argument("--no-b5a", action="store_true", help="B5(a) not run: S1-A / S1-S 'not tested as registered'")
+    ap.add_argument("--w3-runs", nargs="*", default=[], help="w3-picks: w3n1=DIR w3n2=DIR [w3n3=DIR]")
+    ap.add_argument("--ref-runs", nargs="*", default=[], help="preview: LABEL=DIR runs shown for reference")
+    ap.add_argument("--out", default=None, help="preview: also write the markdown here")
     a = ap.parse_args(argv)
     run = Path(a.run_dir).resolve()
-    if a.cmd == "picks":
+    tag = a.tag if a.tag is not None else ("w3" if a.cmd.startswith("w3-") else "")
+    if a.cmd.startswith("w3-") and not tag:   # 2026-12-09: an untagged W3 summary would take the W4 file names
+        raise SystemExit("w3-picks / w3-summary need a non-empty --tag (default w3)")
+    if a.cmd in ("picks", "w3-picks"):
         from edit_code.extra._ctx import write_config
-        d = run / "extra" / "configs" / "final"
+        d = run / "extra" / "configs" / prefix(tag)
         if d.exists():
             for p in d.glob("*.json"):
                 p.unlink()
-        ps = picks(run, a.method_runs, a.e4b_run, a.e4c_run)
+        ps = (picks(run, a.method_runs, a.e4b_run, a.e4c_run, no_b5a=a.no_b5a) if a.cmd == "picks"
+              else picks_w3(run, a.w3_runs))
         for p in ps:
             write_config(d / f"{p['name']}.json", p["config"])
-        write_config(d.parent / "final_index.json", [{k: v for k, v in p.items() if k != "config"} for p in ps])
+        write_config(d.parent / f"{prefix(tag)}_index.json", [{k: v for k, v in p.items() if k != "config"} for p in ps])
         print(f"[final] {len(ps)} picks -> {d}")
         for p in ps:
             print(f"   {p['name']:22s} {p['role']:10s} {p['src']}")
     elif a.cmd == "score":
         if not a.gpus:
             raise SystemExit("score needs --gpus")
-        score(run, a.gpus, a.repeats)
+        score(run, a.gpus, a.repeats, tag=tag)
+    elif a.cmd == "w3-summary":
+        print(summary_w3(run, tag=tag))
+    elif a.cmd == "preview":
+        md = preview(run, a.method_runs, a.e4b_run, a.ref_runs)
+        if a.out:
+            Path(a.out).write_text(md + "\n")
+        print(md)
     else:
-        print(summary(run))
+        print(summary(run, tag=tag, no_b5a=a.no_b5a))
 
 
 if __name__ == "__main__":
