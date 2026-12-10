@@ -32,6 +32,7 @@ bounded. Every attempt and its violations are logged (the violation rate is a di
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 from pathlib import Path
 
@@ -305,7 +306,8 @@ def validate(notes: str, allowed: set[float], leak: LeakIndex | None, evidence: 
                 v["evidence"].append(f"layer set {sorted(ls)} is not the cited cards' edited layers "
                                      f"{sorted(d['layers'])}: {e[:60]!r}")
     if es and (ned == 0 or npr == 0 or abs(ned - npr) > 1):
-        v["format"].append(f"{ned} [编辑类] vs {npr} [流程类] entries (about half each, both present)")
+        v["format"].append(f"observed {ned} [编辑类], {npr} [流程类]; required: both present, "
+                           "counts differ by at most 1")
     if es and 2 * n_try < len(es):
         v["advice"].append(f"only {n_try} of {len(es)} entries are 方向: 尝试; at least half must be")
     v["ok"] = not any(v[k] for k in RULE_KEYS)
@@ -364,17 +366,65 @@ def mock_writer(cards_md: str, ledger: dict, attempt: int, inject_violation: boo
     return "\n".join(L)
 
 
-def http_writer(endpoint: str, model: str, max_tokens: int = 16384, seed: int = C.SEED, timeout_s: float = 1800):
+def http_writer(endpoint: str, model: str, max_tokens: int = 16384, seed: int = C.SEED, timeout_s: float = 1800,
+                request_log: Path | None = None):
     import httpx
 
+    if max_tokens <= 0:
+        raise ValueError("notes generation needs a positive token budget")
+    # Keep thinking enabled while reserving room for the notes themselves. An
+    # unlimited thinking section can otherwise consume every generation token.
+    answer_reserve = min(2048, max_tokens // 4)
+    thinking_budget = max_tokens - answer_reserve
+    requests = []
+    note_attempt = -1
+
     def write(messages: list[dict]) -> str:
+        nonlocal note_attempt
+        note_attempt += 1
         body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": C.DECODING["temperature"],
                 "top_p": C.DECODING["top_p"], "top_k": C.DECODING["top_k"], "seed": seed,
+                "thinking_token_budget": thinking_budget,
                 "chat_template_kwargs": {"enable_thinking": True}}
-        r = httpx.post(endpoint.rstrip("/") + "/chat/completions", json=body, timeout=timeout_s, trust_env=False)
-        r.raise_for_status()
-        msg = r.json()["choices"][0]["message"]
-        return (msg.get("content") or "").split("</think>")[-1].strip()
+        prompt_sha = hashlib.sha256(json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        while True:
+            r = httpx.post(endpoint.rstrip("/") + "/chat/completions", json=body, timeout=timeout_s, trust_env=False)
+            r.raise_for_status()
+            result = r.json()
+            choice = result["choices"][0]
+            reason = choice.get("finish_reason")
+            content = choice["message"].get("content") or ""
+            usage = result.get("usage") or {}
+            requests.append({"note_attempt": note_attempt, "prompt_sha256": prompt_sha, "seed": seed,
+                             "max_tokens": body["max_tokens"], "finish_reason": reason,
+                             "thinking_token_budget": thinking_budget,
+                             "prompt_tokens": usage.get("prompt_tokens"),
+                             "completion_tokens": usage.get("completion_tokens"), "content_chars": len(content)})
+            if request_log is not None:
+                dest = Path(request_log)
+                temp = dest.with_name(dest.name + ".partial")
+                temp.write_text(json.dumps(requests, indent=1) + "\n")
+                temp.replace(dest)
+            if reason == "stop":
+                return content.split("</think>")[-1].strip()
+            if reason != "length":
+                raise RuntimeError(f"rse.notes: generation did not finish normally ({reason!r})")
+            # Thinking can consume the HTTP generation budget before any notes
+            # exist. Extend that SAME seeded request, rather than feeding an
+            # empty/partial answer into the scientific note-validation loop.
+            # At most 3 HTTP calls; the final-notes cap and re-prompts are unchanged.
+            prompt_tokens = usage.get("prompt_tokens")
+            if type(prompt_tokens) is not int or prompt_tokens < 0:
+                raise RuntimeError("rse.notes: truncated response lacks a usable prompt-token count")
+            ceiling = min(4 * max_tokens, C.CAP_WIDE, C.max_model_len() - prompt_tokens)
+            budget = min(2 * body["max_tokens"], ceiling)
+            if budget <= body["max_tokens"]:
+                raise RuntimeError(f"rse.notes: generation truncated at its bounded budget "
+                                   f"({body['max_tokens']} tokens); no complete notes to validate")
+            body = dict(body, max_tokens=budget)
+    write.generation_policy = {"initial_max_tokens": max_tokens, "thinking_token_budget": thinking_budget,
+                               "answer_reserve_tokens": answer_reserve,
+                               "max_generation_tokens": min(4 * max_tokens, C.CAP_WIDE), "seed": seed}
     return write
 
 
@@ -409,11 +459,16 @@ def write_notes(card_dir: Path, writer, mock: bool, retries: int = C.EXP_NOTES_R
         text = writer(msgs, attempt) if getattr(writer, "wants_attempt", False) else writer(msgs)
         v = validate(text, allowed, leak, ev)
         log.append({"attempt": attempt, "validation": v, "text": text})
+        # A later transport failure must not erase completed proposals or their
+        # rule violations; rejected staging is the durable audit record.
+        dest = card_dir / "notes_attempts.json"
+        temp = dest.with_name(dest.name + ".partial")
+        temp.write_text(json.dumps(log, indent=1, ensure_ascii=False))
+        temp.replace(dest)
         if v["ok"]:
             break
         # bounded context: the original prompt, the last attempt and a length-limited problem list only
         msgs = first + [{"role": "assistant", "content": text[:20000]}, {"role": "user", "content": feedback(v)}]
-    (card_dir / "notes_attempts.json").write_text(json.dumps(log, indent=1, ensure_ascii=False))
     if not log[-1]["validation"]["ok"]:
         raise SystemExit(f"rse.notes: the notes failed the check after {len(log)} attempts ({card_dir}/notes_attempts.json)")
     (card_dir / "notes.md").write_text(log[-1]["text"] + "\n")
@@ -421,5 +476,7 @@ def write_notes(card_dir: Path, writer, mock: bool, retries: int = C.EXP_NOTES_R
     meta = {"attempts": len(log), "violation_rate_per_attempt": rate, "tokens": log[-1]["validation"]["tokens"],
             "rules": list(RULE_KEYS), "final_ok": True, "leak_roles_in_loop": ["E_a", "P", "S"],
             "tokenizer": "checkpoint" if __import__("os").environ.get(C.TOKENIZER_ENV) else "conservative estimate"}
+    if hasattr(writer, "generation_policy"):
+        meta["generation_policy"] = writer.generation_policy
     (card_dir / "notes_meta.json").write_text(json.dumps(meta, indent=1))
     return meta

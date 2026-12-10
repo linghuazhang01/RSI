@@ -1,0 +1,17 @@
+{
+ "version": "v1",
+ "revision": 2,
+ "source": "research-plan/iter-2/step0/calibration.md revision 2 (2,000 replicates per main cell, seed 20261210; H_dev 69 items)",
+ "approved": false,
+ "confirmation": {
+  "ref_samples": 16,
+  "finalist_samples": 8,
+  "random_samples": 8,
+  "ni_margin_points": 3.0
+ },
+ "margin_only": {
+  "ni_margin_points": 3.0
+ },
+ "why": "Revision 2 keeps the plan's 16 / 8 / 8 and margin 3. tau on the H_conf population (2 selection samples, truncation on the other 12) projects to ~7% (5.6-8.7% by stage, optimistic), not 8-12% (that was H_dev's population). Conditional confirmation power at gain+8 (plan config, margin 3): tau 0.03: 0.91, tau 0.05: 0.41, tau 0.07: 0.03; screening selects the effect candidate 0.82 of the time (end-to-end = product). E[L] ~ delta - tau, so more samples per item do not help at tau ~7%; ~54% of simulated H_conf items are defective items the rules cannot catch. Smallest delta with 80% conditional power at tau 7%: plan 14.7 (= fixing ~all valid W), 2x items 10.6; margin 5: 12.8; full H_conf review + margin 5: 15.2 (2x items 12.4). The levers (items, H_conf review, margin, target size, the 80% end-to-end vs conditional target) are user decisions.",
+ "if_not_approved": "the confirmation stage uses the plan's sample counts (16 / 8 / 8) and the calibrated margin 3.0"
+}

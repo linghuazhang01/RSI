@@ -127,7 +127,8 @@ def expected(eval_set: str, mock: bool, model_path: str | None) -> dict:
     return exp
 
 
-def compare(fp: dict, exp: dict, want_samples: list[int], name: str, kind: str | None = None) -> list[str]:
+def compare(fp: dict, exp: dict, want_samples: list[int], name: str, kind: str | None = None,
+            *, imported: bool = False) -> list[str]:
     bad = []
 
     def chk(k, a, b):
@@ -142,15 +143,21 @@ def compare(fp: dict, exp: dict, want_samples: list[int], name: str, kind: str |
     chk("n items", fp["n_items"], exp["n_items"])
     chk("duplicate items", fp["duplicate_items"], 0)
     chk("decoding", json.dumps(fp["decoding"], sort_keys=True), json.dumps(exp["decoding"], sort_keys=True))
-    for k in ("seed", "seed_stride", "block_n", "cap", "dataset", "pool", "backend", "grader", "mock"):
+    for k in ("seed", "seed_stride", "block_n", "cap", "dataset", "pool", "backend", "mock"):
         chk(k, fp[k], exp[k])
+    # iter-1 only added RSI_DATA_VIEW to common.py; imported iter-0 grading rules and packages are identical.
+    grader = exp["grader"]
+    if not (imported and "; src f16f30b705be; " in grader
+            and fp["grader"] == grader.replace("; src f16f30b705be; ", "; src 520cd6a8f81f; ")):
+        chk("grader", fp["grader"], grader)
     chk("BF protocol", json.dumps(fp.get("bf_protocol"), sort_keys=True), json.dumps(exp["bf_protocol"], sort_keys=True))
     chk("orig caps", list(fp["orig_caps"] or []), exp["orig_caps"])
     chk("samples per item", fp["sample_sets"], [want_samples])
     return bad
 
 
-def check_jobs(root: Path, eval_set: str, exp: dict, n_zero: int = C.REFERENCE_SOURCE_REPLICAS) -> tuple[dict, list]:
+def check_jobs(root: Path, eval_set: str, exp: dict, n_zero: int = C.REFERENCE_SOURCE_REPLICAS,
+               *, imported: bool = False) -> tuple[dict, list]:
     """The full fingerprint check of a reference layout <root>/gen/{parent, zero_r0..}: (fingerprints, problems).
     The same function checks an iter-0 source dir (preflight, import) and an imported / fresh copy (resume,
     analysis)."""
@@ -162,7 +169,7 @@ def check_jobs(root: Path, eval_set: str, exp: dict, n_zero: int = C.REFERENCE_S
             continue
         fps[n], recs = _fingerprint_and_records(jd)
         bad += compare(fps[n], exp, list(range(C.PARENT_SAMPLES if n == PARENT else 2)), n,
-                       kind=None if exp["mock"] else ("m0" if n == PARENT else "zero"))
+                       kind=None if exp["mock"] else ("m0" if n == PARENT else "zero"), imported=imported)
         # canonical job identity (audit round 2): the dir name is the served name of its own job, tokenizer of m0
         want_model = (MOCK_PARENT_MODEL if exp["mock"] else "m0") if n == PARENT else n
         if fps[n].get("model") != want_model or fps[n].get("tok_model") != "m0":
@@ -197,7 +204,7 @@ def verify_source(src: Path, eval_set: str, mock: bool, model_path: str | None,
     mk = ((sm.get("describe") or {}).get("model"))
     if mk != exp["model_key"]:
         bad.append(f"score_meta model {mk!r} != {exp['model_key']!r}")
-    fps, b2 = check_jobs(src, eval_set, exp, n_zero)
+    fps, b2 = check_jobs(src, eval_set, exp, n_zero, imported=True)
     bad += b2
     if bad:
         raise SystemExit("rse.reference: REFUSED to import the reference trajectories of " + str(src) + ":\n  - "
@@ -307,7 +314,7 @@ def verify_manifest(man: dict, score_dir: Path, eval_set: str, mock: bool, model
         raise SystemExit(f"rse.reference: {dst}/reference_manifest.json was edited (hash mismatch)")
     verify_files(man, dst)
     exp = expected(eval_set, mock, model_path)
-    fps, bad = check_jobs(dst, eval_set, exp, n_zero)
+    fps, bad = check_jobs(dst, eval_set, exp, n_zero, imported=not man.get("fresh"))
     for k, v in (man.get("fingerprint") or {}).items():
         if k in fps.get(PARENT, {}) and fps[PARENT][k] != v:
             bad.append(f"manifest fingerprint {k} {v!r} != the copy's {fps[PARENT][k]!r}")

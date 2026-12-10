@@ -918,6 +918,11 @@ class Workspace:
             if all(isinstance(x, (int, float, str, bool)) or x is None for x in v[: self.LIN_MAX_LIST]):
                 out = [x if not isinstance(x, str) or len(x) <= 200 else x[:200] for x in v[: self.LIN_MAX_LIST]]
                 return out if len(v) <= self.LIN_MAX_LIST else {"first": out, "n": len(v)}
+            # LoRA API returns may be passed directly to combine/ties. Preserve these
+            # small handle wrappers as JSON rather than repr-encoding the whole list.
+            if k == "loras" and all(isinstance(x, (str, dict)) for x in v[: self.LIN_MAX_LIST]):
+                out = [self._lin_arg("lora", x) for x in v[: self.LIN_MAX_LIST]]
+                return out if len(v) <= self.LIN_MAX_LIST else {"first": out, "n": len(v)}
         if isinstance(v, dict):
             return {str(a): self._lin_arg(a, b) for a, b in list(v.items())[:64]}
         return repr(v)[:200]

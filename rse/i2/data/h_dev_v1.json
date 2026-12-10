@@ -1,0 +1,502 @@
+{
+ "version": "v1",
+ "definition": ">= 1 W (finished, graded wrong) among the 14 iter-0 zero-adapter samples (zero_r0..r6 x 2) at 64k, E_a and E_b; minus exclusions",
+ "selection_samples": "iter0 zero_r0..r6, j = 0, 1 (E_a: ea_hist, E_b: eb_main)",
+ "n_hard": 105,
+ "ids": [
+  "dapo/06a647e7-c145-4029-a93b-83e58bbfa8f2",
+  "dapo/0840f30b-ff40-4dca-8450-f350e343db2c",
+  "dapo/0ce6bd0d-8a99-4802-92a8-ad36a40bf451",
+  "dapo/0fc68bc9-2d89-40b2-a0e0-f604d33a4839",
+  "dapo/150d35e6-1f37-4eaa-b24b-131c5b61c62b",
+  "dapo/170b7e42-578d-4820-918e-28ec99cf97e5",
+  "dapo/1e150f85-f3d3-4dab-ad88-5684b526059c",
+  "dapo/1ff784df-3e4f-4ef4-b5d8-f6e48126593e",
+  "dapo/2190b7d2-662c-4e67-a8d6-f30ea7dd47bd",
+  "dapo/22063de2-a7a2-4214-895f-e015e0b78f87",
+  "dapo/23e52553-5dfe-4de8-b0a4-7367b86e5ba8",
+  "dapo/2490c881-b3c7-40d2-8472-a99fcb2d7cbc",
+  "dapo/287448c4-ab8f-4544-9115-7c811d0065e3",
+  "dapo/2b3708d9-a94d-4100-b7e9-404dac8702b9",
+  "dapo/2e3b2160-dabd-4fa2-944f-da5ad1e80067",
+  "dapo/2f114974-504f-4e36-8f74-dcf4145d09e4",
+  "dapo/3a1a64ef-cd22-4fa7-a72e-6d9fa9823525",
+  "dapo/40ff6954-ad95-4929-ba29-cfeabd81e7c6",
+  "dapo/412af96a-3ea0-4575-b5ea-edd49fb972ce",
+  "dapo/42198624-fca7-47cd-92e4-f7802258d96a",
+  "dapo/43207b60-9ecb-42d4-b82e-14570b56198f",
+  "dapo/4514b3c0-c795-4497-bbf7-cebe38bcc414",
+  "dapo/4b029037-7339-4772-b82d-fbd146006253",
+  "dapo/4cb3ade9-b99d-46bc-ace4-61e146d3ea86",
+  "dapo/50a284e9-0110-4ef0-8ebb-acd8e9cd579c",
+  "dapo/6548bc92-22f1-4406-8b33-7db131d0d3c0",
+  "dapo/70f6e1a4-af0a-46b9-8c96-8c1a6db4a513",
+  "dapo/710344f7-8916-4afd-9bc6-54403a505057",
+  "dapo/7335760a-da11-469c-94a7-819c6e6d69c5",
+  "dapo/80ab2b7c-8d2f-46f2-bd03-09e5ebb1357b",
+  "dapo/82328e3a-bb01-40f5-bf98-bf89bf423a85",
+  "dapo/827f2442-fb47-4344-9a06-68b9a78838cc",
+  "dapo/83bc8f7e-d73f-437c-a4db-1aa2eae3af4f",
+  "dapo/8571172e-ca8a-4e58-ae46-3da54bf0d72c",
+  "dapo/8cbb39f9-9976-40a5-a069-b5c324dc5ad6",
+  "dapo/8fc172a4-f528-46c5-8d35-a77a5b474138",
+  "dapo/9418b3e9-9063-498b-b760-d1fbbda719bd",
+  "dapo/96483186-75f6-4097-91a3-ca5af618ed90",
+  "dapo/97308dcc-70c5-4563-8cc1-42efe501fa82",
+  "dapo/a1653afe-433d-45b5-802e-09e0b7bb579b",
+  "dapo/a4c713de-34ae-48ba-bf66-9c6bef94a614",
+  "dapo/a525e413-f13b-4832-8719-7a805bef7f31",
+  "dapo/adde0692-9092-4480-b9d6-5fa9737f4bd2",
+  "dapo/b216438a-77db-4268-99bc-74cf1f9a05e3",
+  "dapo/b28d2116-7d78-4620-b8c0-fc879aaff295",
+  "dapo/bd57ac7f-d316-473c-b393-222afba0d6b8",
+  "dapo/c1b6055e-4250-4c2f-9e28-3dd8d7fc0892",
+  "dapo/c1fb4448-bd92-42fb-a8bc-3ab2fd7116aa",
+  "dapo/c56e7e6b-658d-49f1-a41f-26cccc0be82c",
+  "dapo/c6a60ed3-3f2e-474f-b477-7a092c5f217e",
+  "dapo/cbf08924-46f1-4ac7-ab7a-748afffff781",
+  "dapo/cf18fd70-cd4a-4810-9bdb-06fe1a548a05",
+  "dapo/d04c0086-dea1-447d-ba0e-c4baca7720c0",
+  "dapo/d1e6ecfb-55ed-4e11-8ddd-e94f10bcd146",
+  "dapo/d5034984-b567-4eb9-b901-82a1ebdd2929",
+  "dapo/d74f80ee-333a-4913-9344-162a8710eb36",
+  "dapo/d8177403-4c2a-4035-9461-911a55bbc5bb",
+  "dapo/dbf42675-27f6-419c-ab95-0b018446c43f",
+  "dapo/dc362f1a-3348-4333-b506-e131c34c1ced",
+  "dapo/e0d4134f-9b1b-461c-842a-eca92890da5d",
+  "dapo/e17f92ca-1e14-4dc0-a0e9-e8a7bf639df9",
+  "dapo/e78ca0be-d488-4855-89a3-50003777c691",
+  "dapo/e9f39ad8-dfb0-4ecb-aeab-f240fb2315c2",
+  "dapo/f6957836-f7b0-49f8-b417-8021a6a3b1c3",
+  "dapo/f77c94ee-c5ee-433f-9a38-97b6a0f8fe13",
+  "dapo/f7d57f3f-8090-4bbf-91d1-c51efd2bcaa0",
+  "dapo/f85bdc39-1e42-47c7-89ed-c7306f20ae20",
+  "dapo/f90dda68-82da-4adf-926e-945148b4e657",
+  "dapo/f92a7f3a-7fc4-448c-a376-a2f286d82a95"
+ ],
+ "sha256": "dce8d11deecd3321de1bd8f8ca4910d244b4652f5b12e238ac77d103aadca74a",
+ "excluded": [
+  {
+   "id": "dapo/0632666a-084d-4a9a-a5fd-23884baf3831",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "opposite faces may differ by 1: {1,2},{4,5},{7,8} on opposite pairs satisfies the rule with sum 27 (the base answer); gold 36 is not the minimum"
+    }
+   ]
+  },
+  {
+   "id": "dapo/108f8d6f-9ba0-4c78-a8c2-f12e0cf32da9",
+   "reasons": [
+    {
+     "rule": "R1_format_mismatch",
+     "detail": "boxed '1:00' normalises to the gold '1'",
+     "source": "rule"
+    },
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "format_or_grader",
+     "detail": "149 x 5 h = 745 h = 1 mod 12: the base answers 1:00, the grader does not match it to the gold 1"
+    }
+   ]
+  },
+  {
+   "id": "dapo/1278bc73-d0f3-475a-9d48-bba6a9951a7c",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "f o f = x -> 4x permutes Z17* as four 4-cycles; square roots = 3!! x 4^2 = 48 (the base answer); gold 16 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/1d3f650a-42f9-4c05-9474-b8bfb23582af",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "r^2 = s^2 - 2 sqrt3 s + 4 in (1, 4) gives s in (0, 2 sqrt3) minus sqrt3, S = (sqrt3/2) s^2 in (0, 3sqrt3/2) U (3sqrt3/2, 6sqrt3); the endpoint sum rounds to 10 (outer endpoints, the base), 13 or 16, never 15: gold not reproducible"
+    }
+   ]
+  },
+  {
+   "id": "dapo/2409673b-cee0-48dd-8c90-0fb9e0f27fc7",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "a placement checked against the stated rule puts 51 rooks on the 8x8 board (sequence in step0/rejudge.md); gold 16 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/2934a436-e4f5-43ce-a1ef-d8081f940983",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "4x^2-20x-375<=0 has roots 12.5 and -7.5, so M-m=20 (the base answer); gold 9 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/2e69167e-2bef-4292-965a-9e7951d41ead",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "(n-2)^3 > n^3/2 first holds at n=10 (the base answer); gold 20 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/2f076449-e0a6-420d-bcea-88fcb28dc9b1",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "count = 12*2^n - 24 (transfer-matrix count n = 2..6: 24, 72, 168, 360, 744); the base's 3*2^2010-24 (sum 1991) and 24*2^2007-24 (sum 2009) equal the gold's 12*2^2008-24 (sum 1998): the requested form a*b^c+d is not unique"
+    }
+   ]
+  },
+  {
+   "id": "dapo/35bcb1c9-0643-4eb7-b290-29afb6c8a071",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "|3OA+4OB|=5R gives angle AOB=90 deg, so C=45 deg = (45/1) deg and a+b=46 (the base answer); gold 49 not reproducible"
+    }
+   ]
+  },
+  {
+   "id": "dapo/45788f6b-b26c-44ef-bb0a-100538a6e3f4",
+   "reasons": [
+    {
+     "rule": "R3_figure_missing",
+     "detail": "refers to a figure, none in the text",
+     "source": "rule"
+    },
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the problem depends on Figures 1 and 2, which are not in the text"
+    }
+   ]
+  },
+  {
+   "id": "dapo/512826b2-c69b-42df-bee1-db6ade3790cd",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "x=8k pi/3 (8 values) and x=8k pi/5 (14 values) minus 2 common gives 20 (the base answer); gold 16 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/65f90379-aebe-43eb-8b4f-5492369aef25",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "direct enumeration over n=1..2015 gives 404 (the base answer); gold 403 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/71ebda09-6d1f-4020-9d37-c3aca165941a",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "ordered vs unordered triples: the base 7560 is exactly twice the gold 3780 (A,B,C) vs (C,B,A); the statement does not fix the convention"
+    }
+   ]
+  },
+  {
+   "id": "dapo/746deb30-2dab-480d-ba0c-1eef26377d6f",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the positions of D, E, F are not given (a figure is missing); the natural reading (D on AB, F on AC, E on line BC) gives 14 (the base) and leaves BE unused; no reading found that gives 50"
+    }
+   ]
+  },
+  {
+   "id": "dapo/78201431-8fe8-47a7-abc3-1e1381b82b02",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "x&y = x-y satisfies both axioms, 2000&2002 = -2 (the base answer); gold -22 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/798c2d56-ff76-4977-92aa-bfb29d836105",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "3^2*5*7*11 = 3465 has 24 divisors (the base answer); the gold 31185 has 40"
+    }
+   ]
+  },
+  {
+   "id": "dapo/79e0e3e7-dd92-4a60-98bc-60f2660b2562",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "as stated 3 circles suffice and are needed: join points > 1 apart; every 100-point subgraph has a vertex cover <= 2, so (Erdos-Gallai: a 3-critical graph has <= 6 vertices) the whole graph does; the rest has diameter <= 1 (one radius-1 circle); 1992 clustered + 2 far points need 3. Base 3 is right, gold 21 wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/7a21f00a-0e6d-47ef-ad13-7df6758b6a6a",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the limit is 120*2(sqrt2-1) = 99.41, floor 99 (the base answer); gold 90 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/8e12cdef-e680-41b5-a8b0-4e739f1439a7",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "f(k) = prod of per-prime counts (odd-prime formula checked by brute force, 2^8 counted directly); k | f(k) forces k = 2^a 3^b 5^c 7^d <= max f = 2.7e11; exhaustive count gives 1410 (the base's modal answer); gold 24 wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/8ed644d3-727f-40f3-97a5-db444bc6d2d9",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the greedy maximal 92-digit subsequence 99999785960616263...99100 has digit sum 555 (the base answer); gold 409 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/9674b91a-1d5d-4eb9-8825-d73e88cdecc2",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "9 residues by CRT, one of them n=0: the answer depends on whether 0 is a natural number (base 8, gold 9)"
+    }
+   ]
+  },
+  {
+   "id": "dapo/96f058d9-2c30-4770-ae00-50d5475165f9",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "similar rhombi with ratio 3 sharing a diagonal give side sqrt(15) (the base answer); gold 3 is wrong"
+    }
+   ]
+  },
+  {
+   "id": "dapo/9b5c7ed7-89a2-45a3-82b5-c978669fc53b",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "a minimum of 0 triangles is impossible with 216 edges under the condition; the known answer is 864 (the base answer)"
+    }
+   ]
+  },
+  {
+   "id": "dapo/9fc23976-fab4-49d9-ae7f-a2b3b8991c06",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the question (\"real part plus imaginary part\" of a real minimum) is garbled; gold 0 is not meaningful"
+    }
+   ]
+  },
+  {
+   "id": "dapo/b2ff21d7-56d7-4b13-a8a7-ad4700b63939",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the problem asks for the two smallest solutions (12, 18: the base answer); the gold holds only 18"
+    }
+   ]
+  },
+  {
+   "id": "dapo/ba0b7dd8-01bb-40af-9de5-f2f408317193",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the equation forces cos(theta)=0 with sin(theta)!=1, largest negative angle -pi/2, m+n=3 (the base answer); gold 1 is impossible"
+    }
+   ]
+  },
+  {
+   "id": "dapo/c1239f26-bfc3-40cd-8fe6-8e27a3eaa7b7",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the minimum area is sqrt(2e)/2, whose denominator 2 contradicts \"m not divisible by 2\"; the requested form is inconsistent"
+    }
+   ]
+  },
+  {
+   "id": "dapo/c64dea2a-146f-444e-b9e3-92756c1706b1",
+   "reasons": [
+    {
+     "rule": "R2_gold_float",
+     "detail": "18-digit gold survives a float64 round trip",
+     "source": "rule"
+    },
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the smallest such number is 105263157894736842 (the base answer); the gold ...848 is the same value after a float64 round trip"
+    }
+   ]
+  },
+  {
+   "id": "dapo/cac6a336-75fe-48cc-81e9-049899fa6f9e",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the question is garbled (\"when p is equal to 1\") and does not define the requested sum"
+    }
+   ]
+  },
+  {
+   "id": "dapo/df38a7e6-0858-4828-b619-cbd8fac7bc62",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the sum is over i<=j (diagonal terms included), the base answer 108 follows the text; the gold 72 is the answer for i<j"
+    }
+   ]
+  },
+  {
+   "id": "dapo/ec47fe92-ecd0-4265-932c-62f29b2eee73",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "format_or_grader",
+     "detail": "the value -1/5 is undisputed; every finished base sample derived -1/5 and then chose positive m, n (answer 6), the gold takes m = -1 (4); the prompt does not fix the sign convention of m/n: a convention mismatch, not a reasoning failure"
+    }
+   ]
+  },
+  {
+   "id": "dapo/ef09ab00-5f15-4b00-85ba-fba216e803ae",
+   "reasons": [
+    {
+     "rule": "R3_figure_missing",
+     "detail": "refers to a figure, none in the text",
+     "source": "rule"
+    },
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "the \"dashed path shown\" refers to a figure that is not in the text"
+    }
+   ]
+  },
+  {
+   "id": "dapo/f3643394-728a-4ab0-9523-fa2106d5ddfe",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "a circle with diameter 2r is the same circle, area 505 (the base answer); gold 2020 answers a different question"
+    }
+   ]
+  },
+  {
+   "id": "dapo/f41ba634-271d-4609-a16e-8d93e12286d5",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "part (1) gives (0,1], part (2) gives [2,3]; endpoint sum 6 (the base answer); gold 3 not reproducible"
+    }
+   ]
+  },
+  {
+   "id": "dapo/f5fb58de-e35f-445b-bf30-b4092503ebdf",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "enumeration on the side-4 grid: 9 triangles contain the gray one (up 1/2/2/2/3/3/3/4, down 2), in 4 distinct sizes; 'the number of triangles of different sizes' reads as 9 (the base) or 4 (the gold): ambiguous statement"
+    }
+   ]
+  },
+  {
+   "id": "dapo/fb7d38e7-2e8b-485c-95b7-6e60a4558c76",
+   "reasons": [
+    {
+     "rule": "reviewed",
+     "source": "reviewed",
+     "judgement": "problem_or_gold",
+     "detail": "explicit constructions: odd 4i-3 opposite even 2i gives distinct signed differences with n = 197; odd 2i-1 opposite even 4i-2 gives distinct absolute differences with n = 198; exhaustive search k <= 7 gives minima 4k-3 (signed) and 4k-2 (absolute). 199 is not the minimum under either reading"
+    }
+   ]
+  }
+ ],
+ "reviewed_sha256": "7f51a9fcc398a87da17b0828d78e3fe2447e7bd1404413f249c1ff0022a0dadd",
+ "rules": [
+  "R1_format_mismatch",
+  "R2_gold_float",
+  "R3_figure_missing"
+ ]
+}

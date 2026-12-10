@@ -402,8 +402,10 @@ class Job:
         self.cap = int(spec["cap"])
         self.seed = int(spec.get("seed", 42))
         self.dec = dict(DEFAULT_DECODING, **(spec.get("decoding") or {}))
+        # spec 'cap_readout' (default True): also decode + grade the answer region of a truncated sample at the cap
+        # itself; False (LiveCodeBench: T is decided by finish / n_tok) skips that /detokenize call
         self.orig_caps = sorted({int(c) for c in spec.get("orig_caps", [_P.K16, _P.K32, _P.K64]) if int(c) <= self.cap}
-                                | {self.cap})
+                                | ({self.cap} if spec.get("cap_readout", True) else set()))
         self.bf_caps = sorted({int(c) for c in spec.get("bf", []) if int(c) <= self.cap})
         self.keep_tokens = bool(spec.get("keep_tokens", True))
         if self.bf_caps and not self.keep_tokens:       # the BF pass continues from the kept token ids (C-m4)
@@ -420,6 +422,9 @@ class Job:
         # endpoint affinity: indices into the endpoint list that may serve this job (a LoRA adapter is loaded only on
         # its own replica; None = any endpoint, e.g. the base model)
         self.ep_idx = [int(x) for x in spec["endpoints"]] if spec.get("endpoints") is not None else None
+        # optional dispatch priority per item (higher first; e.g. expected trajectory length, so the longest requests
+        # do not start last and leave the replica draining): order only, not part of the job lock
+        self.priority = {str(k): float(v) for k, v in (spec.get("priority") or {}).items()}
         self.items = items
         self.out.mkdir(parents=True, exist_ok=True)
         self.lock = asyncio.Lock()
@@ -431,7 +436,9 @@ class Job:
         # Round 2 (codex): the identity carries the weights' fingerprint (model_fingerprint / adapter digest), the
         # items (prompt text and reference: the template version), and the BF protocol
         from fw01 import ladder as LD
-        self.lock_info = {"grader": grader_version(),      # audit-02 #16: the scorer is part of the identity
+        # audit-02 #16: the scorer is part of the identity; spec 'grader' = another scorer's identity string (the
+        # LiveCodeBench grader of rse.lcb.score), default the math grader
+        self.lock_info = {"grader": spec.get("grader") or grader_version(),
                           "model": self.model, "tok_model": self.tok_model, "cap": self.cap, "seed": self.seed,
                           "seed_stride": SEED_STRIDE, "decoding": self.dec, "orig_caps": self.orig_caps,
                           "dataset": spec.get("dataset"), "pool": spec.get("pool", "pool"),
@@ -768,6 +775,8 @@ async def run_jobs(jobs: list[Job], endpoints: list[Endpoint], timeout: float, m
         # generation: interleave jobs so one job's long tail does not idle the GPUs; least-loaded endpoint first
         tasks = [(job, i, b) for job in jobs for (i, b) in job.todo()]
         random.Random(0).shuffle(tasks)
+        if any(job.priority for job in jobs):        # stable: the seeded order breaks ties
+            tasks.sort(key=lambda t: -t[0].priority.get(t[1], 0.0))
         errs = []
 
         def allowed(job):
@@ -877,7 +886,7 @@ def mock_jobs(jobs: list[Job]) -> list:
                     if (fin and n_tok <= c) or te is None or te > c:
                         continue
                     s["orig"][str(c)] = int(u_orig < 0.5 * (p_item + skill))
-                if not fin and te is not None and te <= job.cap:
+                if not fin and te is not None and te <= job.cap and str(job.cap) in s["orig"]:
                     s["orig_server"] = s["orig"][str(job.cap)]
                 if not job.dec.get("thinking", True):
                     s["think_end"], s["think_tag"], s["think_open_tag"] = 0, False, False

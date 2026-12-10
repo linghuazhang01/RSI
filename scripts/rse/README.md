@@ -167,3 +167,139 @@ Notes
   rebuilds it (the experience the main arms read must stay fixed).
 - The sealed test ids are never read: the access-isolation probe uses synthetic forbidden ids and checks that the
   manifest's sealed hashes are all in the guard.
+
+# iter-2 stage 1 (rse/i2/, research-plan/iter-2/plan.md §3)
+
+Positive controls on the hard set: three scripted candidates (T1 self-distillation LoRA on M_0's own correct S answers,
+C1 within-item contrastive direction, F1 = iter-1's H_t03) and their matched randoms, screened on H_dev at 64k, one
+finalist confirmed on a fresh H_conf at 120k (122,880 tokens), gate G1 (pass / reject / unresolved). Decoding, seed
+blocks of n = 2, guard v3 rule and the edit caps are iter-1's. Every adapter is loaded on every replica and the ITEMS
+are spread over the 7 replicas (shard = round robin in the order of sha256('i2shard|' + id)), so each candidate and
+its contemporaneous zero adapters are compared within replica. The zero adapters of a stage are one served LoRA
+(--max-loras 9, the guard's value).
+
+Seeds (rse/i2/config.py, checked before any server starts): a hard set's selection samples used seed block 0 (H_dev:
+iter-0 zero_r0..r6; H_conf: `zsel`), so every comparison stage starts at block 1 and no comparison sample re-draws a
+selection sample (the gate also refuses any (item, sample seed) overlap, recorded in `hconf/frozen.json`); the zero
+adapters of a stage use disjoint blocks (screen z0..z3: blocks 1-2, 3-4, 5-6, 7-8; confirm c0 / c1: 1-4, 5-8); a
+candidate and its matched random use z0's / c0's blocks (common random numbers: paired within item). No BF
+continuation and no original-scorer grades of cut answers are generated (no iter-2 readout uses them); the 16k / 32k /
+64k readouts are strict prefixes (finish 'stop' and n_tok <= cap).
+
+| script | what | GPU-h (estimate) |
+|---|---|---|
+| `i2_00_prepare.sh` | Hc_pool item file (once, CPU), run lock, guard v3 calibration + stability | ~1 |
+| `i2_01_screen.sh` | build T1 / C1 / F1 + R-T1 / R-C1 / R-F1 (T1 on GPU 0 while C1 shards over the other GPUs; the build is charged all GPUs), H_dev 69 items (`rse/i2/data/h_dev_v1.json`) x (6 adapters x 4 + 4 zero x 4) at 64k = 2,760 trajectories, loose rule -> `finalist.json` or terminal 'no finalist' | ~3 (up to ~7 charged) + ~19 |
+| `i2_02_hconf.sh` | needs the verified `finalist.json`; Hc_pool 1,200 x base x 2 at 64k = 2,400 trajectories; hard = >= 1 W; exclusions by rule (+ `RSE_I2_HCONF_REVIEW`), frozen. Clean no-op (exit 0, no server) after 'no finalist' | ~11 (0 after 'no finalist') |
+| `i2_03_confirm.sh` | (no-op after 'no finalist') H_conf (~113 items) x (ref 16 + finalist 8 + random 8) at 120k ~ 3,600 trajectories (24 / 12 / 12 if the step-0 recommendation is approved: ~5,400, ~49 GPU-h) | ~33 |
+| `i2_04_gate.sh` | G1, the 64k-only flag, `analysis/gate.json`, `analysis/report.md` (Chinese) | 0 |
+
+Server sequence (7 x B300; RSE_I2_ITER1_RUN = the iter-1 run dir that holds `runs/rse_hist/gen_00/loras/g00_t3_s00.safetensors`
+and the S baseline `runs/rse_hist/baseline/gate/simple_math_pool/simple_math_pool.jsonl`):
+
+    export RSE_MODEL=qwen3.5-9b RSE_I2_ITER1_RUN=$PWD/experiment_records/rse_iter1/qwen35-9b
+    RSE_DRY_RUN=1 bash scripts/rse/i2_00_prepare.sh        # CPU checks only, stops before the guard
+    bash scripts/rse/i2_00_prepare.sh
+    bash scripts/rse/i2_01_screen.sh                       # stops after select; read screen/screening.json
+    bash scripts/rse/i2_02_hconf.sh                        # after select (finalist frozen first); no-op after 'no finalist'
+    bash scripts/rse/i2_03_confirm.sh                      # no-op after 'no finalist'
+    bash scripts/rse/i2_04_gate.sh
+
+Every script is resumable (rerun after an interruption: complete stages are verified and skipped, an incomplete one
+continues its job dirs on the frozen shard layout) and refuses to start while another holds `$RSE_I2_OUT/.i2_lock`.
+Completion records: `done/<step>.json`; per stage `score_complete.json` (hashes of stage spec, shards, deployed
+adapters, every records file), throughput ledger `throughput.jsonl` and `gpu_hours.tsv` (every step, the build included, is charged all GPUs of the run).
+Every stage re-checks the run lock (model, backend, grader, tokenizer fingerprint, H_dev and exclusions hashes, iter-2
+config). Frozen records refuse a later change: `finalist.json` (sealed; screening.json hash, adapter file hash +
+digest re-checked at every later stage; `select` never rewrites screening.json once it exists), `hconf/frozen.json`
+(sealed; relative selection stage dir, selection seeds, the finalist record it was frozen under; cannot be (re)frozen
+once the confirmation stage exists), confirmation `counts.json`; the gate checks that the confirmation stage scored
+the frozen finalist's and matched random's digests.
+
+Laptop test (no GPU): `bash scripts/rse/i2_mock_e2e.sh all` (pass, reject, unresolved, no-finalist and the refusals:
+selection/comparison overlap, H_conf before a finalist record, finalist digest changed, Hc_pool meeting a used role,
+concurrent script (its preflight logs untouched), resume, dry run). Unit tests: `rse/tests/test_i2_pipeline.py` (real-mode
+paths with a stub tokenizer, seed plan, records) and `rse/tests/test_i2_stage1.py`.
+
+Step 0 (offline, CPU; results in research-plan/iter-2/step0/): `python -I rse/i2/cli.py step0-calibrate | step0-audit
+| step0-probe` (see rse/i2/cli.py).
+
+# iter-2 v3: LiveCodeBench (rse/lcb/, research-plan/iter-2/plan-v3-livecodebench.md, revision v3.1)
+
+Data: LiveCodeBench release_v6 = `test.jsonl` + `test2..test6.jsonl` of `livecodebench/code_generation_lite` at
+revision 0fe84c39 (1,055 problems, 2023-05-07 .. 2025-04-06; 880 in v5 + 175 in v6). `bash data/scripts/fetch_lcb.sh`
+downloads them (~4.49 GB, resumable) into `data/raw/livecodebench/` and checks every SHA-256 against
+`data/scripts/lcb_v6_sources.json`; `python3 -I data/scripts/normalize_lcb.py` writes `data/processed/lcb_v6.jsonl`
+(ids `lcb/<question_id>`, public tests only), `lcb_v6_tests_index.json` (id -> file, byte offset, length, SHA-256 of
+the raw line: the grader's only way to the hidden tests) and `lcb_v6_report.json`. The raw files are untrusted: only
+json-parsed; every private-test payload was checked by opcode listing to be a pickled plain string (no global /
+call), and the grader decodes it inside its sandbox with an unpickler that refuses every global. Paper B's
+131-problem `livecodebench.jsonl` is untouched. The 17 problems of LiveCodeBench's ERRATA.md (multiple valid outputs,
+interactive, erroneous tests) are flagged (`metadata.errata`) and in no role.
+
+Split (`rse/data/sets_lcb.json`, `rse/data/sealed/lcb_sealed_test_ids.json`; `rse/lcb/sets.py` has the rule text):
+L_T 456 (the newest whole contests, cut at 2024-07-27, the smallest such set with >= 455; manifest: per-id hashes
+only), L_S 300 and L_E 282 (whole contests, stratified platform x difficulty x time tercile, seed 42; balance table:
+`python -I rse/lcb/cli.py split --md`). One `rebalance` L_S <-> L_E is allowed after the health check, only when the
+current health gate fails on the hard count (< 80 hard L_E items), and before any construction material or later record
+(`<run>/build/`, `s_extra/`, `hard/frozen.json`, `eval/`, `eval_rest/`); `python -I rse/lcb/cli.py rebalance --run-dir R
+--k K --direction S_to_E --reason TEXT` (the exact command is printed in `analysis/health.md`) takes the run-dir lock,
+records the new L_S / L_E hashes in the run lock (`lcb_rebalance`; every later step compares them, so another run dir
+cannot silently inherit the moved split), writes the split manifest, re-exports the item files and voids
+`done/health_{report,gate}.json`; then rerun `lcb_01_health.sh` (the complete health stage is skipped; report and gate are
+recomputed on the new L_E). An interrupted rebalance is finished by rerunning the same command; `lcb_00_prepare.sh`
+(`export-items --sync`) also re-exports item files that are stale only because of the recorded rebalance. L_T items
+exist only after the final gate writes a sealed unseal record and `RSE_LCB_UNSEAL_TEST=1` is set
+(`rse.lcb.items.check_unseal`; `sets.load_test` re-verifies the record file). No scoring stage or report parses an L_T
+line of the normalised file (`sets.problems_meta`).
+
+Health gate (plan table, step B): `health-report` writes `<run>/health/gate.json` (`pass`, `effective_pass`, `W_share`,
+`T_share`, `n_hard`, `thresholds`, `failed`, `reasons`, `suggested_rebalance`, the health stage and split hashes);
+`lcb_01_health.sh` EXITS 5 when it fails (W < 15%, T > 5%, < 80 hard L_E items). Every candidate-stage step refuses
+while the current gate fails (`rse.lcb.health.lock`). The only way on without fixing it is the explicit, recorded user
+decision `python -I rse/lcb/cli.py health-gate-override --run-dir R --accept W,T,hard --reason TEXT`
+(`health/gate_override.json` + the run lock; valid only for that health stage and split).
+
+Items (`$RSE_LCB_ITEMS_DIR`, default `experiment_records/rse_lcb_items`): the official LCB chat prompt (system
+"You are an expert Python programmer..." + the generic question template, stdin or starter-code form), thinking on,
+public tests in metadata, `reference` = the id. Grader (`rse/lcb/grade.py`): answer region = text after `</think>`,
+program = the official `extract_code` (last two fence lines), official `run_test` on public + private tests, 6 s per
+test, official global timeout; pass = every test > 0; truncated samples are T and never executed; an infrastructure
+fault is a fault (`grading_faults.jsonl`, blocks the completion record), never W. Sandbox: Docker image
+`rsi-eval-sandbox:0.1` (default, `--network none --read-only --cpus 1 --memory 8g` per worker) or the explicit
+`RSE_LCB_SANDBOX=local` (`unshare -rn` / sandbox-exec + RLIMIT_AS; the official evaluator's own isolation level).
+
+Efficiency: persistent grading workers (`RSE_LCB_GRADE_PROCS`, default min(48, cpu/2)); a problem's hidden tests are
+decoded once per worker (problem -> worker by hash); identical (problem, program) pairs are executed once (also across
+a resume, from `lcb_grades.jsonl`); grading starts when a response arrives and never holds a replica's request slot;
+no BF continuation and no grading or decoding of cut answers; one server launch per stage. Items -> replicas: static
+greedy longest-processing-time on the expected tokens per sample (health: a difficulty x platform prior; later stages:
+the health stage's measured mean n_tok per item), longest expected requests dispatched first within a replica; a shared
+cross-replica queue is NOT used (each job dir stays on its replica: within-replica comparison with the contemporaneous
+zero adapters and fw01.gen's per-dir resume). Concurrency: `RSE_LCB_CONCURRENCY` requests per replica (n = 2 sequences
+each; default 64 for the health stage, lowered at prepare when the card's KV pool is too small,
+`rse.lcb.config.serving_plan`: about 24 on an 80 GB card) is in the run lock. During generation vLLM's `/metrics` is
+sampled every `RSE_LCB_PROBE_S` (30) s into `<stage>/metrics_probe.jsonl`; health.md prints running / waiting
+sequences, KV usage, preemptions, tokens/s and an EVAL CONCURRENCY RECOMMENDATION, applied (result-neutral) only via
+`python -I rse/lcb/cli.py set-eval-concurrency --run-dir R --value N --reason TEXT` before `lcb_03_eval.sh`.
+
+| script | what | GPU-h |
+|---|---|---|
+| `lcb_00_prepare.sh` | raw hashes and normalisation check (once; `RSE_LCB_REVERIFY=1` repeats them), split re-derived, item export / verify / re-export after the recorded rebalance (`export-items --sync`), grader self-check (20 L_S problems, `analysis/grader_selfcheck.json`), run lock (grader identity + its image id, concurrency for the detected card, the split hashes); `RSE_DRY_RUN=1` = all checks, no lock | 0 |
+| `lcb_01_health.sh` | guard v3 calibration; health = zero adapter x L_S u L_E (582) x 4 samples (blocks 0-1) at 80k = 2,328 trajectories, token ids kept; `analysis/health.{json,md}` (C/W/T by role / platform / difficulty, 16k/32k/64k/80k prefixes, token percentiles, hard / mixed counts, measured trajectories per GPU-h, tokens/s and idle share per replica, grading CPU-s per sample, the serving probe and the eval-concurrency recommendation, the gate table, the rebalance suggestion), `health/gate.json` and `health_w_audit.jsonl` (30 W items for the manual defect audit); exit 5 when the health gate fails | ~0.5 + ~15-25 |
+
+The L_E health samples ARE the hard-set selection samples (seed blocks 0-1); every comparison stage starts at block 2
+(`rse.lcb.score.run` refuses lower blocks on L_E). Candidate stages: `scripts/rse/README_lcb_stage.md`.
+
+Server sequence (7 x B300):
+
+    bash data/scripts/fetch_lcb.sh                      # or copy data/raw/livecodebench; verifies all six hashes
+    python3 -I data/scripts/normalize_lcb.py --check    # must print OK against the committed split's source hashes
+    export RSE_MODEL=qwen3.5-9b                         # Docker + rsi-eval-sandbox:0.1 required (./setup_env.sh sandbox)
+    RSE_DRY_RUN=1 bash scripts/rse/lcb_00_prepare.sh
+    bash scripts/rse/lcb_00_prepare.sh
+    bash scripts/rse/lcb_01_health.sh                   # exit 5 = health gate failed; read analysis/health.md
+
+Laptop: `RSE_MOCK=1 RSE_GPUS=0,1,2 RSE_LCB_OUT=/tmp/x bash scripts/rse/lcb_00_prepare.sh && ... lcb_01_health.sh`;
+tests `rse/tests/test_lcb_data.py`, `rse/tests/test_lcb_health.py` (real grader on tiny and real problems, fw01.gen
+gen_block with the installed grader against a fake HTTP layer, real item files with a stub tokenizer).

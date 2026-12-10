@@ -447,17 +447,22 @@ def _trace_probe_real(gd: Path, store, train) -> dict:
 def check_trace(score_dirs: list[Path], min_rate: float = 0.8, probe_dir: Path | None = None, mock: bool = True,
                 model_path: str | None = None) -> dict:
     built = with_lin = 0
-    load_rows, passed = [], 0
+    load_rows, unbuilt_rows, passed = [], [], 0
     for d in score_dirs:
         for r in json.loads((Path(d) / "candidates.json").read_text())["rows"]:
             if r["kind"] != "editor":
                 continue
             tr = r.get("trace") or {}
-            if r.get("path") and (r.get("status_collect") or r.get("status")) in ("ok", "over_cap"):
+            is_built = bool(r.get("path") and (r.get("status_collect") or r.get("status")) in ("ok", "over_cap"))
+            if is_built:
                 built += 1
                 with_lin += int(bool(tr.get("lineage_source")))
             if tr.get("needs_trace"):
                 ok = bool((tr.get("check") or {}).get("pass"))
+                if not is_built:
+                    unbuilt_rows.append({"name": r["name"], "status": r.get("status_collect") or r.get("status"),
+                                         "flag": (tr.get("check") or {}).get("flag")})
+                    continue
                 load_rows.append({"name": r["name"], "flag": (tr.get("check") or {}).get("flag"), "pass": ok})
                 passed += int(ok)
     rate = passed / len(load_rows) if load_rows else None
@@ -469,6 +474,7 @@ def check_trace(score_dirs: list[Path], min_rate: float = 0.8, probe_dir: Path |
     ok = lin_ok and probe["pass"] and (rate is None or rate >= min_rate)
     return {"pass": bool(ok), "built_with_lineage": f"{with_lin}/{built}", "load_chain_probe": probe,
             "load_edit_candidates": len(load_rows), "three_way_pass_rate": rate, "rows": load_rows,
+            "unbuilt_load_edit_candidates": unbuilt_rows,
             "note": None if load_rows else "no smoke session candidate used load_edit: only the fixed probe exercised it"}
 
 

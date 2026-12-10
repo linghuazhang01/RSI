@@ -116,6 +116,21 @@ def construction_text(row: dict) -> str:
 display_trace = construction_text
 
 
+def trace_excerpt(text: str, limit: int = 60) -> list[str]:
+    """A bounded card preview that keeps a mixed program's final construction visible."""
+    lines = text.splitlines()
+    if len(lines) <= limit:
+        return lines
+    if "# --- final program" in lines:
+        start = lines.index("# --- final program")
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("# sandbox op log")), len(lines))
+        final = lines[start:end]
+        if len(final) <= limit - 3:
+            return (lines[:limit - len(final) - 2] + ["# ... exploration excerpt; full trace in the ledger"]
+                    + final + ["# ... full trace and op log in the ledger"])
+    return lines[:limit - 1] + [f"# ... {len(lines) - limit + 1} more lines (full trace in the ledger)"]
+
+
 def layer_set_text(layers) -> str:
     """The actual edited layer set (iter-1 §3.3 rule 3), e.g. '第 3、7、11–15 层'."""
     if not layers:
@@ -168,9 +183,7 @@ def render(c: dict) -> str:
         tw = c["trace"]["three_way"]
         L.append(f"- 构造轨迹（脚本还原；三方核对: {c['trace']['flag']}; 代码↔来源记录 {tw['slice_lineage']}, "
                  f"来源记录↔实际 edit {tw['lineage_artifact']}, 代码↔实际 edit {tw['slice_artifact']}）:")
-        txt = c["trace"]["text"].splitlines()
-        if len(txt) > 60:
-            txt = txt[:60] + [f"# ... {len(txt) - 60} more lines (full trace in the ledger)"]
+        txt = trace_excerpt(c["trace"]["text"])
         L.append("```python\n" + "\n".join(txt) + "\n```")
     if c.get("construction_note"):
         txt, cut = note_text(c["construction_note"])

@@ -39,6 +39,9 @@ def main():
     C.write_samples(g, run / "sandbox", recs)
     per = C.run_sandbox(g, run / "sandbox", a.parallel)
     key = (lambda r: r["id"].split("/", 1)[1]) if g == "livecodebench" else (lambda r: r["id"])
+    missing = [r["id"] for r in recs if not per.get(key(r))]
+    if missing:                      # a missing sandbox result is a fault, never a score of 0 (records left pending)
+        sys.exit(f"sandbox returned no result for {len(missing)} records (e.g. {missing[:3]}); nothing was written")
     for r in recs:
         res = per.get(key(r), [])
         r["sample_scores"] = [float(x["plus"]) for x in res]

@@ -775,13 +775,30 @@ def recover(calls: list[dict], program: str) -> dict:
     if cls not in ("load_only", "mixed") or not lname:
         return out
     out["needs_trace"] = True
+    tree = ast.parse(program)
+    loads = [str_const(load_name_node(c), {}) for c in sorted(api_calls(tree),
+             key=lambda c: (c.lineno, c.col_offset)) if c.func.attr == "load_edit"]
+    out["program_loads"] = list(dict.fromkeys(loads))
+    out["program"] = program
+    out["include_final"] = cls == "mixed" or len(loads) > 1
     stmts, pn = build_table(calls)
     out["notes"] += pn
     notes: list[str] = []
-    keep, info = _slice(stmts, lname, len(stmts), notes, calls)
+    keep, infos = set(), []
+    for name in out["program_loads"]:
+        ks, info = _slice(stmts, name, len(stmts), notes, calls)
+        keep |= ks
+        infos.append(info)
+    info = infos[0]
     out["notes"] += notes
     out.update({k: v for k, v in info.items() if k in ("n_saves", "dyn_saves", "gov_r", "gov_call", "earlier_saves_r")})
-    out["loads"], out["literals"] = info["loads"], info["literals"]
+    for key in ("loads", "literals"):
+        out[key] = []
+        for info in infos:
+            for item in info[key]:
+                if item not in out[key]:
+                    out[key].append(item)
+    out["saved_slices"] = infos
     ks = sorted(keep)
     out["slice"] = [{"i": i, "r": stmts[i]["r"], "call": stmts[i]["call"], "src": stmts[i]["src"],
                      "failed_call": stmts[i]["failed_call"], "restarted": stmts[i]["restarted"]} for i in ks]
@@ -793,6 +810,10 @@ def recover(calls: list[dict], program: str) -> dict:
            or ("statement that raised" in n and not n.startswith("benign"))]
     out["bad_notes"] = bad
     deg = unprovable(stmts, keep)
+    # The complete final program is retained, but dynamic API access still cannot be proved.
+    if out["include_final"]:
+        final_stmts = [{"node": tree, "du": DU(tree), "r": "final"}]
+        deg += unprovable(final_stmts, {0})
     if deg:
         out["degraded"] = deg
         out["notes"] += deg
@@ -819,6 +840,9 @@ def annotate(rec: dict) -> str:
                    else "not resolved from the logged output")
             lines.append(f"# literal handle {li['lit']!r} = {how}")
         lines.append(s["src"])
+    if rec.get("include_final"):
+        from rse.note import strip
+        lines.extend(["# --- final program", strip(rec["program"]).rstrip()])
     return "\n".join(lines)
 
 
@@ -869,6 +893,34 @@ def expand_lineage(rec) -> list | None:
     return exp(rec.get("lineage"), 0)
 
 
+def _lineage_handle(h):
+    """LoRA tools accept both handles and their returned {'lora': handle} wrappers."""
+    for _ in range(8):
+        if not isinstance(h, dict):
+            return h if isinstance(h, str) else None
+        h = h.get("lora", h.get("edit"))
+    return None
+
+
+def _lineage_loras(raw) -> list:
+    """Read old repr-encoded lists without executing code; reject truncated/malformed lists."""
+    if isinstance(raw, str):
+        for parse in (json.loads, ast.literal_eval):
+            try:
+                value = parse(raw)
+            except (ValueError, SyntaxError, TypeError):
+                continue
+            if isinstance(value, (list, tuple)):
+                raw = value
+                break
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("invalid or truncated lineage loras list")
+    handles = [_lineage_handle(h) for h in raw]
+    if any(h is None for h in handles):
+        raise ValueError("invalid lineage LoRA handle")
+    return handles
+
+
 def simulate(lineage: list, rank_cap: int = 64, _vmemo: dict | None = None) -> dict:
     """{module: rank upper bound} of the lineage's last handle, or {'_unknown': reason}. Union semantics: an op that
     adds a direction adds rank 1 (scale_singular: one per factor != 1); combine / interpolate / ties sum ranks
@@ -880,6 +932,7 @@ def simulate(lineage: list, rank_cap: int = 64, _vmemo: dict | None = None) -> d
     memo: dict = {}
 
     def val(h, depth=0):
+        h = _lineage_handle(h)
         if h in memo:
             return memo[h]
         n = by.get(h)
@@ -932,12 +985,16 @@ def simulate(lineage: list, rank_cap: int = 64, _vmemo: dict | None = None) -> d
                 elif lam == 1:
                     hs = hs[1:]
             else:
-                hs, ws = list(a.get("loras") or []), a.get("weights")
+                try:
+                    hs = _lineage_loras(a.get("loras"))
+                except ValueError as e:
+                    return {"_unknown": str(e)}
+                ws = a.get("weights")
             out = {}
-            for k, h in enumerate(hs):
+            for k, child in enumerate(hs):
                 if isinstance(ws, list) and k < len(ws) and ws[k] == 0:
                     continue
-                v = val(h, depth + 1)
+                v = val(child, depth + 1)
                 if "_unknown" in v:
                     out = v
                     break
@@ -1302,12 +1359,16 @@ class MockAPI:
             self.litmap[lit] = v
         return {"bound": isinstance(v, str)}
 
+    def rse_result(self, value):
+        self._result = self._lora(_lineage_handle(value))
+        return {"resolved": True}
+
 
 REPLAY_TOOLS = ("modules", "diagnostics", "train_ids", "train_example", "screen_results", "screen_output", "budget",
                 "stack", "tensors", "acts", "svd", "direction", "unit", "output_matrices", "new_lora", "from_direction",
                 "rank1", "scale_singular", "scale", "interpolate", "combine", "drop", "truncate_rank", "intruder_scale",
                 "relchange_prune", "orthogonalize", "ties", "project_out", "inspect", "save_edit", "load_edit",
-                "list_edits", "drop_edit", "compare", "train_loss", "rse_bind_literal")
+                "list_edits", "drop_edit", "compare", "train_loss", "rse_bind_literal", "rse_result")
 
 
 def replay_kernel(work: Path):
@@ -1381,13 +1442,18 @@ def replay(rec: dict, modules: list[dict], train_ids: list | None = None, timeou
             if not r.ok and "session restarted" in (r.error or ""):
                 errs.append("the sandbox kernel restarted during the replay")
                 break
+        if rec.get("include_final") and not errs:
+            r = k.run(rec["program"] + "\nresult = api.rse_result(main(api))\n", api,
+                      timeout_s=timeout, subdir="final")
+            if not r.ok:
+                errs.append(f"final program: {(r.error or '')[:200]}")
     except Exception as e:  # noqa: BLE001 - a sandbox failure makes the leg unverifiable, never a pass
         return {"saved": None, "errors": [f"sandbox failure: {type(e).__name__}: {str(e)[:200]}"], "n_errors": 1,
                 "unsupported": [], "sandbox": label, "unavailable": True}
     finally:
         k.close()
         shutil.rmtree(work, ignore_errors=True)
-    d = mock._saved.get(rec["name"])
+    d = getattr(mock, "_result", None) if rec.get("include_final") else mock._saved.get(rec["name"])
     return {"saved": d, "errors": errs[:12], "n_errors": len(errs), "unsupported": sorted(mock.unsupported),
             "sandbox": label}
 
@@ -1428,13 +1494,17 @@ def slice_calls(rec: dict) -> tuple[list[dict], bool]:
     """Build-op call sites of the slice in execution order: [{op, module (literal or None), coefs {k: literal}}],
     and whether the slice is straight-line (no build op inside a loop, comprehension or function body)."""
     out, straight = [], True
-    for st in rec.get("slice") or []:
+    statements = list(rec.get("slice") or [])
+    if rec.get("include_final"):
+        statements.append({"src": rec["program"], "final_program": True})
+    for st in statements:
         try:
             tree = ast.parse(st["src"])
         except SyntaxError:
             return [], False
         loops = _loop_calls(tree)
         funcs = {id(c) for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and not (st.get("final_program") and isinstance(f, ast.FunctionDef) and f.name == "main")
                  for c in ast.walk(f) if isinstance(c, ast.Call)}
         calls = sorted(api_calls(tree), key=lambda c: (c.lineno, c.col_offset))
         for c in calls:
@@ -1475,6 +1545,8 @@ def static_compare(rec: dict, lineage: list) -> tuple[bool | None, dict]:
     """slice <-> lineage without executing anything: build ops (exact sequence for a straight-line slice, else the
     same op set in the same first-occurrence order), every literal module name and literal coefficient of a slice
     call recorded by a lineage node of the same op, and the same load chain."""
+    if rec.get("lineage_from_saved") and rec.get("include_final"):
+        return None, {"unverifiable": "saved sidecar covers a loaded edit, not the complete final program"}
     sc, straight = slice_calls(rec)
     nodes = [n for n in flatten(lineage) if n.get("op") in BUILD_OPS]
     if all(_hnum(n.get("h"))[0] == 0 for n in nodes):
@@ -1496,7 +1568,12 @@ def static_compare(rec: dict, lineage: list) -> tuple[bool | None, dict]:
             if not any(_same((n.get("args") or {}).get(k), v) for n in same_op):
                 det["problems"].append(f"{c['op']}: literal {k}={v!r} not in the lineage")
     s_loads = sorted({x["name"] for x in rec.get("loads") or []})
-    l_loads = sorted({x for x in lineage_facts(lineage)["loads"] if x} - {rec.get("name")})
+    l_loads = {x for x in lineage_facts(lineage)["loads"] if x}
+    if "program_loads" in rec and not rec.get("lineage_from_saved"):
+        s_loads = sorted(set(s_loads) | set(rec["program_loads"]))
+        l_loads = sorted(l_loads)
+    else:
+        l_loads = sorted(l_loads - {rec.get("name")})
     det.update(slice_loads=s_loads, lineage_loads=l_loads)
     if s_loads != l_loads:
         det["problems"].append("load chain differs")
@@ -1545,10 +1622,7 @@ def three_way(rec: dict, lineage: list | None, artifact: dict | None, rep: dict 
     elif artifact and lf is None:
         det["lineage_artifact"] = {"unverifiable": "no sandbox lineage"}
     if rec.get("recovered") and artifact:
-        if rec.get("cls") == "mixed":
-            det["slice_artifact"] = {"unverifiable": "the final program builds on top of the loaded edit; the replay "
-                                                     "covers only the loaded part"}
-        elif rep is None:
+        if rep is None:
             det["slice_artifact"] = {"unverifiable": "replay skipped"}
         elif rep.get("unavailable") or rep.get("saved") is None or rep.get("n_errors") or \
                 set(rep.get("unsupported") or []) - {"screen_results values synthetic"}:
@@ -1591,6 +1665,7 @@ def candidate_trace(gen_dir: Path, thread: int, cid: str, program: str, artifact
         sp = gen_dir / "saved" / cid / f"{rec['name']}.lineage.json"
         if sp.exists():
             raw, lsrc = json.loads(sp.read_text()), f"saved/{cid}/{sp.name}"
+            rec["lineage_from_saved"] = True
     lineage = expand_lineage(raw)
     too_large = None
     if lineage:
@@ -1632,6 +1707,8 @@ def display(program_stripped: str, tr: dict | None) -> str:
         return out[0] + "\n"
     chk = tr.get("check") or {}
     flag = chk.get("flag")
+    if chk.get("pass") and "# --- final program\n" in (tr.get("slice_code") or ""):
+        out = []  # The verified slice already contains the complete final program.
     out.append(f"# ===== construction trace (script-recovered; check: {flag}) =====")
     if chk.get("pass") and chk.get("show") == "slice+lineage" and tr.get("slice_code"):
         out.append("# code that built the loaded edit, from the session's exploration calls:")
@@ -1658,6 +1735,8 @@ def trace_text(row: dict) -> str:
     parts = [prog]
     if tr.get("needs_trace"):
         if (tr.get("check") or {}).get("pass"):
+            if "# --- final program\n" in (tr.get("slice_code") or ""):
+                parts = []
             parts.append(tr.get("slice_code") or "")
         parts.append(tr.get("lineage_text") or "")
     return "\n".join(parts)

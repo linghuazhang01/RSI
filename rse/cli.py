@@ -58,7 +58,7 @@ def cmd_cards(a) -> int:
                          extra_args=C.profile().server_args(), seed=C.SEED, log_dir=out.parent / (out.name + "_servers"),
                          ready_timeout_s=3600)
         start_all([srv])
-        return NO.http_writer(srv.endpoint, "m0"), srv.stop
+        return NO.http_writer(srv.endpoint, "m0", request_log=staging / "notes_http.json"), srv.stop
     r = PB.publish(Path(a.score), out, writer_factory, a.mock, a.n_boot)
     print(json.dumps(r, ensure_ascii=False, default=str))
     return 0
@@ -151,16 +151,16 @@ def cmd_binding(a) -> int:
     from rse import runlock as RL
     import os
     lk = RL.verify(Path(a.run_dir), tokenizer_sha256=os.environ.get(C.TOKENIZER_SHA_ENV) or None)
-    out = [f"rse.binding.run_lock={lk['core_sha']}"]
+    out = [f"rse.binding.run_lock={json.dumps(lk['core_sha'])}"]
     if a.guard_calib:
         cal = DEG.load_calibration(Path(a.guard_calib))
         RL.verify(Path(a.run_dir), guard_calibration=cal["hash"])
-        out.append(f"rse.binding.guard_calibration={cal['hash']}")
+        out.append(f"rse.binding.guard_calibration={json.dumps(cal['hash'])}")
     if a.reference:
         man = json.loads((Path(a.reference) / "reference" / "reference_manifest.json").read_text())
-        out.append(f"rse.binding.reference={man['sha256']}")
+        out.append(f"rse.binding.reference={json.dumps(man['sha256'])}")
     if a.experience:
-        out.append(f"rse.binding.experience={PB.verify(Path(a.experience))}")
+        out.append(f"rse.binding.experience={json.dumps(PB.verify(Path(a.experience)))}")
     print("\n".join(out))
     return 0
 

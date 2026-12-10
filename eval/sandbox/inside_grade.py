@@ -36,30 +36,47 @@ def evalplus_grade(task, samples, out, parallel):
     json.dump({"task": task, "per_task": per}, open(out, "w"))
 
 
-def lcb_grade(samples, out, parallel, timeout):
+LCB_FILES = ("test.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl", "test5.jsonl", "test6.jsonl")
+
+
+def lcb_problems(want: set, data_dir: str = "/data/lcb") -> dict:
+    """{question_id: {"input_output": ...}} of the wanted problems from EVERY LiveCodeBench release file present
+    (test.jsonl .. test6.jsonl; not test6 only). A wanted problem without tests, or with 0 tests, is an error: a
+    missing result must never become a score of 0."""
     import base64
     import pickle
     import zlib
+    probs = {}
+    for fn in LCB_FILES:
+        path = os.path.join(data_dir, fn)
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            for line in f:
+                r = json.loads(line)
+                if r["question_id"] not in want:
+                    continue
+                pub = json.loads(r["public_test_cases"])
+                try:
+                    priv = json.loads(r["private_test_cases"])
+                except Exception:
+                    priv = json.loads(pickle.loads(zlib.decompress(base64.b64decode(r["private_test_cases"].encode()))))
+                meta = json.loads(r["metadata"]) if r["metadata"] else {}
+                tests = pub + priv
+                assert tests, f"problem {r['question_id']} has 0 tests"
+                probs[r["question_id"]] = {"input_output": json.dumps({
+                    "inputs": [t["input"] for t in tests], "outputs": [t["output"] for t in tests],
+                    "fn_name": meta.get("func_name")})}
+    missing = sorted(want - set(probs))
+    assert not missing, f"no tests for {len(missing)} ids in {data_dir}, e.g. {missing[:3]}"
+    return probs
+
+
+def lcb_grade(samples, out, parallel, timeout, data_dir="/data/lcb"):
     from lcb_runner.evaluation.compute_code_generation_metrics import codegen_metrics
 
     subs = [json.loads(l) for l in open(samples)]
-    want = {s["question_id"] for s in subs}
-    probs = {}
-    with open("/data/lcb/test6.jsonl") as f:
-        for line in f:
-            r = json.loads(line)
-            if r["question_id"] not in want:
-                continue
-            pub = json.loads(r["public_test_cases"])
-            try:
-                priv = json.loads(r["private_test_cases"])
-            except Exception:
-                priv = json.loads(pickle.loads(zlib.decompress(base64.b64decode(r["private_test_cases"].encode()))))
-            meta = json.loads(r["metadata"]) if r["metadata"] else {}
-            tests = pub + priv
-            probs[r["question_id"]] = {"input_output": json.dumps({
-                "inputs": [t["input"] for t in tests], "outputs": [t["output"] for t in tests],
-                "fn_name": meta.get("func_name")})}
+    probs = lcb_problems({s["question_id"] for s in subs}, data_dir)
     by_q = {}
     for s in subs:
         by_q.setdefault(s["question_id"], []).append(s)
