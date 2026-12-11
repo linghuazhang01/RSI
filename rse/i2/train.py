@@ -100,17 +100,20 @@ def final_norm(model, prefix: str):
 
 def chunked_ce(hidden, head, labels, chunk: int):
     """Sum of token CE over positions t predicting labels[t + 1] (labels -100 skipped) and the token count; each chunk
-    of positions is recomputed in backward (torch.utils.checkpoint)."""
+    of positions is recomputed in backward (torch.utils.checkpoint). Labels and the sum live on the head's device (a
+    model split across GPUs may put the final norm and lm_head on different cards); one device: unchanged."""
     import torch
     import torch.nn.functional as F
     from torch.utils.checkpoint import checkpoint
     h = hidden[0, :-1]
-    y = labels[1:].to(h.device)
-    tot = h.new_zeros((), dtype=torch.float32)
+    w = getattr(head, "weight", None)
+    hdev = w.device if isinstance(w, torch.Tensor) and w.device.type != "meta" else h.device
+    y = labels[1:].to(hdev)
+    tot = torch.zeros((), dtype=torch.float32, device=hdev)
     n = int((y != -100).sum())
 
     def piece(hh, yy):
-        return F.cross_entropy(head(hh).float(), yy, ignore_index=-100, reduction="sum")
+        return F.cross_entropy(head(hh.to(hdev)).float(), yy, ignore_index=-100, reduction="sum")
     for s in range(0, h.shape[0], chunk):
         yy = y[s:s + chunk]
         if int((yy != -100).sum()) == 0:
@@ -134,6 +137,54 @@ def _hidden(model, ids, norm_mod):
     finally:
         hd.remove()
     return cap["h"]
+
+
+def is_oom(ex) -> bool:
+    """True for a CUDA out-of-memory error (torch.OutOfMemoryError, or a RuntimeError some kernels raise with that
+    text); a BuildInfraError is never one."""
+    import torch
+    if isinstance(ex, BuildInfraError):
+        return False
+    oom = getattr(torch, "OutOfMemoryError", None) or torch.cuda.OutOfMemoryError
+    return isinstance(ex, oom) or (isinstance(ex, RuntimeError) and "out of memory" in str(ex).lower())
+
+
+def model_cuda_devices(model) -> list:
+    """Sorted CUDA device indices holding the model's parameters (one, or several for a split model)."""
+    return sorted({p.device.index for p in model.parameters() if p.device.type == "cuda"})
+
+
+def pin_split_devices(model) -> list:
+    """For a model split across several GPUs (accelerate device_map: model.hf_device_map), a forward pre-hook on each
+    mapped submodule makes its GPU the current CUDA device of the running thread, so kernels that launch on the
+    current device (triton, e.g. the linear-attention kernels) run where the submodule's tensors are. Numerically
+    neutral (it selects a device, never moves a tensor). Returns the hook handles (remove them when done); none for a
+    model on one device."""
+    import torch
+    dm = getattr(model, "hf_device_map", None) or {}
+
+    def idx(v):
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+        if isinstance(v, torch.device):
+            return (v.index or 0) if v.type == "cuda" else None
+        if isinstance(v, str) and v.startswith("cuda"):
+            return torch.device(v).index or 0
+        return None
+    devs = {idx(v) for v in dm.values()} - {None}
+    if len(devs) < 2 or not torch.cuda.is_available():
+        return []
+    handles = []
+    for name, v in dm.items():
+        k = idx(v)
+        if k is None:
+            continue
+        try:
+            mod = model.get_submodule(name) if name else model
+        except AttributeError:
+            continue
+        handles.append(mod.register_forward_pre_hook(lambda _m, _a, k=k: torch.cuda.set_device(k)))
+    return handles
 
 
 class Hooks:
@@ -175,8 +226,13 @@ class Hooks:
         return out
 
 
-def train_lora(model, store, examples: list, cfg: dict, modules: list, log=None) -> tuple:
-    """T1 training (module doc). examples: [{ids, labels}] (lists). Returns (LoRA, info)."""
+def train_lora(model, store, examples: list, cfg: dict, modules: list, log=None, preflight: bool = False) -> tuple:
+    """T1 training (module doc). examples: [{ids, labels}] (lists). Returns (LoRA, info). preflight: before the
+    first step, one forward + backward pass on the LONGEST example (gradients discarded, no optimizer step, the
+    seed set again afterwards, so the trained LoRA is bit-identical with and without it; rse/tests/
+    test_lcb_build_h800.py): an out-of-memory failure shows in minutes with the sequence length, not somewhere in
+    the run; the peak memory per GPU is returned in info["preflight"]. A model split across GPUs gets
+    pin_split_devices for the whole run."""
     import torch
     torch.manual_seed(int(cfg["seed"]))
     for p in model.parameters():
@@ -200,7 +256,15 @@ def train_lora(model, store, examples: list, cfg: dict, modules: list, log=None)
     losses, t0 = [], time.time()
     dev = next(model.parameters()).device
     model.train()
+    pre = None
+    pins = pin_split_devices(model)
     try:
+        if preflight and examples:
+            cur = torch.cuda.current_device() if pins else None
+            pre = _preflight(model, examples, norm_mod, head, int(cfg["loss_chunk_tokens"]), dev, hk, log)
+            if cur is not None:                 # the pins left the last GPU current; step 0 starts as without them
+                torch.cuda.set_device(cur)
+            torch.manual_seed(int(cfg["seed"]))
         for st in range(steps):
             lr = float(cfg["lr"]) * min(1.0, (st + 1) / max(1, int(cfg["warmup_steps"])))
             for g in opt.param_groups:
@@ -227,6 +291,8 @@ def train_lora(model, store, examples: list, cfg: dict, modules: list, log=None)
     finally:
         model.eval()
         hk.remove()
+        for h in pins:
+            h.remove()
         if hasattr(model, "gradient_checkpointing_disable"):
             try:
                 model.gradient_checkpointing_disable()
@@ -236,7 +302,62 @@ def train_lora(model, store, examples: list, cfg: dict, modules: list, log=None)
             if getattr(sub, "_require_grads_hooks", None) and hasattr(sub, "disable_input_require_grads"):
                 sub.disable_input_require_grads()
     return hk.to_lora(), {"steps": steps, "losses": losses, "seconds": round(time.time() - t0, 1),
-                          "examples": len(examples), "epochs": int(cfg["epochs"])}
+                          "examples": len(examples), "epochs": int(cfg["epochs"]), "preflight": pre}
+
+
+def _preflight(model, examples: list, norm_mod, head, chunk: int, dev, hk, log=None) -> dict:
+    """One forward + backward pass on the longest example; gradients are discarded (the hook tensors' .grad set back
+    to None; no optimizer step, so the optimizer state stays empty). Returns {tokens, seconds, peak_gib, total_gib}
+    over the model's own GPUs only (a concurrent C1 on other GPUs is neither reset nor reported). A CUDA
+    out-of-memory error becomes a BuildInfraError that names the length (logged at once: in the concurrent build the
+    error itself surfaces only after C1 has finished)."""
+    import gc
+
+    import torch
+    e = max(examples, key=lambda x: len(x["ids"]))
+    n = len(e["ids"])
+    cards = model_cuda_devices(model) if torch.cuda.is_available() else []
+    for c in cards:
+        torch.cuda.reset_peak_memory_stats(c)
+    t0 = time.time()
+    h = tot = None
+    err = None
+    try:
+        h = _hidden(model, torch.tensor([e["ids"]], device=dev), norm_mod)
+        tot, k = chunked_ce(h, head, torch.tensor(e["labels"], device=dev), chunk)
+        if not bool(torch.isfinite(tot)):
+            raise BuildInfraError(f"T1 preflight: non-finite loss on the longest training text ({n} tokens) before "
+                                  "any training step (with the model split across GPUs: try RSE_LCB_T1_GPUS=1)")
+        if k:
+            (tot / k).backward()
+    except Exception as ex:  # noqa: BLE001 - only an out-of-memory error is converted, the rest re-raised
+        if not is_oom(ex):
+            raise
+        err = f"{type(ex).__name__}: {str(ex)[:200]}"
+    finally:
+        h = tot = None
+        for t in hk.tensors():
+            t.grad = None
+    if err is not None:                     # outside the except block: the OOM traceback (and its tensors) is gone
+        gc.collect()
+        if cards:
+            torch.cuda.empty_cache()
+        msg = (f"T1 preflight: out of GPU memory on the longest training text ({n} tokens) before any training "
+               f"step, model on {len(cards) or 1} GPU(s): give T1 more GPUs (RSE_LCB_T1_GPUS=3 or 4; the model is "
+               f"then split evenly across them) and run the build again; a finished C1 is kept ({err})")
+        if log:
+            log(msg)
+        raise BuildInfraError(msg)
+    peak = {f"cuda:{c}": round(torch.cuda.max_memory_allocated(c) / 2 ** 30, 1) for c in cards}
+    total = {f"cuda:{c}": round(torch.cuda.get_device_properties(c).total_memory / 2 ** 30, 1) for c in cards}
+    out = {"tokens": n, "seconds": round(time.time() - t0, 1), "peak_gib": peak, "total_gib": total}
+    if log:
+        log(f"T1 preflight: longest text {n} tokens, peak GPU memory {peak} GiB of {total}, {out['seconds']} s")
+        tight = [d for d in peak if peak[d] > 0.92 * total[d]]
+        if tight:
+            log(f"T1 preflight WARNING: peak above 92% of the card on {tight}; fragmentation over the run may still "
+                "run out of memory (then RSE_LCB_T1_GPUS=3)")
+    return out
 
 
 def project_cap(lora, store, rel_cap: float) -> dict:
@@ -325,7 +446,8 @@ def region_nll_terms(model, store, encoded: list, chunk: int = 4096, lora=None) 
         for m in lora.modules():
             A, B = lora.factors[m]
             mod = model.get_submodule(store.full_name(m))
-            A_, B_ = A.to(dev), B.to(dev)
+            wd = mod.weight.device         # = dev on one GPU; the module's own GPU when the model is split
+            A_, B_ = A.to(wd), B.to(wd)
 
             def hook(_m, inp, out, A_=A_, B_=B_):
                 return out + ((inp[0].float() @ A_.T) @ B_.T).to(out.dtype)

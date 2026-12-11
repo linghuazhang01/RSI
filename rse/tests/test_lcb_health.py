@@ -483,6 +483,230 @@ def test_serving_plan_arithmetic(tmp_path, monkeypatch):
     assert L.gpu_total_gib() == 79.6 and L.gpu_total_gib([1]) == 179.1
 
 
+H800_SMI = 'echo "' + '"; echo "'.join(f"{g}, 81559" for g in range(8)) + '"'     # 8 x H800, nvidia-smi MiB
+
+
+def test_h800_serving_plan_and_prepare_concurrency(tmp_path, monkeypatch):
+    """8 x H800 (80 GB, mocked nvidia-smi): the server budget is capped at 0.95 x card, the KV pool holds one
+    max-length sequence many times over (the server can start), the default drops from 64 to 24 requests / replica
+    and that value fits; prepare's choice is refused when the card cannot be read and no explicit value is set."""
+    d = _fake_tool(tmp_path, "nvidia-smi", H800_SMI)
+    monkeypatch.setenv("PATH", f"{d}:/usr/bin:/bin")
+    tot = L.gpu_total_gib(list(range(8)))
+    assert tot == 79.6
+    p = L.serving_plan(tot, 64)
+    assert p["budget_gib"] == round(0.95 * 79.6, 1) and p["budget_capped"] and not p["fits"]
+    from rse.i2 import config as K
+    assert p["kv_capacity_tokens"] > 8 * K.MAX_MODEL_LEN                # one 131k sequence fits with wide margin
+    c, plan = L.prepare_concurrency(None, tot, False)
+    assert c == L.default_concurrency_for(tot) == 24 and plan["fits"] and plan["running_seqs"] == 48
+    assert plan["running_seqs"] <= L.SERVING["max_num_seqs"]          # the client bounds vLLM's running set
+    assert L.prepare_concurrency(16, tot, False)[0] == 16 and L.prepare_concurrency(16, tot, False)[1]["fits"]
+    assert L.prepare_concurrency(None, None, True) == (L.DEFAULT_CONCURRENCY, None)
+    assert L.prepare_concurrency(12, None, True) == (12, None)
+    with pytest.raises(SystemExit, match="RSE_LCB_CONCURRENCY"):
+        L.prepare_concurrency(None, None, False)
+    assert L.prepare_concurrency(64, None, False)[0] == 64              # explicit value: accepted, plan unchecked
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")                       # no nvidia-smi: unreadable
+    assert L.gpu_total_gib(list(range(8))) is None
+
+
+def test_card_mismatch_refuses_another_card_model():
+    h800 = L.serving_plan(79.6, 24)
+    assert L.card_mismatch(h800, 79.6) is None and L.card_mismatch(h800, 79.2) is None
+    assert "79.6 GiB" in L.card_mismatch(h800, 271.6) and L.card_mismatch(L.serving_plan(271.6, 64), 79.6)
+    assert L.card_mismatch(None, 79.6) is None and L.card_mismatch(h800, None) is None
+    assert L.card_mismatch(L.serving_plan(None, 64), 79.6) is None
+
+
+def test_h800_server_flags():
+    """What one replica is launched with on an 80 GiB card: the 220 GiB budget becomes --gpu-memory-utilization 0.95,
+    --max-model-len 131072 holds CAP_80K + slack + prompt, --max-num-seqs 128, --max-loras 9 at rank 64."""
+    from rsicore.servers import apply_memory_budget
+    from rse import config as C
+    from rse.i2 import config as K
+    args = C.profile().server_args()
+    out, info = apply_memory_budget(args, [0], total_gib=79.6)
+    assert info["utilization"] == L.SERVING["util_cap"] == 0.95 and "--rsi-gpu-memory-gib" not in out
+    assert out[out.index("--max-num-seqs") + 1] == str(L.SERVING["max_num_seqs"])
+    mml = int(out[out.index("--max-model-len") + 1])
+    assert mml == K.MAX_MODEL_LEN and L.CAP_80K + K.BF_SLACK + 8192 <= mml
+    assert K.MAX_LORAS + 1 <= L.SERVING["lora_slots"]
+
+
+def test_recommend_never_raises_without_kv_reading():
+    r = LS_recommend({"running_steady": 30, "waiting_mean": 0, "kv_usage_p95": None, "preemptions": 0}, 24)
+    assert r["action"] == "keep" and r["value"] == 24
+    r = LS_recommend({"running_steady": 34, "waiting_mean": 0, "kv_usage_p95": 0.55, "preemptions": 0}, 24)
+    assert r["action"] == "raise" and 24 < r["value"] <= 40                  # bounded by the KV reading
+    r = LS_recommend({"running_steady": 48, "waiting_mean": 2, "kv_usage_p95": 0.97, "preemptions": 5}, 24)
+    assert r["action"] == "lower" and 4 <= r["value"] < 24
+
+
+def LS_recommend(p, c):
+    from rse.lcb import score as LS
+    return LS.recommend_concurrency(p, c, L.SERVING["max_num_seqs"])
+
+
+def test_recommend_never_raises_on_zero_kv_reading():
+    """A KV p95 of 0.0 with sequences running (a metrics quirk) is no reading: keep, never a raise bounded only by
+    --max-num-seqs; a negative value likewise."""
+    for kv in (0.0, 0, -0.1):
+        r = LS_recommend({"running_steady": 34, "waiting_mean": 0, "kv_usage_p95": kv, "preemptions": 0}, 24)
+        assert r["action"] == "keep" and r["value"] == 24, kv
+    r = LS_recommend({"running_steady": 34, "waiting_mean": 0, "kv_usage_p95": 0.0, "preemptions": 2}, 24)
+    assert r["action"] == "lower" and r["value"] < 24                       # preemptions still lower it
+
+
+def test_gpu_total_gib_missing_gpu_or_failing_smi_is_none(tmp_path, monkeypatch):
+    d = _fake_tool(tmp_path, "nvidia-smi", 'echo "' + '"; echo "'.join(f"{g}, 81559" for g in range(7)) + '"')
+    monkeypatch.setenv("PATH", f"{d}:/usr/bin:/bin")
+    assert L.gpu_total_gib(list(range(7))) == 79.6 and L.gpu_total_gib() == 79.6
+    assert L.gpu_total_gib(list(range(8))) is None                   # GPU 7 not listed: unknown, not "the others"
+    assert L.gpu_total_gib([9]) is None
+    with pytest.raises(SystemExit, match="RSE_LCB_CONCURRENCY"):     # prepare's choice then refuses
+        L.prepare_concurrency(None, L.gpu_total_gib(list(range(8))), False)
+    d2 = tmp_path / "bad"
+    d2.mkdir()
+    (d2 / "nvidia-smi").write_text("#!/bin/sh\necho '0, 81559'\nexit 9\n")    # output, but a failing exit code
+    (d2 / "nvidia-smi").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{d2}:/usr/bin:/bin")
+    assert L.gpu_total_gib([0]) is None and L.gpu_total_gib() is None
+    with pytest.raises(SystemExit, match="cannot read the GPU memory"):
+        L.prepare_concurrency(None, L.gpu_total_gib([0]), False)
+    from rse.lcb import build as LB
+    assert LB.t1_gpu_count(8, 0.0) == 2                              # the build: an unknown CUDA card counts as small
+
+
+def test_prepare_refuses_without_memory_reading(tmp_path, monkeypatch):
+    """rse.lcb.health.prepare on a real run (the split / item / model / tokenizer / location checks stubbed): no
+    nvidia-smi reading of the RSE_GPUS cards and no explicit $RSE_LCB_CONCURRENCY -> refused before the run lock is
+    written."""
+    import rsicore.config as RCFG
+    from fw01 import gen as G
+
+    import rse.cli as RC
+    from rse import note as N
+    from rse.lcb import health as H
+    from rse.lcb import items as IT
+    from rse.lcb import sets as SE
+    monkeypatch.setattr(SE, "verify", lambda rederive=True: {"ok": True})
+    monkeypatch.setattr(IT, "verify", lambda: {"ok": True})
+    monkeypatch.setattr(G, "model_fingerprint", lambda *a, **k: "fp")
+    monkeypatch.setattr(RCFG, "resolve_model", lambda p: str(tmp_path))
+    monkeypatch.setattr(N, "tokenizer_fingerprint", lambda ck: "tok")
+    monkeypatch.setenv(H.C.TOKENIZER_SHA_ENV, "tok")
+    monkeypatch.setattr(RC, "_location_problems", lambda *a, **k: ([], None))
+    monkeypatch.setattr(H, "lock_want", lambda mock, live=False: {"lcb_concurrency": None})
+    monkeypatch.delenv(L.CONCURRENCY_ENV, raising=False)
+    monkeypatch.setenv("RSE_GPUS", "0,1,2,3,4,5,6,7")
+    d = _fake_tool(tmp_path, "nvidia-smi", 'echo "0, 81559"')              # only GPU 0 listed
+    monkeypatch.setenv("PATH", f"{d}:/usr/bin:/bin")
+    run = tmp_path / "run"
+    with pytest.raises(SystemExit, match="cannot read the GPU memory"):
+        H.prepare(run, False)
+    assert not (run / "run_lock.json").exists()
+
+
+def test_guard_refuses_card_mismatch_before_any_server(tmp_path, monkeypatch):
+    """guard on a real run: a run lock prepared for B300 cards (271.6 GiB) launched on 80 GB cards stops before the
+    calibration starts a server (score.run checks the same; guard runs first in lcb_01_health.sh)."""
+    from rse import degen as DEG
+    from rse.lcb import health as H
+    plan = L.serving_plan(271.6, 64)
+    monkeypatch.setattr(H, "lock", lambda *a, **k: {"lcb_serving_plan": plan})
+    started = []
+    monkeypatch.setattr(DEG, "run_calibration", lambda *a, **k: started.append(a) or {"stability_pass": True})
+    monkeypatch.setattr(L, "gpu_total_gib", lambda gpus=None: 79.6)
+    with pytest.raises(SystemExit, match=r"rse.lcb guard: .*271.6 GiB.*79.6 GiB"):
+        H.guard(tmp_path, list(range(8)), False)
+    assert started == []
+    monkeypatch.setattr(L, "gpu_total_gib", lambda gpus=None: 271.6)      # the same card model: goes on
+    assert H.guard(tmp_path, list(range(8)), False)["stability_pass"] and len(started) == 1
+    monkeypatch.setattr(L, "gpu_total_gib", lambda gpus=None: None)       # unreadable: nothing to compare
+    H.guard(tmp_path, list(range(8)), False)
+    monkeypatch.setattr(L, "gpu_total_gib", lambda gpus=None: 79.6)       # mock runs: never checked
+    H.guard(tmp_path, list(range(8)), True)
+    assert len(started) == 3
+
+
+# ---------------------------------------------------------------- lcb_gpu_preflight (scripts/rse/lcb_common.sh)
+def _preflight_sh(tmp_path, smi_rows, gpus, cvd=None, extra_env=None):
+    """Run lcb_gpu_preflight alone (its definition cut out of lcb_common.sh) against a fake nvidia-smi printing
+    `smi_rows` (index, name, memory.total, memory.used)."""
+    import subprocess
+    d = tmp_path / "smi"
+    d.mkdir(exist_ok=True)
+    body = "\n".join(f"echo '{r}'" for r in smi_rows)
+    (d / "nvidia-smi").write_text("#!/bin/sh\n" + body + "\n")
+    (d / "nvidia-smi").chmod(0o755)
+    src = REPO / "scripts" / "rse" / "lcb_common.sh"
+    script = (f'eval "$(sed -n \'/^lcb_gpu_preflight() {{/,/^}}/p\' {src})"\n'
+              'GPUS="$RSE_GPUS"; NGPU=$(echo "$GPUS" | tr \',\' \'\\n\' | grep -c .)\n'
+              'lcb_gpu_preflight "the test step"\necho PREFLIGHT_OK\n')
+    env = {"PATH": f"{d}:/usr/bin:/bin", "RSE_GPUS": gpus, "HOME": str(tmp_path)}
+    if cvd is not None:
+        env["CUDA_VISIBLE_DEVICES"] = cvd
+    env.update(extra_env or {})
+    return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+
+
+H800_ROWS = [f"{g}, NVIDIA H800, 81559, 3" for g in range(8)]
+
+
+def test_lcb_gpu_preflight_shell(tmp_path):
+    ok = _preflight_sh(tmp_path, H800_ROWS, "0,1,2,3,4,5,6,7")
+    assert ok.returncode == 0 and "PREFLIGHT_OK" in ok.stdout, ok.stderr
+    assert "8 x NVIDIA H800 (81559 MiB), idle" in ok.stdout
+    sp = _preflight_sh(tmp_path, H800_ROWS, "0, 1,2 ,3")                    # spaces in RSE_GPUS
+    assert sp.returncode == 0 and "4 x NVIDIA H800" in sp.stdout, sp.stderr
+    busy = H800_ROWS[:3] + ["3, NVIDIA H800, 81559, 40000"] + H800_ROWS[4:]
+    r = _preflight_sh(tmp_path, busy, "0,1,2,3,4,5,6,7")
+    assert r.returncode == 3 and "GPU 3 already has 40000 MiB" in r.stderr and "PREFLIGHT_OK" not in r.stdout
+    assert _preflight_sh(tmp_path, busy, "0,1,2").returncode == 0           # the busy card is not ours
+    r = _preflight_sh(tmp_path, H800_ROWS[:7], "0,1,2,3,4,5,6,7")
+    assert r.returncode == 3 and "GPU 7 of RSE_GPUS" in r.stderr
+    na = H800_ROWS[:5] + ["5, NVIDIA H800, 81559, [N/A]"] + H800_ROWS[6:]
+    r = _preflight_sh(tmp_path, na, "0,1,2,3,4,5,6,7")
+    assert r.returncode == 3 and "GPU 5: nvidia-smi gives no memory.used reading ('[N/A]')" in r.stderr
+    r = _preflight_sh(tmp_path, H800_ROWS, "2,3", cvd="2,3")               # a remap: refused
+    assert r.returncode == 3 and "CUDA_VISIBLE_DEVICES='2,3'" in r.stderr
+    r = _preflight_sh(tmp_path, H800_ROWS, "0,1,2,3,4,5,6,7", cvd="0,1,2,3")
+    assert r.returncode == 3 and "not the identity list" in r.stderr
+    r = _preflight_sh(tmp_path, H800_ROWS, "0,1,2,3", cvd="0,1,2,3")       # the identity list: allowed
+    assert r.returncode == 0 and "PREFLIGHT_OK" in r.stdout
+    r = _preflight_sh(tmp_path, busy, "0,1,2,3", extra_env={"RSE_LCB_GPU_USED_MAX_MIB": "50000"})
+    assert r.returncode == 0                                               # threshold raised
+    r = _preflight_sh(tmp_path, busy, "0,1,2,3", extra_env={"RSE_MOCK": "1"})
+    assert r.returncode == 0 and "GPUs before" not in r.stdout             # mock: no check
+
+
+def test_lcb_01_health_skips_gpu_preflight_when_complete():
+    """lcb_01_health.sh calls lcb_gpu_preflight only while guard or health still has GPU work (done/guard.json,
+    done/health.json and health/score_complete.json all present -> skipped)."""
+    s = (REPO / "scripts" / "rse" / "lcb_01_health.sh").read_text()
+    i = s.index('if [ -f "$OUT/done/guard.json" ] && [ -f "$OUT/done/health.json" ] && '
+                '[ -f "$OUT/health/score_complete.json" ]; then')
+    assert s.index('lcb_gpu_preflight "the guard calibration"') > i
+    assert s.count("lcb_gpu_preflight ") == 1
+
+
+def test_frozen_shards_refuse_another_gpu_count(tmp_path):
+    """8 replicas: deterministic expected-work layout; a resume with 7 GPUs (or another GPU order) is refused."""
+    from rse.lcb import score as LS
+    ids = [f"p{k:03d}" for k in range(40)]
+    cost = {i: 1000.0 + 37 * k for k, i in enumerate(ids)}
+    g8 = [{"index": g, "uuid": f"u{g}"} for g in range(8)]
+    a = LS.frozen_shards(tmp_path, ids, 8, g8, cost, "test")
+    assert a["shard"] == LS.shard_of(ids, 8, cost) == LS.shard_of(list(reversed(ids)), 8, cost)
+    assert set(a["shard"].values()) == set(range(8))
+    assert LS.frozen_shards(tmp_path, ids, 8, g8, cost, "test")["shard"] == a["shard"]
+    with pytest.raises(SystemExit, match="replica count"):
+        LS.frozen_shards(tmp_path, ids, 7, g8[:7], cost, "test")
+    with pytest.raises(SystemExit, match="ordered GPUs"):
+        LS.frozen_shards(tmp_path, ids, 8, list(reversed(g8)), cost, "test")
+
+
 VLLM_METRICS = """# HELP vllm:num_requests_running Number of requests in model execution batches.
 # TYPE vllm:num_requests_running gauge
 vllm:num_requests_running{{engine="0",model_name="m"}} {run}

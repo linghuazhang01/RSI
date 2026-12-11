@@ -6,10 +6,13 @@ one-sided 97.5% (Bonferroni). The data split, grading and the health stage are t
 (`rse/lcb/{config,sets,items,grade,score,health,cli}.py`, `lcb_00_prepare.sh`, `lcb_01_health.sh`); the offline
 calibration is `rse/lcb/calibrate.py` (another owner, called by `stage.py calibrate`).
 
-| script | what | GPU-h (estimate) |
+Hardware: 8 x H800 (80 GB, GPUs 0-7). GPU-hours below are H800 GPU-hours, a-priori and unmeasured (arithmetic in
+`RUNBOOK_lcb.md` section 1); once the health stage has run, the estimate line each script prints is the number to use.
+
+| script | what | H800 GPU-h (estimate) |
 |---|---|---|
-| `lcb_02_build.sh` | hard-check (L_E hard count >= 80, else stop: re-split S/E once before construction, or `RSE_LCB_ACCEPT_SHORT_HARD=1`); calibrate (non-blocking); optional `RSE_LCB_S_EXTRA=1` s-extra (L_S x 4 more samples, 80k); build T1 / C1 / R-T1 / R-C1 (+ F1 if `RSE_I2_ITER1_RUN`) | build ~7 (1 h wall x 7 GPUs); s-extra ~6-8 |
-| `lcb_03_eval.sh` | hard-freeze, eval on the frozen hard set at 80k (default 8 / 8 / 16: T1, R-T1, C1, R-C1 x 8 + zT, zC x 8 = 48 per item); optional `RSE_LCB_ALL_LE=1` eval-rest (descriptive, off by default) | ~230 items x 48 ~ 11,000 traj; printed before the server from the health stage's measured rate |
+| `lcb_02_build.sh` | hard-check (L_E hard count >= 80, else stop: re-split S/E once before construction, or `RSE_LCB_ACCEPT_SHORT_HARD=1`); calibrate (non-blocking); optional `RSE_LCB_S_EXTRA=1` s-extra (L_S x 4 more samples, 80k); build T1 / C1 / R-T1 / R-C1 (+ F1 if `RSE_I2_ITER1_RUN`); T1 split over GPUs 0-1 (`RSE_LCB_T1_GPUS`), C1 one model per card on GPUs 2-7 (fallback `RSE_LCB_C1_GPUS_PER_REPLICA=2`) | build ~16-20 (~2-2.5 h wall x 8 GPUs; the B300 guess was 1 h); s-extra ~0.5 x the health stage |
+| `lcb_03_eval.sh` | hard-freeze, eval on the frozen hard set at 80k (default 8 / 8 / 16: T1, R-T1, C1, R-C1 x 8 + zT, zC x 8 = 48 per item); optional `RSE_LCB_ALL_LE=1` eval-rest (descriptive, off by default) | ~230 items x 48 ~ 11,000 traj = ~4.7 x the health stage or more (~165-350+ before measurement); printed before the server from the health stage's measured rate |
 | `lcb_04_gate.sh` | G1 per candidate, run verdict, `analysis/gate.json`, `analysis/report.md` | 0 |
 
 Rules (checked in code): construction reads only L_S (health + s_extra samples); hard set = L_E items with >= 1 W
@@ -32,12 +35,16 @@ are not of the current split (after the one-time S/E rebalance: rerun `lcb_00_pr
 the 80-item minimum; the gate checks the counts against the run lock and needs `--n-boot >= 2000` in real runs.
 Build: every construction text is encoded once in the main thread before the T1 || C1 threads start; T1 loads its
 model before waiting and C1 computes only after T1's load, so no model load overlaps a forward pass;
-`RSE_LCB_BUILD_SERIAL=1` builds T1 then C1. T1 skips C samples without an answer region (counted in
+`RSE_LCB_BUILD_SERIAL=1` builds T1 then C1. On cards under 120 GiB (H800) T1's model is split evenly over 2 GPUs
+(`RSE_LCB_T1_GPUS` overrides) and C1 runs on the rest; both begin with a preflight pass on their longest text, so an
+out-of-memory failure stops the build within minutes with the fallback named (operator table: `RUNBOOK_lcb.md`
+section 2). T1 skips C samples without an answer region (counted in
 `material.t1_skipped`); a T1 module with ||dW|| = 0 after training is an infrastructure error.
 
 Server sequence (after `lcb_00_prepare.sh` and `lcb_01_health.sh`, which must keep token ids; the full operator sequence from a fresh clone is `scripts/rse/RUNBOOK_lcb.md`):
 
-    export RSE_MODEL=qwen3.5-9b            # optional: RSE_I2_ITER1_RUN=<iter-1 run dir> for the descriptive F1
+    export RSE_MODEL=qwen3.5-9b RSE_GPUS=0,1,2,3,4,5,6,7 RSE_LCB_GRADE_PROCS=24   # same values as at prepare
+    # optional: RSE_I2_ITER1_RUN=<iter-1 run dir> for the descriptive F1
     bash scripts/rse/lcb_02_build.sh       # exit 7 = < 20 mixed L_S items: rerun with RSE_LCB_S_EXTRA=1
     #   read <run>/calibration/calibration.md; set RSE_LCB_COUNTS if 8/8/16 is not enough
     RSE_DRY_RUN=1 bash scripts/rse/lcb_03_eval.sh   # prints the GPU-hour estimate, starts no server

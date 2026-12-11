@@ -872,3 +872,20 @@ def test_report_renders_not_built_candidate():
                      "candidates": {"C1": {"verdict": "construction_failed", "evaluated": False,
                                            "build_status": "failed", "not_built_reason": "too few mixed"}}})
     assert "构造失败" in md and "不是这个构造的负结果" in md and "partial reject" in md and "跳过的 C 样本" in md
+
+
+def test_estimate_concurrency_note(tmp_path):
+    """The GPU-hour estimate scales the health stage's rate; it flags a step that runs at another per-replica
+    concurrency (e.g. the eval stages after set-eval-concurrency on an 80 GB card) and says nothing otherwise."""
+    P = LS.Paths(tmp_path)
+    assert LS.concurrency_note(P, "eval") is None
+    P.health.mkdir(parents=True)
+    (P.health / "throughput.jsonl").write_text(
+        json.dumps({"type": "open"}) + "\n"
+        + json.dumps({"type": "close", "gpu_hours": 40.0, "gpus": 8, "concurrency_per_replica": 24}) + "\n")
+    lk = {"core": {"lcb_concurrency": 24}, "core_sha": "x"}
+    (tmp_path / "run_lock.json").write_text(json.dumps(lk))
+    assert LS.concurrency_note(P, "eval") is None and LS.concurrency_note(P, "s-extra") is None
+    (tmp_path / "run_lock.json").write_text(json.dumps(dict(lk, lcb_concurrency_eval=32)))
+    assert "over-estimate" in LS.concurrency_note(P, "eval") and "32" in LS.concurrency_note(P, "eval-rest")
+    assert LS.concurrency_note(P, "s-extra") is None                  # s-extra keeps the prepare value

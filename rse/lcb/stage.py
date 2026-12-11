@@ -870,14 +870,32 @@ def health_rate(P: Paths) -> dict | None:
     return {"gpu_hours": gh, "trajectories": traj} if gh > 0 and traj > 0 else None
 
 
+def concurrency_note(P: Paths, what: str) -> str | None:
+    """A caveat for the estimate when the step runs at another per-replica concurrency than the health stage whose
+    rate it scales (throughput per GPU-hour is not linear in it; the GPU count does not enter: GPU-h = wall x GPUs)."""
+    tp = P.health / "throughput.jsonl"
+    rl = P.run / "run_lock.json"
+    if not tp.exists() or not rl.exists():
+        return None
+    hc = next((x.get("concurrency_per_replica") for x in map(json.loads, tp.read_text().splitlines())
+               if x.get("type") == "close" and x.get("concurrency_per_replica")), None)
+    lk = json.loads(rl.read_text())
+    sc = (lk.get("lcb_concurrency_eval") if what in ("eval", "eval-rest") else None) \
+        or lk.get("core", {}).get("lcb_concurrency")
+    if hc is None or sc is None or int(hc) == int(sc):
+        return None
+    return (f"health ran at {hc} requests / replica, {what} runs at {sc}: the rate is scaled as measured "
+            f"({'likely an over-estimate' if int(sc) > int(hc) else 'likely an under-estimate'})")
+
+
 def estimate(run_dir: Path, what: str, deps: Deps, hl: Health | None = None) -> dict:
     """Expected GPU-hours of a GPU step: expected completion tokens (per item the mean n_tok of its health samples,
     which are capped at the same 80k, times the samples the step draws) / the health stage's measured tokens per
-    GPU-hour. build: not measured (about 1 h wall on all GPUs)."""
+    GPU-hour. build: not measured (about 2-2.5 h wall on all GPUs on 8 x H800)."""
     P = Paths(run_dir)
     if what == "build":
-        return {"what": what, "gpu_hours": None, "note": "T1 training || C1 forward passes: about 1 h wall x all GPUs "
-                "(about 7 GPU-h on 7 GPUs; no measurement before the first build)"}
+        return {"what": what, "gpu_hours": None, "note": "T1 training || C1 forward passes: about 2-2.5 h wall x all "
+                "GPUs (about 16-20 GPU-h on 8 x H800, an unmeasured estimate; no measurement before the first build)"}
     hl = hl or health(run_dir, deps)
     s_ids, e_ids = deps.sets_load("L_S")["ids"], deps.sets_load("L_E")["ids"]
     rec = hl.records(list(s_ids) + list(e_ids))
@@ -905,8 +923,12 @@ def estimate(run_dir: Path, what: str, deps: Deps, hl: Health | None = None) -> 
     else:
         gph = traj * FALLBACK_GPUH_PER_TRAJ
         src = f"no health measurement: {FALLBACK_GPUH_PER_TRAJ} GPU-h per trajectory"
-    return {"what": what, "items": len(items), "samples_per_item": per, "trajectories": traj,
-            "expected_tokens": round(toks), "gpu_hours": round(gph, 2), "source": src}
+    out = {"what": what, "items": len(items), "samples_per_item": per, "trajectories": traj,
+           "expected_tokens": round(toks), "gpu_hours": round(gph, 2), "source": src}
+    note = concurrency_note(P, what) if rate else None
+    if note:
+        out["concurrency_note"] = note
+    return out
 
 
 # ---------------------------------------------------------------- gate
@@ -1132,7 +1154,7 @@ def register(sub) -> None:
     for name in COMMANDS:
         p = sub.add_parser(name)
         p.add_argument("--run-dir", required=True)
-        p.add_argument("--gpus", default="0,1,2,3,4,5,6")
+        p.add_argument("--gpus", default=os.environ.get("RSE_GPUS", "0,1,2,3,4,5,6,7"))
         p.add_argument("--mock", action="store_true")
         p.add_argument("--n-boot", type=int, default=N_BOOT)
         p.add_argument("--reps", type=int, default=2000, help="calibrate: simulation replicates")

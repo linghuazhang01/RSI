@@ -269,7 +269,8 @@ fault is a fault (`grading_faults.jsonl`, blocks the completion record), never W
 `rsi-eval-sandbox:0.1` (default, `--network none --read-only --cpus 1 --memory 8g` per worker) or the explicit
 `RSE_LCB_SANDBOX=local` (`unshare -rn` / sandbox-exec + RLIMIT_AS; the official evaluator's own isolation level).
 
-Efficiency: persistent grading workers (`RSE_LCB_GRADE_PROCS`, default min(48, cpu/2)); a problem's hidden tests are
+Efficiency: persistent grading workers (`RSE_LCB_GRADE_PROCS`, default min(48, usable CPUs / 2); pin it, it is in the
+run lock); a problem's hidden tests are
 decoded once per worker (problem -> worker by hash); identical (problem, program) pairs are executed once (also across
 a resume, from `lcb_grades.jsonl`); grading starts when a response arrives and never holds a replica's request slot;
 no BF continuation and no grading or decoding of cut answers; one server launch per stage. Items -> replicas: static
@@ -278,7 +279,8 @@ the health stage's measured mean n_tok per item), longest expected requests disp
 cross-replica queue is NOT used (each job dir stays on its replica: within-replica comparison with the contemporaneous
 zero adapters and fw01.gen's per-dir resume). Concurrency: `RSE_LCB_CONCURRENCY` requests per replica (n = 2 sequences
 each; default 64 for the health stage, lowered at prepare when the card's KV pool is too small,
-`rse.lcb.config.serving_plan`: about 24 on an 80 GB card) is in the run lock. During generation vLLM's `/metrics` is
+`rse.lcb.config.serving_plan`: 24 on an 80 GB H800; prepare refuses to guess without a GPU memory reading) is in the
+run lock. During generation vLLM's `/metrics` is
 sampled every `RSE_LCB_PROBE_S` (30) s into `<stage>/metrics_probe.jsonl`; health.md prints running / waiting
 sequences, KV usage, preemptions, tokens/s and an EVAL CONCURRENCY RECOMMENDATION, applied (result-neutral) only via
 `python -I rse/lcb/cli.py set-eval-concurrency --run-dir R --value N --reason TEXT` before `lcb_03_eval.sh`.
@@ -286,16 +288,17 @@ sequences, KV usage, preemptions, tokens/s and an EVAL CONCURRENCY RECOMMENDATIO
 | script | what | GPU-h |
 |---|---|---|
 | `lcb_00_prepare.sh` | raw hashes and normalisation check (once; `RSE_LCB_REVERIFY=1` repeats them), split re-derived, item export / verify / re-export after the recorded rebalance (`export-items --sync`), grader self-check (20 L_S problems, `analysis/grader_selfcheck.json`), run lock (grader identity + its image id, concurrency for the detected card, the split hashes); `RSE_DRY_RUN=1` = all checks, no lock | 0 |
-| `lcb_01_health.sh` | guard v3 calibration; health = zero adapter x L_S u L_E (582) x 4 samples (blocks 0-1) at 80k = 2,328 trajectories, token ids kept; `analysis/health.{json,md}` (C/W/T by role / platform / difficulty, 16k/32k/64k/80k prefixes, token percentiles, hard / mixed counts, measured trajectories per GPU-h, tokens/s and idle share per replica, grading CPU-s per sample, the serving probe and the eval-concurrency recommendation, the gate table, the rebalance suggestion), `health/gate.json` and `health_w_audit.jsonl` (30 W items for the manual defect audit); exit 5 when the health gate fails | ~0.5 + ~15-25 |
+| `lcb_01_health.sh` | guard v3 calibration; health = zero adapter x L_S u L_E (582) x 4 samples (blocks 0-1) at 80k = 2,328 trajectories, token ids kept; `analysis/health.{json,md}` (C/W/T by role / platform / difficulty, 16k/32k/64k/80k prefixes, token percentiles, hard / mixed counts, measured trajectories per GPU-h, tokens/s and idle share per replica, grading CPU-s per sample, the serving probe and the eval-concurrency recommendation, the gate table, the rebalance suggestion), `health/gate.json` and `health_w_audit.jsonl` (30 W items for the manual defect audit); exit 5 when the health gate fails | 8 x H800, unmeasured: ~1 + ~35-75 (7 x B300 plan: ~0.5 + ~15-25) |
 
 The L_E health samples ARE the hard-set selection samples (seed blocks 0-1); every comparison stage starts at block 2
 (`rse.lcb.score.run` refuses lower blocks on L_E). Candidate stages: `scripts/rse/README_lcb_stage.md`.
 
-Server sequence (7 x B300):
+Server sequence (8 x H800, GPUs 0-7; the full operator guide is `scripts/rse/RUNBOOK_lcb.md`):
 
     bash data/scripts/fetch_lcb.sh                      # or copy data/raw/livecodebench; verifies all six hashes
     python3 -I data/scripts/normalize_lcb.py --check    # must print OK against the committed split's source hashes
-    export RSE_MODEL=qwen3.5-9b                         # Docker + rsi-eval-sandbox:0.1 required (./setup_env.sh sandbox)
+    export RSE_MODEL=qwen3.5-9b RSE_GPUS=0,1,2,3,4,5,6,7 RSE_LCB_GRADE_PROCS=24   # Docker + rsi-eval-sandbox:0.1 required
+    unset CUDA_VISIBLE_DEVICES RSE_LCB_CONCURRENCY      # prepare sizes the concurrency for the card (24) and locks it
     RSE_DRY_RUN=1 bash scripts/rse/lcb_00_prepare.sh
     bash scripts/rse/lcb_00_prepare.sh
     bash scripts/rse/lcb_01_health.sh                   # exit 5 = health gate failed; read analysis/health.md

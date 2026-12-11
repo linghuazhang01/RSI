@@ -6,8 +6,8 @@
                                                                               # --sync: lcb_00, recovers a rebalance)
     python -I rse/lcb/cli.py grader-selfcheck [--n 20] [--backend docker|local|fake] [--out F]
     python -I rse/lcb/cli.py prepare --run-dir R [--mock]                     # run lock (step A)
-    python -I rse/lcb/cli.py guard   --run-dir R --gpus 0,..,6 [--mock]       # guard v3 calibration      GPU
-    python -I rse/lcb/cli.py health  --run-dir R --gpus 0,..,6 [--mock]       # step B scoring            GPU
+    python -I rse/lcb/cli.py guard   --run-dir R --gpus 0,..,7 [--mock]       # guard v3 calibration      GPU
+    python -I rse/lcb/cli.py health  --run-dir R --gpus 0,..,7 [--mock]       # step B scoring            GPU
     python -I rse/lcb/cli.py health-report --run-dir R [--mock]               # + <R>/health/gate.json
     python -I rse/lcb/cli.py health-gate --run-dir R [--mock]                 # exit 5 unless the gate passes
     python -I rse/lcb/cli.py health-gate-override --run-dir R --accept W,T,hard --reason TEXT [--mock]
@@ -227,7 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--run-dir", required=True)
         p.add_argument("--mock", action="store_true")
         if gpu:
-            p.add_argument("--gpus", default=os.environ.get("RSE_GPUS", "0,1,2,3,4,5,6"))
+            p.add_argument("--gpus", default=os.environ.get("RSE_GPUS", "0,1,2,3,4,5,6,7"))
         if name == "prepare":
             p.add_argument("--model-path")
         p.set_defaults(func=fn)

@@ -327,8 +327,10 @@ def recommend_concurrency(p: dict, concurrency: int | None, max_num_seqs: int = 
     """Requests per replica for the evaluation stages from the health probe. Lower when vLLM preempted or the KV pool
     ran >= 95% full (scale by 0.8 / KV p95, at most x0.75 after any preemption). Raise when the steady running count
     stays below 85% of --max-num-seqs with an empty queue and KV p95 < 75%: the n = 2 siblings leave slots idle, so
-    target max_num_seqs / (running per request), but keep the projected KV p95 <= 85% (KV ~ running sequences).
-    Else keep. Result-neutral (batching only)."""
+    target max_num_seqs / (running per request), but keep the projected KV p95 <= 85% (KV ~ running sequences);
+    never raise without a KV-usage reading. Else keep. Result-neutral (batching only). max_num_seqs is the server
+    flag (fixed at 128 for every stage: it is part of the run lock's runtime key, so it cannot follow a per-stage
+    concurrency; the client's requests x n bound the running sequences below it on a small card)."""
     c = int(concurrency or 0)
     if not c or p.get("running_steady") is None:
         return {"value": c or None, "action": "keep", "why": "no running-sequence samples"}
@@ -340,11 +342,16 @@ def recommend_concurrency(p: dict, concurrency: int | None, max_num_seqs: int = 
             f = min(f, 0.75)
         v = max(4, int(c * f) // 4 * 4)
         return {"value": v, "action": "lower", "why": f"{p.get('preemptions')} preemptions, KV p95 {kvp}"}
-    if run < 0.85 * max_num_seqs and (p.get("waiting_mean") or 0) < 1 and (kvp is None or kvp < 0.75):
+    if kvp is None or kvp <= 0:
+        # no (usable) KV-usage reading -- a 0.0 p95 with sequences running is a metrics quirk, not an empty pool: a
+        # raise would be bounded by --max-num-seqs alone (up to ~2.5x the requests), which an 80 GB card's KV pool
+        # cannot hold; keep the measured-safe value
+        what = "no KV usage samples" if kvp is None else f"KV p95 {kvp} (not a usable reading)"
+        return {"value": c, "action": "keep", "why": f"steady {run:g} of {max_num_seqs} running, {what} "
+                "(no raise without a KV reading)"}
+    if run < 0.85 * max_num_seqs and (p.get("waiting_mean") or 0) < 1 and kvp < 0.75:
         per_req = max(run / c, 1.0)
-        target = math.ceil(max_num_seqs / per_req)
-        if kvp:
-            target = min(target, int(run * 0.85 / kvp / per_req))
+        target = min(math.ceil(max_num_seqs / per_req), int(run * 0.85 / kvp / per_req))
         v = max(c, min(target, block_n * max_num_seqs) // 8 * 8)
         if v > c:
             return {"value": v, "action": "raise", "why": f"steady {run:g} of {max_num_seqs} sequences running at {c} "
@@ -353,7 +360,7 @@ def recommend_concurrency(p: dict, concurrency: int | None, max_num_seqs: int = 
 
 
 def default_gpus() -> list:
-    return [int(x) for x in (os.environ.get("RSE_GPUS") or "0,1,2,3,4,5,6").split(",") if x.strip()]
+    return [int(x) for x in (os.environ.get("RSE_GPUS") or "0,1,2,3,4,5,6,7").split(",") if x.strip()]
 
 
 def find_run_dir(stage_dir: Path) -> Path:
@@ -416,7 +423,7 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
     complete). adapters: rse.i2.score.run's rows ({name, kind 'zero' | 'candidate', path, art_digest, edit, status,
     paired_with, mock_skill}); blocks_by_adapter {name: [blocks]} sets their seed blocks. selection: the seed scheme
     of the hard set's selection samples (rse.lcb.config.SELECTION) for comparison stages on L_E; the health stage
-    (label 'health') passes None. gpus default: $RSE_GPUS or 0..6."""
+    (label 'health') passes None. gpus default: $RSE_GPUS or 0..7."""
     from fw01 import gen as G
     from rse import degen as DEG
     from rse import grading as GR
@@ -438,6 +445,10 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
         raise SystemExit(f"rse.lcb.score: concurrency {concurrency} per replica, the run lock gives {want_c} for "
                          f"stage label {label!r} (lcb_concurrency / lcb_concurrency_eval)")
     concurrency = want_c
+    if not mock:                                     # before any server: the card prepare sized the concurrency for
+        bad = L.card_mismatch(lock.get("lcb_serving_plan"), L.gpu_total_gib(gpus))
+        if bad:
+            raise SystemExit(f"rse.lcb.score: {bad}")
     n_rep = len(gpus)
     adapters = with_blocks(adapters, blocks_by_adapter)
     names = [a["name"] for a in adapters]

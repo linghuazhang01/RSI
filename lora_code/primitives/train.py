@@ -49,9 +49,11 @@ _LOAD_LOCK = threading.Lock()     # one from_pretrained at a time in this proces
 class HFModel:
     def __init__(self, model_dir, store, *, device: str = "cuda:0", dtype: str = "bfloat16", max_len: int = 4096,
                  grad_checkpointing: bool = True, seed: int = 42, devices: list[str] | None = None,
-                 micro_batch: int | None = None, allow_byte_tokenizer: bool = False):
+                 micro_batch: int | None = None, allow_byte_tokenizer: bool = False, balanced: bool = False):
         """devices: several GPUs -> the model is split across them layer by layer (device_map); inputs go to
         `device` (= the first one). One GPU (default): the whole model on `device`.
+        balanced: with several GPUs, spread the layers evenly (device_map 'balanced') instead of filling the
+        first card first; for long sequences on 80 GB cards, where the activations, not the weights, are large.
         allow_byte_tokenizer: tiny test models without tokenizer files may fall back to _ByteTokenizer; otherwise a
         tokenizer that fails to load raises (audit-02 #3: no silent fallback on real runs)."""
         self.allow_byte_tokenizer = bool(allow_byte_tokenizer)
@@ -59,6 +61,7 @@ class HFModel:
         self.store = store
         self.device = device
         self.devices = [d for d in (devices or []) if d]
+        self.balanced = bool(balanced)
         # micro_batch: forward at most this many sequences at once (gradient accumulation in training);
         # 80 GB cards need 1 (fp32 logits over a ~248k vocabulary are ~4 GB per 4k-token sequence)
         self.micro_batch = int(micro_batch) if micro_batch else None
@@ -92,11 +95,16 @@ class HFModel:
             try:
                 if len(self.devices) > 1 and all(d.startswith("cuda:") for d in self.devices):
                     ids = [int(d.split(":")[1]) for d in self.devices]
-                    # first GPU also holds the inputs, logits (vocab ~248k) and activations: give it less weight
+                    # 'auto' fills the cards in order up to these caps; the first card gets the smaller cap (it holds
+                    # the inputs and the embedding). 'balanced' (rse.lcb T1 / C1 split): accelerate's balanced budget
+                    # (~weights / n per card + one layer of buffer) is far below both caps for a 9B model (~9 GB per
+                    # card on 2 x 80 GB), so the caps do not bind and the layers split evenly; the final norm, the
+                    # LM head and the chunked loss then sit on the LAST card, the embedding and the inputs on the
+                    # first; the per-layer stored activations split with the layers.
                     per = {i: torch.cuda.get_device_properties(i).total_memory for i in ids}
                     mm = {i: int(per[i] * (0.45 if k == 0 else 0.85)) for k, i in enumerate(ids)}
                     m = cls.from_pretrained(self.model_dir, dtype=getattr(torch, self.dtype_name),
-                                            device_map="auto", max_memory=mm)
+                                            device_map="balanced" if self.balanced else "auto", max_memory=mm)
                     dev = f"cuda:{ids[0]}"
                 else:
                     m = cls.from_pretrained(self.model_dir, dtype=getattr(torch, self.dtype_name))

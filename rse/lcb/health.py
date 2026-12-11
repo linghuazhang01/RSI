@@ -132,13 +132,13 @@ def prepare(run_dir: Path, mock: bool, model_path: str | None = None) -> dict:
         if bad:
             raise SystemExit("rse.lcb prepare: held-out material is readable by the sandbox:\n  - " + "\n  - ".join(bad))
     want = lock_want(mock, live=True)
-    plan = None
-    if L.concurrency_env() is None and not mock:     # no explicit value: the default for the detected card
-        total = L.gpu_total_gib(_env_gpus())
-        want["lcb_concurrency"] = L.default_concurrency_for(total)
-        plan = L.serving_plan(total, want["lcb_concurrency"])
-    elif not mock:
-        plan = L.serving_plan(L.gpu_total_gib(_env_gpus()), want["lcb_concurrency"])
+    # explicit $RSE_LCB_CONCURRENCY, else the default for the detected card (refused when unreadable on a real run)
+    want["lcb_concurrency"], plan = L.prepare_concurrency(L.concurrency_env(),
+                                                          None if mock else L.gpu_total_gib(_env_gpus()), mock)
+    if plan is not None and plan.get("checked"):
+        print(f"[lcb] serving plan: {plan['total_gib']} GiB cards, KV pool ~{plan['kv_capacity_tokens']} tokens, "
+              f"concurrency {want['lcb_concurrency']} requests / replica (a-priori safe {plan['safe_concurrency']})",
+              file=sys.stderr)
     core = dict(want, model_fingerprint=fp, tokenizer_sha256=tok_sha)
     lk = RL.create(Path(run_dir), core)
     if "lcb_split_prepare" not in lk:                # added once; a re-prepare after the rebalance keeps it
@@ -202,7 +202,11 @@ def lock(run_dir: Path, mock: bool, require_gate: bool | None = None, allow_pend
 
 def guard(run_dir: Path, gpus: list, mock: bool) -> dict:
     from rse import degen as DEG
-    lock(run_dir, mock, require_gate=False)
+    lk = lock(run_dir, mock, require_gate=False)
+    if not mock:                                     # before any server, as rse.lcb.score.run does
+        bad = L.card_mismatch(lk.get("lcb_serving_plan"), L.gpu_total_gib(gpus))
+        if bad:
+            raise SystemExit(f"rse.lcb guard: {bad}")
     P = Paths(run_dir)
     r = DEG.run_calibration(P.guard, None if mock else C.MODEL, gpus, mock, run_dir=Path(run_dir))
     if not r["stability_pass"]:

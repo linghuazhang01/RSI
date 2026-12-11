@@ -14,6 +14,7 @@ if [ -f "$_here/lcb_common.sh" ]; then
   source "$_here/lcb_common.sh"
 else
   _m="${RSE_MODEL:-qwen3.5-9b}"
+  export RSE_GPUS="${RSE_GPUS:-0,1,2,3,4,5,6,7}"   # as lcb_common.sh (8 x H800); i2_common.sh's own default is 7
   export RSE_I2_OUT="${RSE_LCB_OUT:-$(cd "$_here/../.." && pwd -P)/experiment_records/rse_lcb/${_m//./}}"
   source "$_here/i2_common.sh"
 fi

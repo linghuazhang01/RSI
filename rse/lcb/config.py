@@ -165,15 +165,53 @@ def serving_plan(total_gib: float | None, conc: int | None = None, block_n: int 
 
 
 def default_concurrency_for(total_gib: float | None) -> int:
-    """DEFAULT_CONCURRENCY, lowered to serving_plan's safe value (a multiple of 4, >= 4) on a card too small for it."""
+    """DEFAULT_CONCURRENCY, lowered to serving_plan's safe value (a multiple of 4, >= 4) on a card too small for it.
+    80 GiB H800 (nvidia-smi 81,559 MiB = 79.6 GiB): budget 0.95 x 79.6 = 75.6 GiB, KV pool ~44.8 GiB ~1.47M tokens at
+    32 KiB / token -> 24 requests (48 running sequences, p99 demand ~1.29M tokens <= 0.9 x pool)."""
     p = serving_plan(total_gib, DEFAULT_CONCURRENCY)
     if not p.get("checked") or p["fits"]:
         return DEFAULT_CONCURRENCY
     return max(4, p["safe_concurrency"] // 4 * 4)
 
 
+def prepare_concurrency(env_value: int | None, total_gib: float | None, mock: bool) -> tuple[int, dict | None]:
+    """(lcb_concurrency, serving plan) that prepare records in the run lock. Explicit $RSE_LCB_CONCURRENCY wins (the
+    plan is still recorded, checked when the card is readable); otherwise the default for the detected card. A real
+    run with neither a GPU memory reading nor an explicit value is refused: the B300 default (64) would oversubscribe
+    an 80 GB card's KV pool and preempt for the whole run, and the value cannot change after prepare."""
+    if mock:
+        return (env_value or DEFAULT_CONCURRENCY), None
+    if env_value is not None:
+        return int(env_value), serving_plan(total_gib, int(env_value))
+    if total_gib is None:
+        raise SystemExit("rse.lcb prepare: cannot read the GPU memory (nvidia-smi missing or failing), so the "
+                         "per-replica concurrency cannot be sized for the card. Run prepare on the GPU server, or set "
+                         f"{CONCURRENCY_ENV} explicitly ({default_concurrency_for(79.6)} for 80 GB cards such as H800, "
+                         f"{DEFAULT_CONCURRENCY} for B300); the value is fixed in the run lock from then on")
+    c = default_concurrency_for(total_gib)
+    return c, serving_plan(total_gib, c)
+
+
+CARD_TOLERANCE_GIB = 2.0                   # nvidia-smi totals of one card model differ by well under this
+
+
+def card_mismatch(plan: dict | None, total_gib: float | None) -> str | None:
+    """Why a scoring launch on cards of `total_gib` may not use the concurrency prepare sized for the card in `plan`
+    (the run lock's lcb_serving_plan), or None. Unknown either side: None (nothing to compare)."""
+    if not plan or not plan.get("checked") or plan.get("total_gib") is None or total_gib is None:
+        return None
+    if abs(float(plan["total_gib"]) - float(total_gib)) <= CARD_TOLERANCE_GIB:
+        return None
+    return (f"the run lock's serving plan was made for {plan['total_gib']} GiB cards (concurrency "
+            f"{plan.get('concurrency')} per replica), this launch sees {total_gib} GiB cards: a run stays on one card "
+            "model (the request concurrency and the server memory budget were sized for it); use a new run dir")
+
+
 def gpu_total_gib(gpus: list | None = None) -> float | None:
-    """Smallest total memory (GiB) of the visible GPUs (nvidia-smi; None when unavailable). Allocates nothing."""
+    """Smallest total memory (GiB) of the GPUs `gpus` (nvidia-smi indices; empty / None = every listed GPU). None when
+    nvidia-smi is missing or fails, or a requested GPU is not listed (callers: prepare then refuses without an
+    explicit concurrency, the build treats the card as small, the card check has nothing to compare). Allocates
+    nothing."""
     import shutil
     import subprocess
     if not shutil.which("nvidia-smi"):
@@ -183,6 +221,8 @@ def gpu_total_gib(gpus: list | None = None) -> float | None:
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
+    if r.returncode != 0:
+        return None
     vals = {}
     for line in r.stdout.splitlines():
         parts = [x.strip() for x in line.split(",")]
@@ -191,7 +231,9 @@ def gpu_total_gib(gpus: list | None = None) -> float | None:
                 vals[int(parts[0])] = float(parts[1]) / 1024.0
             except ValueError:
                 pass
-    want = [g for g in (gpus or []) if g in vals] or list(vals)
+    if gpus and any(g not in vals for g in gpus):
+        return None
+    want = list(gpus) if gpus else list(vals)
     return round(min(vals[g] for g in want), 1) if want else None
 
 

@@ -12,7 +12,7 @@ digest re-checked, T1 training (rse.i2.train.train_lora: rank 16, the rse.i2.con
 rel_cap 0.098), the C1 activation / NLL code and amplitude rule (rse.i2.build._c1_compute_encoded), the matched random
 (rse.collect.random_deployed: same modules, ranks and deployed per-module norms) with a digest-keyed seed
 sha256('lcb:random:<name>:<digest>'), the unmatched-random rule (both sides 'pair_unmatched' = two zero edits) and the
-concurrent T1 (first GPU) || C1 (other GPUs) schedule.
+concurrent T1 (first GPU(s)) || C1 (the other GPUs) schedule.
 
 What is new for code generation:
 
@@ -62,6 +62,11 @@ fallback switch; the schedule used is recorded in candidates.json. A T1 whose tr
 ||dW|| = 0 (a hook that never ran) is an infrastructure error, not a silent zero edit. Each candidate's
 build_record.json carries the construction config digest and the material hash; a kept record whose hashes differ
 from the current material is refused (no T1 and C1 from different material).
+
+80 GB cards (8 x H800, 2026-12-10; result-neutral: the same texts, order, seeds, steps and rules): T1's model is split
+evenly over the first 2 GPUs (t1_gpu_count, $RSE_LCB_T1_GPUS) and C1 shards over the other 6 (device_plan); both start
+with a preflight on their LONGEST text (rse.i2.train.train_lora preflight=True, c1_preflight) so an out-of-memory
+failure stops the build minutes in, with the fallback named ($RSE_LCB_T1_GPUS=3 / $RSE_LCB_C1_GPUS_PER_REPLICA=2).
 """
 from __future__ import annotations
 
@@ -83,6 +88,9 @@ CANDIDATES = ("T1", "C1")
 RANDOM_OF = {"T1": "R-T1", "C1": "R-C1"}
 MOCK_FAIL_ENV = "RSE_LCB_MOCK_BUILD_FAIL"           # mock only: 'T1,C1' -> recorded construction failures
 SERIAL_ENV = "RSE_LCB_BUILD_SERIAL"                 # '1': T1 then C1 (no concurrent build), the fallback switch
+T1_GPUS_ENV = "RSE_LCB_T1_GPUS"                     # GPUs the T1 training model is split across (see t1_gpu_count)
+SMALL_CARD_GIB = 120                                # below this card size T1 trains on 2 GPUs by default
+C1_SPLIT_ENV = "RSE_LCB_C1_GPUS_PER_REPLICA"        # fallback only: GPUs per C1 model replica (default 1)
 
 T1 = dict(K2.T1, pick_seed="lcb:T1:pick")
 C1 = dict(K2.C1, construction_seed="lcb:C1:split", n_construction=None, min_mixed=MIN_MIXED,
@@ -345,21 +353,95 @@ def zero_modules(lo) -> list:
     return [m for m in lo.modules() if not float(lo.fro_norm(m)) > 0]
 
 
+def t1_gpu_count(n_devs: int, total_gib: float | None) -> int:
+    """GPUs of the T1 training model. Result-neutral (the same model, split layer by layer; the same texts, order,
+    seed and steps). Estimate for Qwen3.5-9B (32 layers, hidden 4096 and MLP 12,288 assumed, bf16, gradient
+    checkpointing per decoder layer, rank-16 fp32 LoRA hooks on every linear leaf, chunked loss of 4,096 positions)
+    on the longest ~82k-token text: weights 18 GB + one stored layer input per layer (32 x 82k x 4096 x 2 B = 21.5 GB)
+    + one layer recomputed in backward (an independent audit, conservative: ~36-39 GiB -- the hooks keep one fp32
+    copy of the input per hooked linear leaf, plus the MLP and gated-delta-net saved tensors, which assume the
+    flash-linear-attention kernels; the torch fallback needs more) + loss chunk (~10 GB, not at the same time): it does
+    not fit one 80 GB card (H800 / H20 / A100), so the default is 2 GPUs on a card under SMALL_CARD_GIB and 1 on a
+    larger card. On 2 x 80 GB the audit puts the peak at ~60-70 GiB per card (~59-62 allocated, more reserved once the
+    allocator fragments over 2k-82k-token texts; lcb_02_build.sh sets expandable_segments): it may not fit, and
+    RSE_LCB_T1_GPUS=3 may realistically be needed. total_gib None = 1 (build_all passes 0.0 for a CUDA card of unknown
+    size, so a real build then splits T1 over 2). $RSE_LCB_T1_GPUS overrides (1..n_devs). The preflight pass of
+    train_lora measures the real peak before any training step."""
+    v = os.environ.get(T1_GPUS_ENV, "").strip()
+    if v:
+        if not v.isdigit() or not 1 <= int(v) <= max(1, n_devs):
+            raise SystemExit(f"rse.lcb.build: {T1_GPUS_ENV}={v!r} must be an integer in 1..{n_devs}")
+        return int(v)
+    want = 2 if (total_gib is not None and total_gib < SMALL_CARD_GIB) else 1
+    return max(1, min(want, n_devs))
+
+
+def device_plan(devs: list, nt: int) -> tuple:
+    """(T1 devices, C1 devices for the concurrent build): T1 = the first nt devices, C1 = the rest; C1's list is
+    EMPTY when nothing is left (nt >= len(devs)): then there is no concurrent build and C1 runs after T1 on every
+    device (build_all). 8 GPUs, nt 2 -> T1 [0, 1], C1 [2..7]; 2 GPUs, nt 2 -> T1 [0, 1], C1 [] (serial)."""
+    devs = list(devs)
+    if not devs:
+        raise SystemExit("rse.lcb.build: no build device")
+    nt = max(1, min(int(nt), len(devs)))
+    return devs[:nt], devs[nt:]
+
+
+def card_gib(devs) -> float | None:
+    """Smallest total memory (GiB) of the CUDA devices in `devs` ('cuda:N', torch numbering); torch first (it sees
+    CUDA_VISIBLE_DEVICES the same way the build does), nvidia-smi (rse.lcb.config.gpu_total_gib) as the fallback;
+    None when `devs` holds no CUDA device or nothing answers."""
+    idx = [int(str(d).split(":")[1]) for d in devs if str(d).startswith("cuda:")]
+    if not idx:
+        return None
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return round(min(torch.cuda.get_device_properties(i).total_memory for i in idx) / 2 ** 30, 1)
+    except Exception:  # noqa: BLE001 - fall back to nvidia-smi
+        pass
+    from rse.lcb import config as L
+    return L.gpu_total_gib(idx)
+
+
+def c1_gpus_per_replica(n_devs: int) -> int:
+    """GPUs per C1 model replica: 1 (default: C1 runs one whole model per card, no gradients; estimate at ~82k tokens:
+    weights 18 GB + one layer's activations with the fp32 answer-region hook input ~10-15 GB + loss chunk ~6 GB =
+    ~35-40 GB of 80). $RSE_LCB_C1_GPUS_PER_REPLICA=2 is the documented FALLBACK when the C1 preflight runs out of
+    memory: each replica is then split evenly over 2 GPUs (fewer replicas, the same texts and numbers)."""
+    v = os.environ.get(C1_SPLIT_ENV, "").strip()
+    if not v:
+        return 1
+    if not v.isdigit() or not 1 <= int(v) <= max(1, n_devs):
+        raise SystemExit(f"rse.lcb.build: {C1_SPLIT_ENV}={v!r} must be an integer in 1..{n_devs} (the C1 GPUs)")
+    return int(v)
+
+
+def c1_replica_groups(devices: list, per: int) -> list:
+    """C1's model replicas as device groups of `per` GPUs each (a remainder of fewer than `per` GPUs stays idle)."""
+    per = max(1, int(per))
+    groups = [list(devices[k:k + per]) for k in range(0, len(devices) - per + 1, per)]
+    if not groups:
+        raise SystemExit(f"rse.lcb.build: {len(devices)} C1 GPU(s) cannot hold one replica of {per} GPUs "
+                         f"({C1_SPLIT_ENV})")
+    return groups
+
+
 def build_t1(out: Path, mat: dict, mock: bool, encoder_fn=None, model_path: str | None = None, log=None,
              device: str = "cuda:0", ready: threading.Event | None = None, encoded: list | None = None,
-             t1_loaded: threading.Event | None = None) -> dict:
+             t1_loaded: threading.Event | None = None, devices: list | None = None) -> dict:
     """encoded: the T1 texts already encoded in the main thread (build_all pre_encode; then no tokenizer is touched
     here); otherwise encoder_fn(tokenizer) encodes them (serial callers, tests). Concurrent build: t1_loaded is set
     once T1's model is loaded (or T1 stopped), and C1 starts computing only after it; T1 trains only after `ready`
     (C1 loaded): every from_pretrained is finished before any forward / backward pass."""
     try:
-        return _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encoded, t1_loaded)
+        return _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encoded, t1_loaded, devices)
     finally:
         if t1_loaded is not None:
             t1_loaded.set()
 
 
-def _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encoded, t1_loaded) -> dict:
+def _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encoded, t1_loaded, devices=None) -> dict:
     d = Path(out) / "T1"
     d.mkdir(parents=True, exist_ok=True)
     data = t1_training_set(mat)
@@ -384,7 +466,10 @@ def _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encode
         from lora_code.primitives.weights import WeightStore
         from rse.i2 import train as TR
         store = WeightStore(Path(model_path))
-        hf = HFModel(model_path, store, device=device, max_len=1 << 20)
+        split = [dv for dv in (devices or []) if dv]
+        hf = HFModel(model_path, store, device=device, max_len=1 << 20, devices=split if len(split) > 1 else None,
+                     balanced=True)
+        rec["devices"] = split or [device]
         try:
             with B._on_device(device):
                 if encoded is None:
@@ -406,7 +491,7 @@ def _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encode
                     t1_loaded.set()
                 if ready is not None:
                     ready.wait()
-                lo, info = TR.train_lora(model, store, enc, T1, mods, log=log)
+                lo, info = TR.train_lora(model, store, enc, T1, mods, log=log, preflight=True)
                 rec["train"] = info
                 zm = zero_modules(lo)
                 if zm:
@@ -448,9 +533,10 @@ def c1_plan(mat: dict) -> tuple:
 
 def build_c1(out: Path, mat: dict, mock: bool, encoder_fn=None, model_path: str | None = None, log=None,
              devices: list | None = None, ready: threading.Event | None = None, encoded: tuple | None = None,
-             t1_loaded: threading.Event | None = None) -> dict:
+             t1_loaded: threading.Event | None = None, per_replica: int = 1) -> dict:
     """encoded: (texts, where, chk) already encoded in the main thread (build_all pre_encode); t1_loaded
-    (concurrent build): C1 computes only after T1's model load finished."""
+    (concurrent build): C1 computes only after T1's model load finished. per_replica: GPUs per model replica
+    (c1_gpus_per_replica; 1 = one whole model per card)."""
     try:
         d = Path(out) / "C1"
         d.mkdir(parents=True, exist_ok=True)
@@ -471,7 +557,7 @@ def build_c1(out: Path, mat: dict, mock: bool, encoder_fn=None, model_path: str 
             rec["amplitude"] = {"chosen": 1.0, "mock": True}
         else:
             p, amp = _c1_real(d, mat, pairs, check, rec, encoder_fn, model_path, log, devices or ["cuda:0"], ready,
-                              encoded, t1_loaded)
+                              encoded, t1_loaded, per_replica)
             rec["amplitude"] = amp
         row = B.row_of("C1", "editor", p, "ok", mock, None if mock else B._store(model_path))
         rec["row"] = row
@@ -482,13 +568,70 @@ def build_c1(out: Path, mat: dict, mock: bool, encoder_fn=None, model_path: str 
             ready.set()
 
 
+def c1_preflight(workers, store, texts: list, chk: list, modules: list, log=None) -> dict:
+    """Before C1's numbers: on the first replica, the forward passes C1 makes (answer-region activations, then the
+    answer-region NLL with LoRA hooks on the C1 modules, here an all-zero rank-1 LoRA) on the LONGEST text, results
+    discarded (no-grad, no state: the C1 numbers are the same with and without it). A CUDA out-of-memory error becomes
+    a BuildInfraError that names the length and the fallback, minutes into the build instead of somewhere in it."""
+    import gc
+    import time
+
+    import torch
+
+    from lora_code.primitives.lora import LoRA
+    from rse.i2 import train as TR
+    e = max(list(texts) + list(chk), key=lambda x: len(x["ids"]))
+    n = len(e["ids"])
+    w = workers[0]
+    zero = LoRA(meta={"rse": "lcb C1 preflight (all zero)"})
+    for m in modules:
+        out_f, in_f = store.shape(m)
+        zero.factors[m] = (torch.zeros(1, in_f), torch.zeros(out_f, 1))
+    t0 = time.time()
+    err = None
+    with B._on_device(getattr(w, "device", None)):
+        cards = TR.model_cuda_devices(w.model) if torch.cuda.is_available() else []
+        for c in cards:
+            torch.cuda.reset_peak_memory_stats(c)
+        try:
+            TR.region_acts(w.model, store, [e], modules)
+            TR.region_nll_terms(w.model, store, [e], lora=zero)
+        except Exception as ex:  # noqa: BLE001 - only an out-of-memory error is converted, the rest re-raised
+            if not TR.is_oom(ex):
+                raise
+            err = f"{type(ex).__name__}: {str(ex)[:200]}"
+    if err is not None:
+        gc.collect()
+        if cards:
+            torch.cuda.empty_cache()
+        k = len(cards) or 1
+        fix = (f"set {C1_SPLIT_ENV}={k + 1} (each replica split over {k + 1} GPUs; the same texts and numbers) and "
+               "run the build again" if k < 2 else
+               f"one replica already spans {k} GPUs ({C1_SPLIT_ENV}); report it with the peak memory (a larger split "
+               f"leaves fewer replicas: {C1_SPLIT_ENV}={k + 1} is the next step)")
+        msg = (f"C1 preflight: out of GPU memory on the longest construction text ({n} tokens), one replica on "
+               f"{k} GPU(s): {fix}; a finished T1 is kept ({err})")
+        if log:
+            log(msg)
+        raise TR.BuildInfraError(msg)
+    peak = {f"cuda:{c}": round(torch.cuda.max_memory_allocated(c) / 2 ** 30, 1) for c in cards}
+    out = {"tokens": n, "seconds": round(time.time() - t0, 1), "peak_gib": peak}
+    if log:
+        log(f"C1 preflight: longest text {n} tokens, peak GPU memory {peak} GiB, {out['seconds']} s")
+    return out
+
+
 def _c1_real(d, mat, pairs, check, rec, encoder_fn, model_path, log, devices, ready=None, encoded=None,
-             t1_loaded=None):
+             t1_loaded=None, per_replica=1):
     import torch
 
     from lora_code.primitives.train import HFModel
+    from rse.i2 import train as TR
     store = B._store(model_path)
-    hfs = [HFModel(model_path, store, device=dv, max_len=1 << 20) for dv in devices]
+    groups = c1_replica_groups(list(devices), per_replica)
+    hfs = [HFModel(model_path, store, device=g[0], max_len=1 << 20, devices=g, balanced=True) if len(g) > 1
+           else HFModel(model_path, store, device=g[0], max_len=1 << 20) for g in groups]
+    pins = []
     try:
         if encoded is None:
             enc = encoder_fn(hfs[0].tokenizer)
@@ -504,9 +647,16 @@ def _c1_real(d, mat, pairs, check, rec, encoder_fn, model_path, log, devices, re
             t1_loaded.wait()
         if ready is not None:
             ready.set()
+        for h in hfs:                      # split replicas (fallback): each submodule runs on its GPU as current
+            pins += TR.pin_split_devices(h.model)
+        pre = c1_preflight(hfs, store, texts, chk, rec["modules"], log)
         best, amp = B._c1_compute_encoded(hfs, store, texts, where, chk, rec["modules"], log, cfg=C1)
         amp["prompt_source"] = psrc
+        amp["preflight"] = pre
+        amp["replica_devices"] = groups
     finally:
+        for hd in pins:
+            hd.remove()
         for h in hfs:
             h.release()
         if torch.cuda.is_available():
@@ -591,7 +741,12 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
         raise SystemExit("rse.lcb.build: a real build needs the token-id encoder")
     mp = None if mock else B._model_path()
     devs = ["cpu"] if mock else B.build_devices(gpus)
-    t1_dev, c1_devs = (devs[0], devs[1:]) if len(devs) >= 2 else (devs[0], devs[:1])
+    gib = None if mock else card_gib(devs)
+    # CUDA cards of unknown size are treated as small (T1 split over 2, the safe side); the record keeps None
+    size = 0.0 if gib is None and any(str(d).startswith("cuda:") for d in devs) else gib
+    t1_devs, c1_devs = device_plan(devs, 1 if mock else t1_gpu_count(len(devs), size))
+    t1_dev = t1_devs[0]
+    per_replica = 1 if mock else c1_gpus_per_replica(len(devs))
     order = CANDIDATES + (("F1",) if iter1_run else ())
     stamp = _stamp(mat)
     kept = {n: B._kept_row(out, n, mock) for n in order}
@@ -599,9 +754,11 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
         _check_kept(out, n, kept[n], stamp)
     todo = [n for n in order if kept[n] is None]
     serial = os.environ.get(SERIAL_ENV) == "1"
-    concurrent = ("T1", "C1") if (not mock and not serial and len(devs) >= 2 and {"T1", "C1"} <= set(todo)) else ()
+    concurrent = ("T1", "C1") if (not mock and not serial and c1_devs and {"T1", "C1"} <= set(todo)) else ()
     if not concurrent:
-        c1_devs = devs
+        c1_devs = list(devs)                       # C1 alone (serial / T1 kept / no GPU left): every build GPU
+    if "C1" in todo and not mock:
+        c1_replica_groups(c1_devs, per_replica)    # fail now (before any load) if C1 cannot form one replica
     ready = threading.Event() if concurrent else None              # C1 loaded -> T1 may train
     t1_loaded = threading.Event() if concurrent else None          # T1 loaded -> C1 may compute
     randoms = {}
@@ -623,10 +780,10 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
         return row
     jobs = {"T1": lambda: with_random("T1", lambda: build_t1(out, mat, mock, encoder_fn, mp, log, device=t1_dev,
                                                              ready=ready, encoded=pre.get("T1"),
-                                                             t1_loaded=t1_loaded)),
+                                                             t1_loaded=t1_loaded, devices=t1_devs)),
             "C1": lambda: with_random("C1", lambda: build_c1(out, mat, mock, encoder_fn, mp, log, devices=c1_devs,
                                                              ready=ready, encoded=pre.get("C1"),
-                                                             t1_loaded=t1_loaded)),
+                                                             t1_loaded=t1_loaded, per_replica=per_replica)),
             "F1": lambda: _f1_descriptive(out, mock, iter1_run)}
     built = B.run_builders(out, {n: jobs[n] for n in todo}, concurrent)
     pre.clear()                                  # free the encodings before the randoms / records
@@ -650,6 +807,7 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
           "material": dict(info, summary=summ, material_sha256=stamp["material_sha256"], t1_skipped=t1_skipped(mat)),
           "min_mixed": MIN_MIXED,
           "schedule": {"concurrent": list(concurrent), "serial_switch": serial, "t1_device": t1_dev,
+                       "t1_devices": list(t1_devs), "card_gib": gib, "c1_gpus_per_replica": per_replica,
                        "c1_devices": list(c1_devs), "built_now": list(todo), "kept": [n for n in order if kept[n]]},
           "created": __import__("time").strftime("%F %T")}
     cj_p.write_text(json.dumps(cj, indent=1, default=str))
