@@ -10,6 +10,9 @@
 # configs/final_fix1/, final_fix1_<set>_r<i>/, final_summary_fix1.{md,json}: the registered final_* stay untouched.
 # NO_B5A=1: B5(a) was not run (user decision): b5a_s* not required nor picked, S1-A / S1-S read 'not tested as
 # registered'. Solver-TPE (tpe2_s*, tpe_s*) is picked as post hoc and shown in a descriptive section only.
+# (2026-12-11) the archive-evolution search (arch_s*/best_gen05.json = 40 evaluations; a seed stopped before
+# generation 5 from its best.json, labelled) likewise: role posthoc_archive, scored in the same pass, its own
+# descriptive section. Before any picking or scoring, freeze_manifest.py verify must pass (see below).
 source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 need_run
 need_report_sets
@@ -41,17 +44,31 @@ E=()
 E4B_D="$RUNS/${RID_PREFIX}_kl_40x1_g1_noiter$VER_SUF"; E4C_D="$RUNS/${RID_PREFIX}_kl_40x1_g1_notools$VER_SUF"
 if fin "$E4B_D" 1; then E+=(--e4b-run "$E4B_D"); fi
 if fin "$E4C_D" 1; then E+=(--e4c-run "$E4C_D"); fi
+# 2026-12-11: freeze before unblinding. The manifest $X/freeze_<VER|registered>.json (freeze_manifest.py freeze, e.g.
+# STEPS=freeze run_fix1_round.sh) must match these exact inputs -- picks and their config hashes, git state, accuracy
+# counts and margins, ACC_N, prereg hashes, VER / NO_B5A -- or nothing is picked or scored. (2026-12-11, review)
+# REPEATS is pinned too (load_scores averages every repeat directory it finds): another REPEATS, or a report-set
+# directory of a repeat above the frozen count, fails verify
+"$PY" -I edit_code/extra/freeze_manifest.py verify --run-dir "$R" --method-runs "${MR[@]}" ${E[@]+"${E[@]}"} \
+  ${FT[@]+"${FT[@]}"} ${NB[@]+"${NB[@]}"} --acc-n "${ACC_N:-1}" --repeats "$REPEATS" || \
+  die "no matching freeze manifest (see above): create it BEFORE any report-set scoring with freeze_manifest.py freeze and the same arguments (VER=fix1: STEPS=freeze edit_code/extra/run_fix1_round.sh)"
 "$PY" -I edit_code/extra/final_compare.py picks --run-dir "$R" --method-runs "${MR[@]}" ${E[@]+"${E[@]}"} \
   ${FT[@]+"${FT[@]}"} ${NB[@]+"${NB[@]}"}
 say "scoring: $REPEATS repeats; each config served once per repeat (repeat 1: selection + 3 report sets, then the
 report sets only)"
 "$PY" -I edit_code/extra/final_compare.py score --run-dir "$R" --gpus "$GPUS" --repeats "$REPEATS" \
   ${FT[@]+"${FT[@]}"} 2>&1 | tee -a "$X/logs/final_score$VER_SUF.log"
-"$PY" -I edit_code/extra/final_compare.py summary --run-dir "$R" ${FT[@]+"${FT[@]}"} ${NB[@]+"${NB[@]}"} | \
-  tee "$X/final_summary$VER_SUF.md"
+# 2026-12-12 (review): the --pause START/END intervals of GPU_HOURS_ARGS (as for run_search.sh gpu, e.g. N3's manual
+# stop) are passed on to the post hoc archive section's method GPU-hours; the other gpu_hours.py flags are not
+pause_args() { PA=(); while [ $# -gt 0 ]; do if [ "$1" = --pause ] && [ $# -ge 2 ]; then PA+=(--pause "$2"); shift
+  elif [[ "$1" == --pause=* ]]; then PA+=(--pause "${1#--pause=}"); fi; shift; done; }
+# shellcheck disable=SC2086
+pause_args ${GPU_HOURS_ARGS:-}
+"$PY" -I edit_code/extra/final_compare.py summary --run-dir "$R" ${FT[@]+"${FT[@]}"} ${NB[@]+"${NB[@]}"} \
+  ${PA[@]+"${PA[@]}"} | tee "$X/final_summary$VER_SUF.md"
 if [ -n "$VER" ]; then   # 2026-12-09 (audit): S1-G under a version: B5(b)'s budget was matched to the REGISTERED runs
   MRD=(); for m in "${MR[@]}"; do MRD+=("${m#*=}"); done
-  GH="$("$PY" -I edit_code/extra/gpu_hours.py --runs "${MRD[@]}" --gens 5 --quiet 2>/dev/null | tail -1 || true)"
+  GH="$("$PY" -I edit_code/extra/gpu_hours.py --runs "${MRD[@]}" --gens 5 --quiet ${PA[@]+"${PA[@]}"} 2>/dev/null | tail -1 || true)"
   BB="$("$PY" -I -c "import json,glob,sys
 v=sorted({json.load(open(f)).get('gpu_hours_budget') for f in glob.glob(sys.argv[1] + '/b5[ab]_s*/search.json')} - {None})
 print(', '.join(str(x) for x in v))" "$X" 2>/dev/null || true)"

@@ -6,6 +6,10 @@
 #   edit_code/extra/run_w3_final.sh            # R = the main run (default); VER as for run_w3.sh (W3 runs' suffix)
 #   -> <W3-1>/extra/configs/final_w3/, <W3-1>/extra/final_w3_<set>_r<i>/, <W3-1>/extra/final_summary_w3.{md,json}
 # A missing W3-2 (or missing repeats / traces) leaves the joint criterion 'pending'; nothing is printed but the summary.
+# (2026-12-12, review) freeze before W3 unblinding: <W3-1>/extra/freeze_w3.json (freeze_manifest.py freeze --w3, e.g.
+# W3_VER=fix1 STEPS=w3freeze run_fix1_round.sh) must match these inputs -- the W3 picks and their config hashes, the
+# W3 knapsack grid, the code digest, REPEATS, W3_VER (= VER, or registered when VER is unset), the accuracy counts --
+# or nothing is picked or scored.
 source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 need_run
 need_idle_gpus
@@ -18,6 +22,9 @@ need_report_sets "$W1"
 WR=()
 for k in 1 2 3; do d="$(w3_run $k)"; run_done "$d" 5 && WR+=("w3n$k=$d") || say "w3n$k: generation 5 not finished ($d)"; done
 mkdir -p "$W1/extra/logs"
+"$PY" -I edit_code/extra/freeze_manifest.py verify --w3 --run-dir "$W1" --w3-runs ${WR[@]+"${WR[@]}"} \
+  --w3-ver "${VER:-registered}" --acc-dir "$X" --repeats "$REPEATS" || \
+  die "no matching W3 freeze manifest (see above): create it BEFORE any W3 report-set scoring (W3_VER=${VER:-registered} STEPS=w3freeze edit_code/extra/run_fix1_round.sh, or freeze_manifest.py freeze --w3 with the same arguments)"
 "$PY" -I edit_code/extra/final_compare.py w3-picks --run-dir "$W1" --w3-runs "${WR[@]}"
 say "scoring: $REPEATS repeats (W3 run directory $W1)"
 "$PY" -I edit_code/extra/final_compare.py score --run-dir "$W1" --gpus "$GPUS" --repeats "$REPEATS" --tag w3 2>&1 | \

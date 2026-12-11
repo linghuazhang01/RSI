@@ -9,7 +9,12 @@
 #   edit_code/extra/run_accuracy.sh noise-orig  # the original-prompt main run's generation 5 (descriptive)
 #   edit_code/extra/run_accuracy.sh final       # after run_final.sh: Q_0 again at the frozen counts, N$ACC_N (default 1;
 #                                               # ACC_N="1 2 3" for all three, decided before any accuracy is seen),
-#                                               # B4(c), the best search seed; per-family non-inferiority with Holm
+#                                               # B4(c), the best search seed; per-family non-inferiority with Holm.
+#                                               # (2026-12-11) first: freeze_manifest.py verify --accuracy-step (ACC_N,
+#                                               # the counts and margins must be the frozen ones)
+#                                               # (2026-12-12, review) and the run directories / config files it
+#                                               # evaluates (N$ACC_N, B4(c), the best search seed) must be the frozen
+#                                               # ones: --acc-runs / --acc-configs
 #   TASKS="aime24:16 aime25:16 math500:4 gpqa_diamond:8 ifeval:1" (default of the noise step)
 # Checkpoints: the run's exported models when they exist, else exported to $EXPORT (default /data/selfquant_ckpt).
 # (2026-12-09) VER=fix1 final: the fix1 runs as n<k>_fix1, the inputs of run_final.sh's fix1 outputs
@@ -18,6 +23,9 @@
 #                                               # (w3_q0) first, its margins m = (BF16 - W3 Q_0) / 2 written before any
 #                                               # W3 method accuracy is evaluated, then W3-1 / W3-2 and W3's B4(c);
 #                                               # superiority over W3 Q_0 on aime + math500 -> $X/accuracy_w3$VER_SUF.md
+#                                               # (2026-12-12, review) first: freeze_manifest.py verify --w3
+#                                               # --accuracy-step on W3-1's freeze_w3.json (W3_VER = VER or registered;
+#                                               # the counts, W3-1 / W3-2 and W3's B4(c) must be the frozen ones)
 # (2026-12-09, audit) every export goes to $EXPORT/<name>_<config hash> with the exported config kept beside it in
 # $EXPORT/_cfg/; an existing export directory without that record, or with another config's, is refused (the export
 # reuses any directory holding a checkpoint of the right format, whatever its config). Every accuracy result directory
@@ -100,6 +108,24 @@ case "$WHAT" in
   final)
     frozen_tasks
     [ -f "$X/final_summary$VER_SUF.json" ] || die "run run_final.sh first ($X/final_summary$VER_SUF.json missing)"
+    FT=(); [ -n "$VER" ] && FT=(--tag "$VER")     # 2026-12-12 (review): quoted as in run_final.sh
+    # 2026-12-12 (review): what this step evaluates, resolved here and checked against the manifest below
+    AR=(); for k in ${ACC_N:-1}; do AR+=("n$k=$(method_run "$k")"); done
+    BEST="$("$PY" -I -c "import json, glob
+rows={}
+for f in glob.glob('$X/${FP}_heldout_math_r*/scores.json'):
+    for r in json.load(open(f))['rows']:
+        if r['cid'].startswith(('b5a_','b6_')) and r['kl'] is not None: rows.setdefault(r['cid'],[]).append(r['kl'])
+print(min(rows, key=lambda k: sum(rows[k])/len(rows[k])) if rows else '')")"
+    AC=(); for c in b4c_best $BEST; do AC+=("$c=$X/configs/$FP/$c.json"); done
+    # 2026-12-11 (review): the freeze manifest pins ACC_N, accuracy_tasks.txt and accuracy_margins.json; check them
+    # (and the picks, the code, REPEATS) before any evaluation, with the inputs recorded in the manifest itself.
+    # (2026-12-12, review) --acc-runs / --acc-configs: the method run directories (method_run under this RSI_RUNS_DIR)
+    # and the config files evaluated below must be the frozen ones (same directory, same config hash)
+    "$PY" -I edit_code/extra/freeze_manifest.py verify --run-dir "$R" ${FT[@]+"${FT[@]}"} --acc-n "${ACC_N:-1}" \
+      --accuracy-step --acc-runs ${AR[@]+"${AR[@]}"} --acc-configs ${AC[@]+"${AC[@]}"} || die "the freeze manifest does not match (see \
+above): ACC_N, accuracy_tasks.txt, accuracy_margins.json and the evaluated runs / configs must be the ones frozen \
+before unblinding"
     if [ -z "$VER" ]; then
       H="$(hash_of "$R/baseline/q0/record.json")"
       acc_eval "$R/baseline/q0/model" q0 "$H"                    # Q_0 at the frozen counts
@@ -116,12 +142,6 @@ case "$WHAT" in
       acc_eval "$M" "n$k$VER_SUF" "$H"
       REFS+=("n$k$VER_SUF=$ACC_RESULTS/acc_n$k$VER_SUF")
     done
-    BEST="$("$PY" -I -c "import json, glob
-rows={}
-for f in glob.glob('$X/${FP}_heldout_math_r*/scores.json'):
-    for r in json.load(open(f))['rows']:
-        if r['cid'].startswith(('b5a_','b6_')) and r['kl'] is not None: rows.setdefault(r['cid'],[]).append(r['kl'])
-print(min(rows, key=lambda k: sum(rows[k])/len(rows[k])) if rows else '')")"
     for c in b4c_best $BEST; do
       CF="$X/configs/$FP/$c.json"
       if [ -z "$VER" ]; then
@@ -143,6 +163,13 @@ print(min(rows, key=lambda k: sum(rows[k])/len(rows[k])) if rows else '')")"
     W1="$(w3_run 1)"
     [ -f "$W1/extra/final_summary_w3.json" ] || die "run run_w3_final.sh first ($W1/extra/final_summary_w3.json missing)"
     run_done "$W1" 5 || die "W3-1 has not finished generation 5 ($W1)"
+    # 2026-12-12 (review): the W3 freeze manifest (W3-1's extra/freeze_w3.json, written before run_w3_final.sh) must
+    # match: the counts, the code, the picks, and the runs / B4(c) config evaluated below
+    WAR=(); for k in 1 2; do WK="$(w3_run "$k")"; run_done "$WK" 5 && WAR+=("w3n$k=$WK"); done
+    "$PY" -I edit_code/extra/freeze_manifest.py verify --w3 --run-dir "$W1" --w3-ver "${VER:-registered}" \
+      --acc-dir "$X" --accuracy-step --acc-runs ${WAR[@]+"${WAR[@]}"} \
+      --acc-configs "b4c_best=$W1/extra/configs/final_w3/b4c_best.json" || die "the W3 freeze manifest does not match \
+(see above): the counts and the evaluated W3 runs / configs must be the ones frozen before W3 unblinding"
     EXPORT="$EXPORT/w3$VER_SUF"          # W3's exports apart from the W4 ones and from the other version's
     H="$(hash_of "$W1/baseline/q0/record.json")"; M="$(inc_model "$W1/baseline/q0/record.json")"
     use_or_eval "w3_q0$VER_SUF" "$H" model "$M"

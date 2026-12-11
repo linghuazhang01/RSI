@@ -28,6 +28,26 @@ summary()); S3 is a real Holm correction.
               picked and scored like the others, shown in a descriptive section only, never in a criterion
   w3-picks / w3-summary   the W3 judgment of paper_a_fix1.md on the W3-1 run's directory (default --tag w3)
   preview     selection-set-only summary of the method runs (no report set is read)
+
+2026-12-11:
+  posthoc_archive  the archive-evolution search baseline (search_baseline.py --proposer archive_evo; arch_s*/
+              best_gen05.json, the incumbent after generation 5 = 40 evaluations: it scores nothing before generation
+              1, so it is one evaluation short of tpe2 / B6's 41) is picked and scored with the others in the same
+              pass, like posthoc_tpe, and reported in its own descriptive section (per seed vs Q_0 and vs B4(c), each
+              method run vs the per-trace mean of the complete seeds, the same paired bootstrap as S1, and the charged
+              GPU-hour ratio); it enters no criterion. Without arch_s* directories every output is byte-identical to
+              the version before (edit_code/tests/test_freeze_curves.py checks it against commit f3dd9fc).
+              (2026-12-11, review) A seed that stopped before generation 5 (the --gpu-hours cap, or a generation with
+              no new proposal) has no best_gen05.json but a best.json (written when its search ended, carrying the
+              generation reached): it is picked from best.json and labelled 'stopped after generation k' in the
+              section, kept out of the seed mean (not endpoint-matched); a seed directory with neither file (crashed
+              or still running) is reported as such, 'not run' only when the directory is absent.
+  run_final.sh verifies the freeze manifest (freeze_manifest.py) before picks / score; this module is unchanged by it.
+  score (performance audit of 2026-12-11, finding 2(a) and 3): no barrier between repeats (one job queue over
+              every (repeat, config), repeat-major) and rsicore.kl.token_kl_streamed (memoised reference parse, KL per
+              text as each response arrives). Each job is still one fresh server of one config reading the same sets
+              in the same order; the records and scores.json files are byte-identical to the version before
+              (edit_code/tests/test_speedups.py compares both on synthetic data). Final scoring is not charged.
 """
 from __future__ import annotations
 
@@ -54,6 +74,8 @@ def prefix(tag: str = "") -> str:
 
 
 POSTHOC_TPE = (("tpe2", "best_gen05.json"), ("tpe", "best_gen05.json"))   # (2026-12-09) dedupe v2 first, then v1
+POSTHOC_ARCH = (("arch", "best_gen05.json"),)    # (2026-12-11) archive_evo search: generation 5 = 40 evals (no g00)
+ARCH_STOPPED = "best.json"                       # (2026-12-11, review) a seed that ended before generation 5
 
 
 def picks(run: Path, method_runs: list[str], e4b: str | None, e4c: str | None, no_b5a: bool = False) -> list[dict]:
@@ -100,6 +122,23 @@ def picks(run: Path, method_runs: list[str], e4b: str | None, e4c: str | None, n
                 add(d.name, "posthoc_tpe", (rj(p) or {}).get("config"), p)
             else:
                 print(f"[final] {d.name}: no {fname} (post hoc Solver-TPE, not picked)")
+    # 2026-12-11: the archive-evolution search, added after the method's results were seen: role posthoc_archive,
+    # descriptive only; no arch_s* directory = nothing picked, nothing printed (the picks stay as before)
+    # (2026-12-11, review) no best_gen05.json but best.json: the search ended before generation 5 (GPU-hour cap or no
+    # new proposal): picked from best.json, the section says which generation it reached; neither: not picked
+    for kind, fname in POSTHOC_ARCH:
+        for d in sorted(X.glob(f"{kind}_s*")):
+            p = d / fname
+            if p.exists():
+                add(d.name, "posthoc_archive", (rj(p) or {}).get("config"), p)
+            elif (d / ARCH_STOPPED).exists():
+                q = d / ARCH_STOPPED
+                print(f"[final] {d.name}: no {fname}; picked {ARCH_STOPPED} (search stopped after generation "
+                      f"{(rj(q) or {}).get('gen', '?')}, post hoc archive search)")
+                add(d.name, "posthoc_archive", (rj(q) or {}).get("config"), q)
+            else:
+                print(f"[final] {d.name}: no {fname} nor {ARCH_STOPPED} (post hoc archive search crashed or still "
+                      "running, not picked)")
     return out
 
 
@@ -202,7 +241,7 @@ NOT_TESTED = "not tested as registered (B5(a) not run)"     # 2026-12-09, --no-b
 NEEDS_B5A = ("S1-A", "S1-S")                                # the registered criteria that read the B5(a) seeds
 
 
-def summary(run: Path, tag: str = "", no_b5a: bool = False) -> str:
+def summary(run: Path, tag: str = "", no_b5a: bool = False, pauses=()) -> str:
     """The pre-registered criteria on the report sets. 2026-12-05 (F1, judge-03): a criterion whose inputs are not all
     there -- the three N, three seeds of each search baseline it names, every repeat (3) of every config it reads, every
     trace of the set -- is 'not judgeable' (listing what is missing), never 'holds'; S3 is a real Holm correction over
@@ -368,6 +407,13 @@ def summary(run: Path, tag: str = "", no_b5a: bool = False) -> str:
     if tpe:                                   # 2026-12-09: after every criterion above; reads nothing they read
         md += posthoc_tpe_section(tpe, H, [n for n in METHOD if n in H and not complete(n, "heldout_math")],
                                   lambda n: complete(n, "heldout_math"), res)
+    arch = [n for n in names if role.get(n) == "posthoc_archive"]
+    # 2026-12-11: same place and rule as posthoc_tpe; no arch_s* at all = no section. (2026-12-12, review) arch_s*
+    # directories without any pick (every seed crashed or still running) still get the section, saying so
+    if arch or any(d.is_dir() for d in X.glob("arch_s*")):
+        md += posthoc_archive_section(arch, H, [n for n in METHOD if n in H and not complete(n, "heldout_math")],
+                                      lambda n: complete(n, "heldout_math"), res, X,
+                                      {p["name"]: p.get("src") for p in idx}, pauses=pauses)
     (X / (f"final_summary_{tag}.json" if tag else "final_summary.json")).write_text(
         json.dumps(res, indent=1, default=str))
     return "\n".join(md)
@@ -400,6 +446,128 @@ def posthoc_tpe_section(tpe: list[str], H: dict, meth: list[str], incomplete, re
     else:
         md.append("- no complete tpe2 seed: no seed mean")
     res["posthoc_tpe"] = out
+    return md
+
+
+def search_gpu_hours(X: Path, name: str, gen: int = 5) -> float | None:
+    """(2026-12-11) the charged GPU-hours of search baseline <name> after generation <gen> (search.json's trajectory,
+    wall clock x GPUs of generations 1.., the start not charged: search_baseline.py's accounting), None if absent."""
+    for row in (rj(X / name / "search.json") or {}).get("trajectory") or []:
+        if row.get("gen") == gen and row.get("gpu_hours") is not None:
+            return float(row["gpu_hours"])
+    return None
+
+
+def method_gpu_hours(src: dict, meth: list[str], gens: int = 5, pauses=()) -> dict:
+    """(2026-12-11) GPU-hours of each method run (gpu_hours.run_hours over generations 1..gens, the accounting of
+    S1-G and B5(b)); the run directory is read from the pick's src (<run>/gen_05/incumbent.json). A run whose
+    hours cannot be measured (no state.json done marks, no run_config.yaml) is left out. (2026-12-12, review) pauses:
+    the (start, end) intervals of gpu_hours.py --pause (summary --pause START/END), not counted."""
+    out = {}
+    for n in meth:
+        try:
+            from edit_code.extra.gpu_hours import run_hours
+            out[n] = run_hours(Path(src.get(n) or "").parents[1], gens, pauses=list(pauses))[0]
+        except (Exception, SystemExit):      # noqa: BLE001 - descriptive only: an unmeasured run is reported n/a
+            continue
+    return out
+
+
+def posthoc_archive_section(arch: list[str], H: dict, meth: list[str], incomplete, res: dict, X: Path,
+                            src: dict, pauses=()) -> list[str]:
+    """(2026-12-11) the archive-evolution search (search_baseline.py --proposer archive_evo, arch_s*), descriptive
+    only, never an input of S1..S6: per seed its heldout_math KL, vs Q_0 and vs B4(c) (the paired bootstrap of S1,
+    rescore.boot_rel), its charged GPU-hours after generation 5 and their ratio to the method runs' mean; each
+    complete method run vs the per-trace mean of the complete arch seeds. A reference (Q_0, B4(c)) that is not
+    complete on heldout_math is not compared (n/a). (2026-12-11, review) A seed picked from best.json (its search
+    stopped before generation 5: GPU-hour cap or no new proposal) is labelled with the generation it reached, its
+    GPU-hours are those after that generation, and it stays out of the seed mean (not endpoint-matched); a seed whose
+    directory exists without a pick is 'stopped before generation 5' (last generation of its search.json), 'not run'
+    only when its directory is absent."""
+    md = ["", "## Post hoc: archive-evolution search (descriptive; not part of any pre-registered criterion)", "",
+          "The archive-evolution search baseline (search_baseline.py --proposer archive_evo, 5 x 8 = 40 evaluations "
+          "from the BF16 start, incumbent after generation 5) was added after the method's results had been seen. It "
+          "is scored in the same pass as every other config and enters no criterion above.", ""]
+
+    def fmt(t):
+        return f"{100 * t[0]:+.2f}% [{100 * t[1]:+.2f}, {100 * t[2]:+.2f}]"
+    refs = [r for r in ("q0", "b4c_best") if r in H and not incomplete(r)]
+    mg = method_gpu_hours(src, meth, pauses=pauses)
+    mean_gh = statistics.mean(mg.values()) if mg else None
+    out = {"seeds": {}, "method_gpu_hours": mg, "method_gpu_hours_mean": mean_gh,
+           "method_gpu_hours_pauses": [list(p) for p in pauses]}
+    if not arch:                              # 2026-12-12 (review): directories exist, nothing pickable
+        md.append("- all seeds crashed or still running: no arch_s* seed has best_gen05.json or best.json, nothing "
+                  "scored")
+    stopped = {}
+    for n in arch:                            # picked from best.json: the generation its search reached
+        if str(src.get(n) or "").endswith("/" + ARCH_STOPPED):
+            stopped[n] = (rj(Path(src[n])) or {}).get("gen")
+    for n in arch:
+        why = incomplete(n)
+        kl = statistics.mean(H[n].values()) if n in H and H[n] else None
+        gh = search_gpu_hours(X, n, stopped[n]) if n in stopped and isinstance(stopped[n], int) else \
+            (None if n in stopped else search_gpu_hours(X, n))
+        row = {"heldout_math_kl": kl, "incomplete": why, "gpu_hours_gen05": None if n in stopped else gh,
+               "gpu_hour_ratio_vs_method_mean": (gh / mean_gh) if gh is not None and mean_gh else None}
+        if n in stopped:
+            row.update(stopped_after_gen=stopped[n], gpu_hours_at_stop=gh)
+        txt = f"- {n}: heldout_math KL {'n/a' if kl is None else f'{kl:.6f}'}"
+        if n in stopped:
+            txt += (f" (search stopped after generation {stopped[n] if stopped[n] is not None else '?'}, before "
+                    "generation 5: best.json; not endpoint-matched, not in the seed mean)")
+        if why:
+            txt += f" (incomplete: {why})"
+        else:
+            for r, lab in (("q0", "Q_0"), ("b4c_best", "B4(c)")):
+                if r in refs:
+                    row[f"vs_{r}"] = boot_rel(H[n], H[r])
+                    txt += f"; vs {lab} {fmt(row[f'vs_{r}'])}"
+                else:
+                    txt += f"; vs {lab} n/a"
+        txt += (f"; {gh:.2f} GPU-h charged after generation {stopped[n] if n in stopped else 5}" if gh is not None
+                else "; GPU-h n/a")
+        if row["gpu_hour_ratio_vs_method_mean"] is not None:
+            txt += f" ({row['gpu_hour_ratio_vs_method_mean']:.2f}x the method runs' mean {mean_gh:.2f} GPU-h)"
+        out["seeds"][n] = row
+        md.append(txt)
+    # (2026-12-11, review) 'not run' only without a directory; a directory without a pick: stopped before generation
+    # 5 with neither best_gen05.json nor best.json (crashed or still running); no arch_s* at all = no section
+    out["stopped"] = {n: g for n, g in stopped.items()}
+    unpicked = sorted({f"arch_s{s}" for s in SEEDS} | {d.name for d in X.glob("arch_s*") if d.is_dir()})
+    out["not_run"] = [n for n in unpicked if n not in arch and not (X / n).is_dir()]
+    out["not_picked"] = {}
+    for n in unpicked:
+        if n in arch:
+            continue
+        if n in out["not_run"]:
+            md.append(f"- {n}: not run")
+            continue
+        traj = (rj(X / n / "search.json") or {}).get("trajectory") or []
+        last = max((r.get("gen") for r in traj if isinstance(r.get("gen"), int)), default=None)
+        out["not_picked"][n] = last
+        md.append(f"- {n}: stopped before generation 5 without best_gen05.json or best.json (crashed or still running; "
+                  f"last generation in search.json: {'none' if last is None else last}); not scored")
+    ok = [n for n in arch if not incomplete(n) and n not in stopped]
+    if ok:
+        pooled = avg_traces([H[n] for n in ok])
+        out["seed_mean"] = {"seeds": ok, "heldout_math_kl": statistics.mean(pooled.values())}
+        md.append(f"- arch seed mean ({', '.join(ok)}): heldout_math KL {out['seed_mean']['heldout_math_kl']:.6f}")
+        out["method_vs_seed_mean"] = {}
+        for n in meth:
+            e, lo, hi = boot_rel(H[n], pooled)
+            out["method_vs_seed_mean"][n] = (e, lo, hi)
+            md.append(f"- {n} vs arch seed mean: {fmt((e, lo, hi))}")
+    else:
+        md.append("- no complete arch seed: no seed mean")
+    md.append("- GPU-hours: method runs " + (", ".join(f"{n} {v:.2f}" for n, v in mg.items()) + f" (mean {mean_gh:.2f})"
+                                            if mg else "not measured here (gpu_hours.py)")
+              + "; state the ratio with every comparison above."
+              # 2026-12-12 (review): manual mid-generation stops are counted unless given (summary --pause)
+              + (f" Pauses not counted: {len(pauses)} interval(s) (--pause)." if pauses else
+                 " No --pause interval given: a manual mid-generation stop of a method run is counted in its hours "
+                 "(and in the ratio)."))
+    res["posthoc_archive"] = out
     return md
 
 
@@ -579,10 +747,10 @@ def score(run: Path, gpus: str, repeats: int, tag: str = "") -> None:
     """Every final config served once per repeat on one GPU slot, reading every set of that repeat."""
     import threading
     import time
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     from edit_code.common import write_json, write_jsonl
     from edit_code.extra._ctx import config_files, make_problem, open_run, read_config
-    from rsicore.kl import token_kl
+    from rsicore.kl import token_kl_streamed
     from rsicore.servers import install_exit_handlers
     install_exit_handlers()
     rc, cfg = open_run(run, gpus)
@@ -601,40 +769,105 @@ def score(run: Path, gpus: str, repeats: int, tag: str = "") -> None:
     for p in config_files([str(X / "configs" / P)]):
         arts[p.stem] = prob.build(read_config(p), p.stem, check_budget=True)
     lock = threading.Lock()
-    for i in range(1, repeats + 1):
-        sets = SETS if i == 1 else [s for s in SETS if s != "selection"]
-        outd = {s: X / f"{P}_{s}_r{i}" for s in sets}
 
-        def rec_path(s, cid):     # keyed by the config hash too: a re-picked config under the same name is rescored
-            return outd[s] / "evals" / f"{cid}_{arts[cid]['config_hash']}" / "kl.jsonl"
+    # (2026-12-11, performance audit finding 2(a)) One job queue over every (repeat, config) instead of one
+    # ThreadPoolExecutor pass per repeat with a barrier after it: a slot that finishes its last config of repeat i
+    # starts a config of repeat i+1 instead of idling until the slowest config of repeat i is done (the last wave of a
+    # repeat was ~3/8 busy). Jobs are submitted repeat-major (repeat 1's configs in sorted order first, as before), so
+    # repeat 1 still starts first. Every job is what one() did before: ONE fresh prob.serve() of one config on one
+    # slot, the same served name, the same sets in the same order, one token_kl request stream per set, the same
+    # records; only which job a free slot takes next changes (which slot serves a config was already arbitrary).
+    # KL: rsicore.kl.token_kl_streamed, the same numbers as token_kl bit for bit (memoised reference parse, per-text
+    # KL computed as each response arrives); this path is charge-free (no GPU-hour accounting reads it).
+    # (2026-12-11, review) Failures, as close to the version before as a queue without a barrier allows:
+    #   - a failed job of repeat i: no job of repeat i or later that has not started yet is started (the version
+    #     before cancelled the pending configs of the failing repeat and never started a later one); jobs already
+    #     running finish and their records stay (a rerun reuses them; the KLs are unaffected). The one difference
+    #     left: a job of repeat i+1 can already be running when a repeat-i job fails late; it finishes.
+    #   - scores.json files are written by the MAIN thread (as each job completes, repeat i once all of its jobs are
+    #     done and repeats 1..i-1 are written, so in repeat order as before), never from a worker: an exception there
+    #     (e.g. ENOSPC) stops every job not yet started and is raised, as the version before raised right after
+    #     repeat i's pass. scores.json of a repeat with a failed job (and of later repeats) is not written.
+    #   - the first failure in job order is raised at the end, as ex.map raised it before.
+    def outd_of(i):
+        return {s: X / f"{P}_{s}_r{i}" for s in (SETS if i == 1 else [s for s in SETS if s != "selection"])}
 
-        def one(cid):
-            todo = [s for s in sets if not rec_path(s, cid).exists()]
-            if not todo:
-                return
-            art = arts[cid]
-            name = f"{rc.run_id}-{P.replace('_', '-')}-r{i}-{art['config_hash']}"
-            t0 = time.time()
-            with prob.serve(art, name) as srv:
-                for s in todo:
-                    r = token_kl(set_dir[s] / "ref.jsonl", [srv.endpoint], name, texts[s], top_k=top_k)
-                    recs = [{"id": it["id"], "ds": it["ds"], "kl": round(k, 6), "n_positions": n}
-                            for it, k, n in zip(items[s], r["per_text"], r["n_positions"])]
-                    rec_path(s, cid).parent.mkdir(parents=True, exist_ok=True)
-                    write_jsonl(rec_path(s, cid), recs)
-            with lock:
-                print(f"[final] r{i} {cid}: {', '.join(todo)} in {time.time() - t0:.0f}s", flush=True)
-        with ThreadPoolExecutor(max_workers=max(1, prob.n_slots)) as ex:
-            list(ex.map(one, sorted(arts)))
-        for s in sets:
+    def rec_path(i, s, cid):  # keyed by the config hash too: a re-picked config under the same name is rescored
+        return outd_of(i)[s] / "evals" / f"{cid}_{arts[cid]['config_hash']}" / "kl.jsonl"
+
+    def write_scores(i):
+        outd = outd_of(i)
+        for s in outd:
             rows = []
             for cid, art in sorted(arts.items()):
-                recs = [json.loads(x) for x in rec_path(s, cid).read_text().splitlines() if x.strip()]
+                recs = [json.loads(x) for x in rec_path(i, s, cid).read_text().splitlines() if x.strip()]
                 kl = round(statistics.mean(r["kl"] for r in recs), 6) if recs else None
                 rows.append({"cid": cid, "kl": kl, "bytes_gib": art["bytes_gib"], "config_hash": art["config_hash"],
-                             "linear_avg_bits": art["linear_avg_bits"], "records": str(rec_path(s, cid))})
+                             "linear_avg_bits": art["linear_avg_bits"], "records": str(rec_path(i, s, cid))})
             write_json(outd[s] / "scores.json", {"kl_set": str(set_dir[s]), "repeat": i, "rows": rows})
-        print(f"[final] repeat {i} of {repeats} done ({', '.join(sets)})", flush=True)
+        with lock:
+            print(f"[final] repeat {i} of {repeats} done ({', '.join(outd)})", flush=True)
+
+    left = {i: len(arts) for i in range(1, repeats + 1)}     # main thread only
+    failed: list = []                     # repeats with a failed job (workers append under the lock)
+    stop = {"all": False}                 # the main thread failed: start nothing more
+    state = {"written": 0}
+
+    def flush():                          # main thread only
+        while state["written"] < repeats:
+            n = state["written"] + 1
+            with lock:
+                first_failed = min(failed) if failed else None
+            if left[n] or (first_failed is not None and n >= first_failed):
+                break
+            write_scores(n)
+            state["written"] = n
+
+    def one(job):
+        i, cid = job
+        with lock:
+            if stop["all"] or (failed and i >= min(failed)):
+                return                    # not started (cancelled, as the version before did)
+        ok = False
+        try:
+            sets = list(outd_of(i))
+            todo = [s for s in sets if not rec_path(i, s, cid).exists()]
+            if todo:
+                art = arts[cid]
+                name = f"{rc.run_id}-{P.replace('_', '-')}-r{i}-{art['config_hash']}"
+                t0 = time.time()
+                with prob.serve(art, name) as srv:
+                    for s in todo:
+                        r = token_kl_streamed(set_dir[s] / "ref.jsonl", [srv.endpoint], name, texts[s], top_k=top_k)
+                        recs = [{"id": it["id"], "ds": it["ds"], "kl": round(k, 6), "n_positions": n}
+                                for it, k, n in zip(items[s], r["per_text"], r["n_positions"])]
+                        rec_path(i, s, cid).parent.mkdir(parents=True, exist_ok=True)
+                        write_jsonl(rec_path(i, s, cid), recs)
+                with lock:
+                    print(f"[final] r{i} {cid}: {', '.join(todo)} in {time.time() - t0:.0f}s", flush=True)
+            ok = True
+        finally:
+            if not ok:
+                with lock:
+                    failed.append(i)
+    jobs = [(i, cid) for i in range(1, repeats + 1) for cid in sorted(arts)]
+    ex = ThreadPoolExecutor(max_workers=max(1, prob.n_slots))
+    futs = []
+    try:
+        futs = [ex.submit(one, j) for j in jobs]
+        job_of = {f: j for f, j in zip(futs, jobs)}
+        for f in as_completed(futs):
+            left[job_of[f][0]] -= 1
+            flush()
+        flush()                           # no configs at all: empty scores.json per repeat, as before
+    except BaseException:
+        with lock:
+            stop["all"] = True
+        raise
+    finally:
+        ex.shutdown(wait=True)
+    for f in futs:                        # the first failure in job order, as ex.map raised it before
+        f.result()
 
 
 def main(argv=None):
@@ -652,6 +885,9 @@ def main(argv=None):
     ap.add_argument("--w3-runs", nargs="*", default=[], help="w3-picks: w3n1=DIR w3n2=DIR [w3n3=DIR]")
     ap.add_argument("--ref-runs", nargs="*", default=[], help="preview: LABEL=DIR runs shown for reference")
     ap.add_argument("--out", default=None, help="preview: also write the markdown here")
+    ap.add_argument("--pause", action="append", default=[],
+                    help="summary (2026-12-12): START/END not counted in the method runs' GPU-hours of the post hoc "
+                         "archive section, as gpu_hours.py --pause")
     a = ap.parse_args(argv)
     run = Path(a.run_dir).resolve()
     tag = a.tag if a.tag is not None else ("w3" if a.cmd.startswith("w3-") else "")
@@ -683,7 +919,8 @@ def main(argv=None):
             Path(a.out).write_text(md + "\n")
         print(md)
     else:
-        print(summary(run, tag=tag, no_b5a=a.no_b5a))
+        from edit_code.extra.gpu_hours import parse_pause
+        print(summary(run, tag=tag, no_b5a=a.no_b5a, pauses=[parse_pause(x) for x in a.pause]))
 
 
 if __name__ == "__main__":

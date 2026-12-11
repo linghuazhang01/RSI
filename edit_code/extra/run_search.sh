@@ -9,6 +9,13 @@
 #                                         # needs optuna in $PY's environment                         -> tpe2_s*/
 #                                         # (tpe2 since 2026-12-08: duplicates ignored + random fill; the first
 #                                         # runs stay in tpe_s*/ and are not resumed)
+#   edit_code/extra/run_search.sh arch    # (2026-12-11, post hoc, descriptive) archive + non-LLM proposer
+#                                         # (archive_search.py): from the BF16 start like the method, 5 gens x 8 = 40
+#                                         # full evaluations                                           -> arch_s*/
+#                                         # (2026-12-12, review) compared at equal evaluations and rounds (40 = 5 x 8,
+#                                         # the method's): no GPU-hour cap by default, like B6 (evals); GPU_HOURS=<h>
+#                                         # set explicitly adds --gpu-hours <h> (a seed stopped by it is labelled and
+#                                         # left out of the arch seed mean)
 #   GPU_HOURS=48 edit_code/extra/run_search.sh gpu     # the equal-GPU-hour EvoPress-style arm at the same 48 GPU-h
 #   SEEDS="0 1 2" edit_code/extra/run_search.sh matched   # (2026-12-07) the EvoPress-style search once per seed, stopped at
 #                                         # the method's GPU-hours: writes b5b_s*/best_gpuh.json from the b5a_s* run
@@ -18,7 +25,7 @@
 # evaluation. B5(b)'s budget: gpu_hours.py over N1-N3
 # (all three must have finished generation 5); GPU_HOURS_ARGS passes e.g. "--pause START/END" for N3's stop.
 source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
-WHAT="${1:?usage: run_search.sh <evals|gpu|matched|tpe>}"
+WHAT="${1:?usage: run_search.sh <evals|gpu|matched|tpe|arch>}"
 SEEDS="${SEEDS:-0 1 2}"
 need_run
 need_idle_gpus
@@ -96,6 +103,17 @@ b=json.load(open(sys.argv[1])); sys.exit(0 if float(b.get('gpu_hours') or 0) >= 
       "$PY" -I edit_code/extra/search_baseline.py --run-dir "$R" --gpus "$GPUS" --proposer solver_tpe --start uniform \
         --gens 5 --per-gen 8 --gpu-hours "${GPU_HOURS:-48}" --seed "$s" --name "tpe2_s$s" 2>&1 | tee -a "$X/logs/tpe2_s$s.log"
     done ;;
-  *) die "argument must be evals, gpu, matched or tpe" ;;
+  arch)
+    # (2026-12-11) archive + non-LLM proposer: archive_search.py (settings and ARCHIVE_VER fixed before its first run;
+    # a directory of another version is refused). --start bf16: from BF16 like the method (40 evaluations)
+    # (2026-12-12, review) the comparison is at equal evaluations and rounds (5 x 8 = 40): no --gpu-hours unless
+    # GPU_HOURS is set explicitly (a default cap below the method's GPU-hours could stop a seed before generation 5)
+    GH=(); [ -n "${GPU_HOURS:-}" ] && GH=(--gpu-hours "$GPU_HOURS")
+    for s in $SEEDS; do
+      say "Archive-evo seed $s (5 generations x 8 from the BF16 start, $([ -n "${GPU_HOURS:-}" ] && echo "at most $GPU_HOURS GPU-h" || echo "no GPU-hour cap"))"
+      "$PY" -I edit_code/extra/search_baseline.py --run-dir "$R" --gpus "$GPUS" --proposer archive_evo --start bf16 \
+        --gens 5 --per-gen 8 ${GH[@]+"${GH[@]}"} --seed "$s" --name "arch_s$s" 2>&1 | tee -a "$X/logs/arch_s$s.log"
+    done ;;
+  *) die "argument must be evals, gpu, matched, tpe or arch" ;;
 esac
 say "done"

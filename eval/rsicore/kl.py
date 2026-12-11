@@ -154,3 +154,101 @@ def token_kl(ref_cache: Path, endpoints, served_name: str, texts: list[str], top
         ntok += len(kls)
     return {"mean": sum(per_text) / len(per_text) if per_text else 0.0, "token_mean": tot / ntok if ntok else 0.0,
             "per_text": per_text, "n_positions": n_pos, "n_texts": len(texts), "n_tokens": ntok, "top_k": top_k}
+
+
+# ------------------------------------------------------------------------------------------------ (2026-12-11)
+# Charge-free scoring path (final_compare.score only). token_kl above is unchanged and still used by the method
+# runs, the search baselines, score_configs and report_kl: those paths run inside charged GPU-hour windows, and a
+# speed-up there would change an arm's charged GPU-h mid-study (performance audit of 2026-12-11, finding 3).
+_REF_MEMO: dict = {}                 # resolved path -> (_ref_key, parsed reference dict)
+_REF_PATH_LOCKS: dict = {}
+_REF_MEMO_LOCK = threading.Lock()
+
+
+def _ref_key(p: Path):
+    # 2026-12-12 (review): + device, inode and ctime, so an atomic replacement (os.replace) by a file of the same size
+    # and mtime is seen as another version
+    st = p.stat()
+    return (str(p), st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino, st.st_ctime_ns)
+
+
+def load_reference(ref_cache: Path) -> dict:
+    """(2026-12-11) _load(ref_cache), parsed once per process and file version: memoised by (resolved path, size,
+    mtime_ns), so the up to ~350 (config, set) calls of a final scoring parse each set's ref.jsonl once instead of
+    once per call (several hundred MB of JSON each; before, up to 8 threads re-parsed it at the same time under the
+    GIL). A file that changes (other size or mtime) is parsed again. Concurrent first calls for one path wait for one
+    parse. The returned dict is shared: callers must not mutate it (token_kl / token_kl_streamed only read it). The
+    content is exactly _load's (same parser, same records), so every KL computed from it is bitwise the same."""
+    p = Path(ref_cache).resolve()
+    if not p.exists():
+        return _load(p)
+    with _REF_MEMO_LOCK:
+        plock = _REF_PATH_LOCKS.setdefault(str(p), threading.Lock())
+    # 2026-12-12 (review): every _REF_MEMO access under _REF_MEMO_LOCK (clear_reference_memo clears under it); a file
+    # removed between exists() and stat() reads as missing: its memo entry is dropped and {} returned, as _load does
+    with plock:
+        try:
+            key = _ref_key(p)
+        except FileNotFoundError:
+            with _REF_MEMO_LOCK:
+                _REF_MEMO.pop(str(p), None)
+            return {}
+        with _REF_MEMO_LOCK:
+            got = _REF_MEMO.get(str(p))
+        if got is not None and got[0] == key:
+            return got[1]
+        d = _load(p)
+        try:
+            same = _ref_key(p) == key       # not rewritten while it was parsed: safe to keep
+        except FileNotFoundError:
+            same = False
+        with _REF_MEMO_LOCK:
+            if same:
+                _REF_MEMO[str(p)] = (key, d)
+            else:
+                _REF_MEMO.pop(str(p), None)
+        return d
+
+
+def clear_reference_memo() -> None:
+    """(2026-12-11) Drop every memoised reference (tests; or to free the memory after a scoring pass)."""
+    with _REF_MEMO_LOCK:
+        _REF_MEMO.clear()
+
+
+def _text_kls(rpos: list, start: int, cpos: list) -> list:
+    """The per-position KL list of one text, exactly as token_kl's loop computes it."""
+    L = min(len(rpos), len(cpos))
+    return [_kl_position(rpos[j][0], rpos[j][1], dict(zip(cpos[j][0], cpos[j][1])))
+            for j in range(max(1, start), L) if rpos[j][0]]
+
+
+def token_kl_streamed(ref_cache: Path, endpoints, served_name: str, texts: list, top_k: int = 20) -> dict:
+    """(2026-12-11) token_kl with the same result, bit for bit (edit_code/tests/test_speedups.py compares the two):
+      - the reference is load_reference(ref_cache) (memoised parse) instead of a fresh _load per call;
+      - each text's per-position KL list is computed in the request worker as soon as its response arrives, and the
+        response (top-k dicts of every position) is dropped right away, instead of holding every response of the
+        call (~2-3 GB of parsed JSON per 256-trace set) until the last one arrives and then looping over all of them.
+    Unchanged: the request stream (the same texts, one /completions request each, spread round-robin over the
+    endpoints by _spread with the same worker count), the same _kl_position per position, the same per-text mean
+    sum(kls) / len(kls), and the totals accumulated in text order (tot += sum(kls), ntok += len(kls)), so the float
+    sums are the same operations in the same order."""
+    ref = load_reference(ref_cache)
+    missing = [t for t in texts if (_sha(t), top_k) not in ref]
+    if missing:
+        raise KeyError(f"{len(missing)} texts not in the reference cache {ref_cache} (top_k {top_k})")
+
+    def one(ep, t):
+        cpos = _prompt_logprobs(ep, served_name, t, top_k)
+        r = ref[(_sha(t), top_k)]
+        kls = _text_kls(r["pos"], int(r.get("n_prompt") or 0), cpos)
+        return sum(kls), len(kls)
+    got = _spread(endpoints, one, texts)
+    per_text, n_pos, tot, ntok = [], [], 0.0, 0
+    for s, n in got:
+        per_text.append(s / n if n else 0.0)
+        n_pos.append(n)
+        tot += s
+        ntok += n
+    return {"mean": sum(per_text) / len(per_text) if per_text else 0.0, "token_mean": tot / ntok if ntok else 0.0,
+            "per_text": per_text, "n_positions": n_pos, "n_texts": len(texts), "n_tokens": ntok, "top_k": top_k}

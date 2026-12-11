@@ -34,6 +34,12 @@ Proposers
                generation interrupted before it finished is lost on resume (counted short, i.e. in the baseline's
                favour). (2026-12-05, F4) the --keep full evaluations of a generation run side by side on the run's
                slots (Problem.kl_parallel, as the method's gate does), not one slot each with six idle.
+  archive_evo  (2026-12-11, post hoc, descriptive) an archive + non-LLM proposer: from the BF16 start like the method
+               (nothing scored before generation 1; generation 1 = the editor's solver tool, default and random
+               arguments), then rank-weighted parents from the archive's top, block crossover and block mutations
+               (depth ranges x component families), repair + fill to the exact budget, dedupe against everything
+               scored. Settings, the version tag (search.json "archive_ver") and the outputs: edit_code/extra/
+               archive_search.py. --start defaults to bf16 for it (the only start it takes); 40 evaluations, not 41.
 --start: solver_default | uniform | a config file. uniform (2026-12-05, F3) = the run's own Q_0
 (baseline/q0/record.json), so a W3 run starts at its W3 Q_0; on a W4 run this is the same config (same hash) as the
 uniform W4 g128 GPTQ start used before; only without a Q_0 record is uniform W4 g128 built. Resumable: rerunning the
@@ -108,8 +114,10 @@ def main(argv=None):
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--gpus", required=True)
     ap.add_argument("--name", required=True)
-    ap.add_argument("--proposer", choices=["evo", "tool_random", "evopress", "solver_tpe"], required=True)
-    ap.add_argument("--start", default="uniform", help="uniform (Q_0, the default) | solver_default | <config.json>")
+    ap.add_argument("--proposer", choices=["evo", "tool_random", "evopress", "solver_tpe", "archive_evo"],
+                    required=True)
+    ap.add_argument("--start", default=None, help="uniform (Q_0, the default) | solver_default | <config.json>; "
+                    "archive_evo: bf16 (its default and only start)")
     ap.add_argument("--gens", type=int, default=5)
     ap.add_argument("--per-gen", type=int, default=8)
     ap.add_argument("--max-moves", type=int, default=4, help="evo: level switches per child, 1..max")
@@ -127,8 +135,13 @@ def main(argv=None):
                     help="stop when the charged GPU-hours (wall clock x GPUs, generations 1..) reach this; "
                          "best_gpuh.json = the incumbent of the last generation within it")
     a = ap.parse_args(argv)
+    if a.start is None:      # (2026-12-11) unset: uniform as before; archive_evo starts like the method (BF16)
+        a.start = "bf16" if a.proposer == "archive_evo" else "uniform"
     if a.proposer == "evopress":
         return evopress(a)
+    if a.proposer == "archive_evo":                  # (2026-12-11) its own loop: edit_code/extra/archive_search.py
+        from edit_code.extra.archive_search import search
+        return search(a, open_run=open_run, make_problem=make_problem)
 
     from edit_code.allocation import solve_allocation
     from edit_code.common import read_json, write_json
