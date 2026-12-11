@@ -101,7 +101,21 @@ def summarize(task, records: list[dict], extra: dict) -> dict:
 
 
 def update_summary(run_dir: Path, task_name: str, entry: dict):
-    p = run_dir / "summary.json"
-    cur = json.load(open(p)) if p.exists() else {}
-    cur[task_name] = entry
-    json.dump(cur, open(p, "w"), indent=1, sort_keys=True, default=str)
+    """Read-modify-write of <run_dir>/summary.json. (2026-12-12) under an exclusive lock (summary.json.lock) and
+    written atomically (temp file + rename): several tasks of one model may finish at the same time (run_eval.py
+    --tasks-parallel, or several run_eval.py processes on one output directory), and a reader (the accuracy queue's
+    completeness check) never sees a half-written file. Same content and formatting as before."""
+    import fcntl
+    import os
+    p = Path(run_dir) / "summary.json"
+    with open(p.with_name("summary.json.lock"), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            cur = json.load(open(p)) if p.exists() else {}
+            cur[task_name] = entry
+            tmp = p.with_name(f"summary.json.{os.getpid()}.tmp")
+            with open(tmp, "w") as f:
+                json.dump(cur, f, indent=1, sort_keys=True, default=str)
+            os.replace(tmp, p)
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)

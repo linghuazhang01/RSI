@@ -11,7 +11,9 @@
 #   curves    (2026-12-11, not in the default STEPS) CPU: proposal_curves.py on the fix1 N1-N3 and every search
 #             baseline with a search.json (selection set only) -> $X/proposal_curves_fix1/
 #   freeze    (2026-12-11, not in the default STEPS) CPU: freeze_manifest.py freeze for VER=fix1 with run_final.sh's
-#             inputs (NO_B5A, ACC_N, REPEATS (default 3, run_final.sh's) from the environment; FREEZE_ARGS e.g.
+#             inputs (NO_B5A, ACC_N (default "1 2 3" since 2026-12-12), ACC_BASELINES (2026-12-12, default all:
+#             which search-baseline seeds run_accuracy.sh evaluates, fixed here before unblinding), REPEATS
+#             (default 3, run_final.sh's) from the environment; FREEZE_ARGS e.g.
 #             --allow-dirty, --no-accuracy) -> $X/freeze_fix1.json. (2026-12-11, review) It refuses without
 #             accuracy_tasks.txt / accuracy_margins.json unless FREEZE_ARGS=--no-accuracy.
 #             Run it before run_final.sh, after every baseline seed to be judged has finished: run_final.sh refuses
@@ -154,7 +156,8 @@ for step in $STEPS; do
       [ "${NO_B5A:-0}" = 1 ] && NB=(--no-b5a)
       # shellcheck disable=SC2086
       "$PY" -I edit_code/extra/freeze_manifest.py freeze --run-dir "$R" --method-runs "${MR[@]}" ${E[@]+"${E[@]}"} \
-        --tag "$VER" ${NB[@]+"${NB[@]}"} --acc-n "${ACC_N:-1}" --repeats "${REPEATS:-3}" ${FREEZE_ARGS:-} || \
+        --tag "$VER" ${NB[@]+"${NB[@]}"} --acc-n "${ACC_N:-1 2 3}" --acc-baselines "${ACC_BASELINES:-all}" \
+        --repeats "${REPEATS:-3}" ${FREEZE_ARGS:-} || \
         die "freeze failed (see above)"
       say "freeze done: $X/freeze_$VER.json (run_final.sh verifies it before scoring)" ;;
     w3freeze)

@@ -18,13 +18,37 @@ families), its own paired hierarchical bootstrap CI and two-sided p-value, Holm 
   --margins F         (final step; the reference is Q_0) W4 non-inferiority per family: one-sided bootstrap p of
                       'difference <= -m', Holm over the families with a margin at alpha 0.025 (one family alone = the
                       95% CI lower bound > -m); families with m = null are descriptive
+
+2026-12-12 (run_accuracy.sh final: search baselines get accuracy, descriptive only). Everything above is printed
+first and unchanged (the registered S4 block: same models, same numbers, same bytes). Then, when --descriptive or
+--desc-status is given, a clearly labelled post hoc block: per baseline seed (--descriptive NAME=DIR) and per baseline
+kind (mean of its seeds; kind = NAME without _s<k>) the avg@n accuracy per family and the paired differences to Q_0
+(the reference, first --ref) and to the method runs' mean of seeds (--desc-method names among --ref: per problem the
+mean over the runs), each with a 95% hierarchical bootstrap CI (problems resampled, then samples within each problem
+and model; --desc-boot draws, default 2000); no p-values, no Holm, no margins. --desc-status FILE (acc_queue.py select
+output) adds every baseline the mode did not evaluate ('not evaluated (ACC_BASELINES=<mode>)' with its report-set
+heldout_math KL), seeds without a picked config and kinds that were not run, so nothing disappears silently.
+Layout check: every compared directory's layout (provenance.json 'layout', else layout.json, else unrecorded = the
+pre-2026-12-12 eval_tasks.sh: one model data parallel on all GPUs, tasks one after another) is compared; a WARNING is
+printed at the very end (and on stderr) when they differ. Outputs are draws under batch-dependent numerics either
+way (run_accuracy.sh's header): a layout difference is not a bias, but the results are not byte-reproducible.
+(audit) A record with status generation_failed (the grader scored the failed generation 0) is refused: such a problem
+must be re-generated, never counted as wrong (--allow-failed-generations restores the old counting; audit 2: then a
+WARNING with the per-model, per-task counts is printed before and after the table and on stderr, to be reported in
+the paper). Results without failed generations give the same bytes as before. Early-stopped archive seeds (status note 'stopped before generation
+5') keep their own row but stay out of the kind mean.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import random
+import sys
 from pathlib import Path
+
+
+ALLOW_FAILED = [False]          # 2026-12-12 (audit): --allow-failed-generations (old behaviour: they count as 0)
+FAILED = {}                     # (audit 2) {(dir, task): records with a failed generation} counted under that flag
 
 
 def load(d: Path, task: str) -> dict[str, list[float]]:
@@ -32,10 +56,18 @@ def load(d: Path, task: str) -> dict[str, list[float]]:
     if not p.exists():
         raise SystemExit(f"{p} not found")
     out = {}
+    FAILED.pop((str(d), task), None)   # 2026-12-12 (audit 3): a directory loaded twice (--ref and --descriptive) counts once
     for line in p.read_text().splitlines():
         if not line.strip():
             continue
         r = json.loads(line)
+        if r.get("status") == "generation_failed" and not ALLOW_FAILED[0]:
+            # 2026-12-12 (audit): a failed generation is recorded with score 0; it must never count as a wrong answer
+            raise SystemExit(f"{p}: problem {r.get('id', r.get('prompt_id'))} has a failed generation (status "
+                             "generation_failed, scored 0 by the grader): rerun that model's evaluation (only the "
+                             "failed requests are re-sent); run_accuracy.sh errors counts them")
+        if r.get("status") == "generation_failed":
+            FAILED[(str(d), task)] = FAILED.get((str(d), task), 0) + 1
         s = r.get("sample_scores") or r.get("scores")
         if s is None:
             s = r.get("score")
@@ -101,6 +133,166 @@ def halfwidth(dm: dict, dr: dict, keys: list, samples: int | None = None) -> flo
     return 100 * 1.96 * ((vbet + vwin) / n) ** 0.5
 
 
+def boot_group_diff(ga: list, gb: list, keys: list, rng: random.Random, n: int) -> list:
+    """(2026-12-12) paired hierarchical bootstrap of mean(group a) - mean(group b), points: problems resampled, then
+    samples within each problem for every model; a group's value of a problem = the mean over its models. gb may be
+    empty (then the draws are group a's accuracy)."""
+    out = []
+    for _ in range(n):
+        tot = 0.0
+        for _k in range(len(keys)):
+            t, i = keys[rng.randrange(len(keys))]
+            va = sum(sum(x[rng.randrange(len(x))] for _ in x) / len(x) for x in (g[t][i] for g in ga)) / len(ga)
+            vb = (sum(sum(x[rng.randrange(len(x))] for _ in x) / len(x) for x in (g[t][i] for g in gb)) / len(gb)
+                  if gb else 0.0)
+            tot += va - vb
+        out.append(100 * tot / len(keys))
+    return sorted(out)
+
+
+def group_mean(gs: list, keys: list) -> float:
+    if not keys:                                   # (audit) no common problem: no number
+        return float("nan")
+    return 100 * sum(sum(sum(g[t][i]) / len(g[t][i]) for g in gs) / len(gs) for t, i in keys) / len(keys)
+
+
+def common_keys(gs: list, ts: list) -> list:
+    out = []
+    for t in ts:
+        ids = set(gs[0][t])
+        for g in gs[1:]:
+            ids &= set(g[t])
+        out += [(t, i) for i in sorted(ids)]
+    return out
+
+
+def read_status(path) -> list:
+    rows = []
+    for line in Path(path).read_text().splitlines():
+        if line.strip():
+            f = [("" if x == "-" else x) for x in (line.split("\t") + [""] * 6)[:6]]   # '-' = empty
+            rows.append({"name": f[0], "kind": f[1], "kl": f[2], "status": f[3], "config": f[4], "note": f[5]})
+    return rows
+
+
+def descriptive(a, data, tasks, ref, fams) -> list:
+    """(2026-12-12) the post hoc block (see the module docstring); returns its lines."""
+    desc = [(x.split("=", 1)[0], Path(x.split("=", 1)[1])) for x in (a.descriptive or [])]
+    dd = {name: {t: load(d, t) for t in tasks} for name, d in desc}
+    meth = [m for m in (a.desc_method or []) if m in data]
+    out = ["", "=" * 100,
+           "DESCRIPTIVE, POST HOC (2026-12-12): search-baseline accuracy.",
+           "NOT part of the registered S4 test above: no p-values, no Holm, no margins.",
+           f"avg@n per family (points); paired differences with 95% hierarchical bootstrap CIs ({a.desc_boot} draws: "
+           "problems, then samples)",
+           f"  vs {ref} = baseline - {ref};  vs method = baseline - mean of the method runs "
+           f"({', '.join(meth) or 'none given'}; per problem, mean over the runs)",
+           f"  baselines evaluated under ACC_BASELINES={a.desc_mode or '?'}; kind rows = mean of its evaluated seeds",
+           f"{'model':24s} {'family':13s} {'acc':>7s}   {'vs ' + ref + ' [95% CI]':26s} {'vs method [95% CI]':26s}"]
+    q0 = data[ref]
+    mg = [data[m] for m in meth]
+
+    def ci(ga, gb, keys, label):
+        if not keys:
+            return "n/a"
+        d = boot_group_diff(ga, gb, keys, random.Random(label), a.desc_boot)
+        n = len(d)
+        est = group_mean(ga, keys) - (group_mean(gb, keys) if gb else 0.0)
+        return f"{est:+6.2f} [{d[int(0.025 * n)]:+.2f}, {d[int(0.975 * n) - 1]:+.2f}]"
+
+    def rows(label, gs):
+        for f, ts in fams.items():
+            kq = common_keys(gs + [q0], ts)
+            km = common_keys(gs + mg, ts) if mg else []
+            acc = group_mean(gs, common_keys(gs, ts))
+            out.append(f"{label:24s} {f:13s} {acc:7.2f}   {ci(gs, [q0], kq, f'{label}:{f}:q0'):26s} "
+                       f"{ci(gs, mg, km, f'{label}:{f}:m') if mg else 'n/a':26s}")
+    if mg:
+        for f, ts in fams.items():
+            kq = common_keys(mg + [q0], ts)
+            out.append(f"{'method mean (' + str(len(mg)) + ')':24s} {f:13s} {group_mean(mg, common_keys(mg, ts)):7.2f}   "
+                       f"{ci(mg, [q0], kq, f'method:{f}:q0'):26s} {'-':26s}")
+    for name, _ in desc:
+        rows(name, [dd[name]])
+    st_rows = read_status(a.desc_status) if a.desc_status else []
+    stopped = {r["name"] for r in st_rows if "stopped before generation 5" in r["note"]}
+    kinds = {}
+    for name, _ in desc:
+        if name in stopped:                        # (audit) early-stopped archive seeds: own row, not in the mean
+            out.append(f"  ({name}: stopped before generation 5, picked from best.json; not in its kind mean)")
+            continue
+        kinds.setdefault(name.rsplit("_s", 1)[0], []).append(name)
+    for k, ns in kinds.items():
+        rows(f"{k} (mean of {len(ns)})", [dd[n] for n in ns])
+    if a.desc_status:
+        st = st_rows
+        ev = {name for name, _ in desc}
+        miss = [r for r in st if r["status"] in ("excluded", "no_pick") or (r["status"] == "evaluate"
+                                                                               and r["name"] not in ev)]
+        nr = [r for r in st if r["status"] == "not_run"]
+        if miss or nr:
+            out.append("Baselines without accuracy:")
+        for r in miss:
+            kl = f"report-set heldout_math KL {r['kl']}" if r["kl"] else "no report-set KL"
+            why = (f"not evaluated (ACC_BASELINES={a.desc_mode or '?'})" if r["status"] == "excluded" else
+                   f"no accuracy (no picked config: {r['note']})" if r["status"] == "no_pick" else
+                   "selected but no accuracy result given")
+            out.append(f"  {r['name']:22s} {why}; {kl}")
+        for r in nr:
+            out.append(f"  {r['name']:22s} not run ({r['note']})")
+    return [x.rstrip() for x in out]
+
+
+VLLM_LAYOUT_FLAGS = ("--max-model-len", "--gpu-memory-utilization", "--max-num-seqs", "--seed",
+                     "--tensor-parallel-size")
+
+
+def layout_of(d: Path):
+    """(2026-12-12) the evaluation layout of a result directory as a comparable tuple, or None (unrecorded)."""
+    def rj(p):
+        try:
+            return json.loads(p.read_text())
+        except (OSError, ValueError):
+            return None
+    lay = ((rj(d / "provenance.json") or {}).get("layout") or {}).get("eval") or rj(d / "layout.json")
+    if not lay:
+        return None
+    va = lay.get("vllm_args") or []
+    flags = tuple((f, va[va.index(f) + 1]) for f in VLLM_LAYOUT_FLAGS if f in va[:-1])
+    return (("data_parallel_size", lay.get("data_parallel_size")), ("tasks_parallel", lay.get("tasks_parallel")),
+            ("max_inflight_seqs", lay.get("max_inflight_seqs"))) + flags
+
+
+def layout_warning(dirs: list) -> list:
+    groups = {}
+    for name, d in dirs:
+        groups.setdefault(layout_of(d), []).append(name)
+    if len(groups) <= 1:
+        return []
+    out = ["", "WARNING (2026-12-12): the compared results were produced under different evaluation layouts "
+           "(batch composition differs, so outputs are not byte-reproducible across them; not a bias):"]
+    for k, ns in groups.items():
+        desc = ("unrecorded (before 2026-12-12: one model data parallel on all GPUs, tasks one after another)"
+                if k is None else ", ".join(f"{a}={b}" for a, b in k))
+        out.append(f"  {', '.join(ns)}: {desc}")
+    return out
+
+
+def failed_warning(named: list) -> list:
+    """(2026-12-12, audit 2) --allow-failed-generations: per model and task the records whose failed generation was
+    scored 0 (a wrong answer); empty when there are none. Must be reported in the paper when not empty."""
+    rows = []
+    named = list(dict.fromkeys((n, str(d)) for n, d in named))   # (audit 3) a model listed twice is reported once
+    for name, d in named:
+        for (dd, t), k in sorted(FAILED.items()):
+            if dd == str(d) and k:
+                rows.append(f"!!   {name:16s} {t:13s} {k} problem(s)")
+    if not rows:
+        return []
+    return ["!! WARNING --allow-failed-generations: records with a FAILED generation were scored 0 (counted as wrong "
+            "answers) below;", "!! these counts must be reported with the table (and in the paper):", *rows]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ref", nargs="+", required=True, help="name=dir ... (the first one is the reference)")
@@ -112,10 +304,23 @@ def main(argv=None):
     ap.add_argument("--superiority", default=None, help="(2026-12-09, W3 of paper_a_fix1.md) families, e.g. "
                     "aime,math500: per model 'improved' only when every one has a 95%% lower bound > 0 vs the reference "
                     "and is rejected by Holm at 0.025 over the families of --tasks")
+    # 2026-12-12: the descriptive (post hoc) search-baseline block, printed after everything registered
+    ap.add_argument("--descriptive", nargs="*", default=None, help="NAME=DIR of baseline seeds (descriptive only)")
+    ap.add_argument("--desc-method", nargs="*", default=None, help="method-run names among --ref (mean of seeds)")
+    ap.add_argument("--desc-status", default=None, help="acc_queue.py select output (the 'not evaluated' rows)")
+    ap.add_argument("--desc-mode", default=None, help="ACC_BASELINES, for the labels")
+    ap.add_argument("--desc-boot", type=int, default=2000)
+    ap.add_argument("--allow-failed-generations", action="store_true",
+                    help="(2026-12-12, audit) count failed generations as 0 (the old behaviour) instead of refusing; "
+                    "(audit 2) the per-model, per-task counts are printed before and after the table and on stderr")
     a = ap.parse_args(argv)
+    ALLOW_FAILED[0] = a.allow_failed_generations
     models = [(x.split("=", 1)[0], Path(x.split("=", 1)[1])) for x in a.ref]
     tasks = a.tasks.split(",")
     data = {name: {t: load(d, t) for t in tasks} for name, d in models}
+    fw = failed_warning(models)
+    if fw:                                            # (audit 2) before the table, again at the end, and on stderr
+        print("\n".join(fw) + "\n")
     ref = models[0][0]
     rng = random.Random(0)
     print(f"{'model':16s} " + " ".join(f"{t:>8s}" for t in tasks) + f" {'all':>8s}   diff vs {ref} (95% CI) [P(below)]")
@@ -215,6 +420,17 @@ def main(argv=None):
             d = proj[f]
             print(f"  {f:13s} gap {d['gap_bf16_minus_q0']:+.2f}  m {mg[f]}  CI half-width now {d['halfwidth_now']:.2f}; "
                   "projected at samples/problem " + ", ".join(f"{k}: {v:.2f}" for k, v in d["halfwidth_at"].items()))
+    if a.descriptive is not None or a.desc_status:     # 2026-12-12: after the registered output, never before
+        print("\n".join(descriptive(a, data, tasks, ref, fams)))
+    named = models + [(x.split("=", 1)[0], Path(x.split("=", 1)[1])) for x in (a.descriptive or [])]
+    fw = failed_warning(named)
+    if fw:
+        print("\n".join(fw))
+        print("\n".join(fw), file=sys.stderr)
+    warn = layout_warning(named)
+    if warn:
+        print("\n".join(warn))
+        print("\n".join(warn), file=sys.stderr)
 
 
 if __name__ == "__main__":

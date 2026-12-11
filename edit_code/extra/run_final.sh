@@ -48,9 +48,11 @@ if fin "$E4C_D" 1; then E+=(--e4c-run "$E4C_D"); fi
 # STEPS=freeze run_fix1_round.sh) must match these exact inputs -- picks and their config hashes, git state, accuracy
 # counts and margins, ACC_N, prereg hashes, VER / NO_B5A -- or nothing is picked or scored. (2026-12-11, review)
 # REPEATS is pinned too (load_scores averages every repeat directory it finds): another REPEATS, or a report-set
-# directory of a repeat above the frozen count, fails verify
+# directory of a repeat above the frozen count, fails verify. (2026-12-12) ACC_N defaults to "1 2 3" and ACC_BASELINES (default all, run_accuracy.sh's
+# baseline selection rule) is pinned as well
 "$PY" -I edit_code/extra/freeze_manifest.py verify --run-dir "$R" --method-runs "${MR[@]}" ${E[@]+"${E[@]}"} \
-  ${FT[@]+"${FT[@]}"} ${NB[@]+"${NB[@]}"} --acc-n "${ACC_N:-1}" --repeats "$REPEATS" || \
+  ${FT[@]+"${FT[@]}"} ${NB[@]+"${NB[@]}"} --acc-n "${ACC_N:-1 2 3}" --acc-baselines "${ACC_BASELINES:-all}" \
+  --repeats "$REPEATS" || \
   die "no matching freeze manifest (see above): create it BEFORE any report-set scoring with freeze_manifest.py freeze and the same arguments (VER=fix1: STEPS=freeze edit_code/extra/run_fix1_round.sh)"
 "$PY" -I edit_code/extra/final_compare.py picks --run-dir "$R" --method-runs "${MR[@]}" ${E[@]+"${E[@]}"} \
   ${FT[@]+"${FT[@]}"} ${NB[@]+"${NB[@]}"}

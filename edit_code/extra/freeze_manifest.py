@@ -2,12 +2,13 @@
 report-set scoring, and checked by run_final.sh before it scores anything. CPU only; no report-set file is read.
 
     python -I edit_code/extra/freeze_manifest.py freeze --run-dir $R --method-runs n1=DIR n2=DIR n3=DIR \
-        [--e4b-run D] [--e4c-run D] [--tag fix1] [--no-b5a] [--acc-n "1"] [--repeats 3] [--utc 2026-12-11T08:00:00Z] \
+        [--e4b-run D] [--e4c-run D] [--tag fix1] [--no-b5a] [--acc-n "1 2 3"] [--acc-baselines all] [--repeats 3] \
+        [--utc 2026-12-11T08:00:00Z] \
         [--allow-dirty] [--no-accuracy] [--force]     -> $R/extra/freeze_<tag>.json (no tag: freeze_registered.json)
     python -I edit_code/extra/freeze_manifest.py verify <the same arguments>
         -> exit 0 when everything recomputes to the frozen values; else exit 1 with a readable diff
     python -I edit_code/extra/freeze_manifest.py verify --run-dir $R [--tag fix1] --acc-n "$ACC_N" --accuracy-step \
-        --acc-runs n1=DIR [...] --acc-configs b4c_best=FILE [...]
+        --acc-baselines "$ACC_BASELINES" --acc-runs n1=DIR [...] --acc-configs b4c_best=FILE [...]
         -> run_accuracy.sh final: the method runs, E4b / E4c, NO_B5A and REPEATS are read from the manifest itself
            (run_final.sh verified them against its own inputs); fails as well when the manifest pins no accuracy
            inputs (frozen with --no-accuracy, or without the margins). (2026-12-12, review) --acc-runs / --acc-configs:
@@ -43,7 +44,14 @@ The manifest records
               distilled recipe, the B5 / B6 seeds, the post hoc Solver-TPE and archive-search seeds that are present,
               E4b / E4c and the original-prompt run (generations 5 and 10); the registered names that are absent and the
               roles without any pick are listed.
-  accuracy    accuracy_tasks.txt (its content), the sha256 of accuracy_margins.json, ACC_N. (2026-12-11, review) freeze
+  accuracy    accuracy_tasks.txt (its content), the sha256 of accuracy_margins.json, ACC_N (default "1 2 3" since
+              2026-12-12), ACC_BASELINES (2026-12-12: which search-baseline seeds get descriptive accuracy, a rule
+              fixed before unblinding: all / none / best / best-per-kind / top:K; run_accuracy.sh applies it
+              mechanically from the report-set KL; verify --accuracy-step refuses another mode or another NO_B5A
+              (version.NO_B5A), refuses an evaluated config that is not the frozen candidate's, and (audit)
+              recomputes the baseline selection itself from the frozen mode / NO_B5A and the heldout_math scores of
+              exactly the frozen repeats, requiring the picked config of every frozen baseline candidate and the same
+              set as the step evaluates: check_selection). (2026-12-11, review) freeze
               refuses when accuracy_tasks.txt or accuracy_margins.json is missing, unless --no-accuracy (recorded:
               run_accuracy.sh final then refuses, since nothing about the accuracy step was pinned before unblinding);
               run_accuracy.sh final runs `verify --accuracy-step` with its ACC_N before any evaluation.
@@ -216,7 +224,7 @@ W3_ACC_RUNS = "w3n1 w3n2"                                     # run_accuracy.sh 
 
 
 def snapshot(run: Path, method_runs: list[str], e4b: str | None, e4c: str | None, tag: str, no_b5a: bool,
-             acc_n: str, repeats: int = 3) -> dict:
+             acc_n: str, repeats: int = 3, acc_baselines: str = "all") -> dict:
     """Everything the manifest pins, recomputed from the files (verify compares two snapshots)."""
     run = guard(guard(run).resolve())
     X = run / "extra"
@@ -245,7 +253,8 @@ def snapshot(run: Path, method_runs: list[str], e4b: str | None, e4c: str | None
         "pick_notes": [x for x in buf.getvalue().splitlines() if x.strip()],
         "accuracy": {"tasks_txt": tasks, "tasks_used": tasks.splitlines()[0] if tasks else None,
                      "margins_sha256": sha256_file(X / "accuracy_margins.json"),
-                     "acc_n": " ".join(str(acc_n or "1").split())},
+                     "acc_n": " ".join(str(acc_n or "1 2 3").split()),
+                     "acc_baselines": acc_baselines},
         "scoring": {"repeats": int(repeats)},
         "prereg": {"delta": (pre.get("criteria") or {}).get("delta"), "paper_a_json_sha256": sha256_file(PREREG),
                    "paper_a_fix1_md_sha256": sha256_file(PREREG_FIX1)},
@@ -341,7 +350,7 @@ def take_snapshot(a, *, method_runs=None, e4b=None, e4c=None, no_b5a=None, repea
         return snapshot_w3(Path(a.run_dir), a.w3_runs if w3_runs is None else w3_runs, a.w3_ver, a.acc_dir, reps)
     return snapshot(Path(a.run_dir), a.method_runs if method_runs is None else method_runs,
                     a.e4b_run if method_runs is None else e4b, a.e4c_run if method_runs is None else e4c,
-                    tag_of(a), a.no_b5a if no_b5a is None else no_b5a, a.acc_n, reps)
+                    tag_of(a), a.no_b5a if no_b5a is None else no_b5a, a.acc_n, reps, a.acc_baselines)
 
 
 def freeze(a) -> int:
@@ -438,6 +447,90 @@ def check_evaluated(man: dict, acc_runs: list[str], acc_configs: list[str], w3: 
     return probs
 
 
+BASELINE_KINDS = ("b6", "b5b", "b5a", "tpe2", "arch")     # 2026-12-12: acc_queue.KINDS (search baselines with accuracy)
+
+
+def is_baseline(name: str) -> bool:
+    return any(name.startswith(k + "_s") for k in BASELINE_KINDS)
+
+
+def check_selection(man: dict, a, run: Path, tag: str) -> list[str]:
+    """(2026-12-12, audit) run_accuracy.sh final's baseline set, recomputed here from the frozen inputs and compared
+    with what it is about to evaluate (--acc-configs): NO_B5A must be the frozen one; --acc-configs must be given;
+    the heldout_math report-set scoring directories must be exactly <prefix>_heldout_math_r1..r<frozen REPEATS>, each
+    with scores.json; every frozen baseline candidate (kinds b6 / b5b / b5a / tpe2 / arch) must have its picked
+    config configs/<prefix>/<name>.json with the frozen hash and, when the frozen ACC_BASELINES ranks it (best: b6 and
+    b5a unless NO_B5A; best-per-kind / top:K: every kind; all / none: none; audit 2), a KL row in every repeat; then acc_queue.select() with the frozen mode and NO_B5A must give exactly the baseline names of
+    --acc-configs. This reads the heldout_math scores.json files (written by run_final.sh after the freeze; the
+    accuracy step runs after it), never anything under report_kl/ or report_sets/."""
+    from edit_code.extra import acc_queue as AQ
+    probs = []
+    frozen_nb = bool((man.get("version") or {}).get("NO_B5A"))
+    if bool(a.no_b5a) != frozen_nb:
+        probs.append(f"  ! accuracy: NO_B5A={'1' if a.no_b5a else 'unset'} now, frozen "
+                     f"{'1' if frozen_nb else 'unset'}")
+    if not a.acc_configs:
+        probs.append("  ! accuracy: no --acc-configs (run_accuracy.sh final passes every config it evaluates)")
+        return probs
+    mode = (man.get("accuracy") or {}).get("acc_baselines") or "all"
+    X = run / "extra"
+    P = FC.prefix(tag)
+    reps = int((man.get("scoring") or {}).get("repeats") or 0)
+    want = [f"{P}_heldout_math_r{i}" for i in range(1, reps + 1)]
+    have = sorted(p.name for p in X.glob(f"{P}_heldout_math_r*"))
+    if have != sorted(want):
+        probs.append(f"  ! accuracy: heldout_math scoring directories {have or 'none'} != exactly {want} (frozen "
+                     f"REPEATS {reps}): the baseline selection needs every frozen repeat and nothing else")
+        return probs
+    rows = {}
+    for w in want:
+        f = X / w / "scores.json"
+        if not f.is_file():
+            probs.append(f"  ! accuracy: {f.relative_to(run)} missing")
+            continue
+        for r in json.loads(guard(f).read_text()).get("rows", []):
+            if r.get("kl") is not None:
+                rows.setdefault(r["cid"], set()).add(w)
+    if probs:
+        return probs
+    cands = man.get("candidates") or {}
+
+    def ranked(n):    # (audit 2) the candidates the frozen mode ranks by KL: best = the old rule's b6_ (+ b5a_ unless
+        if mode in ("all", "none"):                     # NO_B5A); best-per-kind / top:K = every kind; all / none: none
+            return False
+        if mode == "best":
+            return n.startswith(("b6_",) if frozen_nb else ("b5a_", "b6_"))
+        return True
+    for n in sorted(c for c in cands if is_baseline(c)):
+        cf = X / "configs" / P / f"{n}.json"
+        if not cf.is_file():
+            probs.append(f"  ! accuracy: frozen baseline candidate {n} has no picked config {cf.relative_to(run)}")
+            continue
+        d = json.loads(guard(cf).read_text())
+        if config_hash(d) != cands[n].get("config_hash"):
+            probs.append(f"  ! accuracy: {cf.relative_to(run)} config hash != the frozen candidate's")
+        if ranked(n) and rows.get(n, set()) != set(want):
+            probs.append(f"  ! accuracy: frozen baseline candidate {n} lacks a heldout_math KL row in "
+                         f"{sorted(set(want) - rows.get(n, set()))} (ACC_BASELINES={mode} ranks by it)")
+    if probs:
+        return probs
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        sel = AQ.select(X, P, mode, frozen_nb)
+    chosen = {r["name"] for r in sel if r["status"] == "evaluate"}
+    ev = {n for n in label_map(a.acc_configs) if is_baseline(n)}
+    if chosen != ev:
+        probs.append(f"  ! accuracy: ACC_BASELINES={mode} selects {sorted(chosen)}, the step evaluates "
+                     f"{sorted(ev)}")
+    return probs
+
+
+def valid_acc_baselines(mode: str) -> bool:
+    """acc_queue.valid_mode (top:K: K >= 1 without leading zeros)."""
+    import re
+    return mode in ("all", "none", "best", "best-per-kind") or bool(re.fullmatch(r"top:[1-9][0-9]*", mode or ""))
+
+
 def verify(a) -> int:
     run = guard(guard(Path(a.run_dir)).resolve())
     tag = tag_of(a)
@@ -492,6 +585,8 @@ def verify(a) -> int:
         snap = take_snapshot(a)
     now = {**snap, "code": code_part(git_state()) if man.get("code") is not None else None,
            "allow_dirty": man.get("allow_dirty"), "no_accuracy": man.get("no_accuracy")}
+    if a.accuracy_step and not a.w3:          # 2026-12-12 (audit): the baseline set, recomputed from frozen inputs
+        probs += check_selection(man, a, run, tag)
     probs += diff({k: v for k, v in man.items()}, now)
     # 2026-12-12 (review): the manifest file's mtime is on the same filesystem clock as the outputs beside it
     t0 = min(parse_utc(man["frozen_at_utc"]).timestamp(), mp.stat().st_mtime) - MTIME_SKEW_S
@@ -524,7 +619,10 @@ def main(argv=None) -> int:
     ap.add_argument("--e4c-run", default=None)
     ap.add_argument("--tag", default="", help="VER (final_<tag>*); empty = the registered outputs")
     ap.add_argument("--no-b5a", action="store_true")
-    ap.add_argument("--acc-n", default="1", help="run_accuracy.sh's ACC_N (which method runs get accuracy)")
+    ap.add_argument("--acc-n", default="1 2 3", help="run_accuracy.sh's ACC_N (which method runs get accuracy; "
+                    "default '1 2 3' since 2026-12-12)")
+    ap.add_argument("--acc-baselines", default="all", help="(2026-12-12) run_accuracy.sh's ACC_BASELINES: all, none, "
+                    "best, best-per-kind or top:K (which search-baseline seeds get descriptive accuracy; pinned)")
     ap.add_argument("--utc", default=None, help="freeze time, YYYY-MM-DDTHH:MM:SSZ (default: now)")
     ap.add_argument("--repeats", type=int, default=3, help="run_final.sh's REPEATS (pinned; 2026-12-11)")
     ap.add_argument("--no-accuracy", action="store_true",
@@ -544,6 +642,8 @@ def main(argv=None) -> int:
     ap.add_argument("--acc-dir", default=None, help="--w3: the main run's extra/ (accuracy_tasks.txt)")
     ap.add_argument("--force", action="store_true", help="replace an existing manifest (before any report scoring)")
     a = ap.parse_args(argv)
+    if not valid_acc_baselines(a.acc_baselines):
+        raise SystemExit(f"[freeze] --acc-baselines {a.acc_baselines!r}: all, none, best, best-per-kind or top:K")
     return freeze(a) if a.cmd == "freeze" else verify(a)
 
 

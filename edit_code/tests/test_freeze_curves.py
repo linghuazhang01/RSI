@@ -256,6 +256,25 @@ def fake_run(d: Path) -> tuple[Path, list[str]]:
     return run, mr
 
 
+FAKE_BASELINES = {"b6_s0": dict(W3, note="b6 0"), "b6_s1": dict(W3, note="b6 1"), "b6_s2": dict(W3, note="b6 2"),
+                  "tpe2_s0": dict(W3, note="tpe2 0")}
+
+
+def acc_ready(run: Path, kls: dict | None = None, reps=(1, 2, 3), prefix="final_fix1") -> list[str]:
+    """(2026-12-12, audit) the state run_accuracy.sh final sees after run_final.sh on fake_run: the picked configs of
+    B4(c) and every baseline candidate, heldout_math scores of every repeat; returns the --acc-configs arguments of
+    ACC_BASELINES=all (with --no-b5a, as fake_run is frozen)."""
+    X = run / "extra"
+    wj(X / f"configs/{prefix}/b4c_best.json", W4)
+    for n, c in FAKE_BASELINES.items():
+        wj(X / f"configs/{prefix}/{n}.json", c)
+    kls = kls or {"b6_s0": 0.03, "b6_s1": 0.01, "b6_s2": 0.02, "tpe2_s0": 0.015}
+    for r in reps:
+        wj(X / f"{prefix}_heldout_math_r{r}/scores.json", {"rows": [{"cid": k, "kl": v} for k, v in kls.items()]})
+    return ["--no-b5a", "--acc-configs", f"b4c_best={X / f'configs/{prefix}/b4c_best.json'}",
+            *[f"{n}={X / f'configs/{prefix}/{n}.json'}" for n in FAKE_BASELINES]]
+
+
 class TestManifest(unittest.TestCase):
     def call(self, *args) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -381,10 +400,11 @@ class TestManifest(unittest.TestCase):
             # with the accuracy inputs frozen
             (X / "accuracy_tasks.txt").write_text("aime24:32 aime25:32 math500:4\n")
             self.assertEqual(self.call("freeze", *self.args(run, mr, "--force"))[0], 0)
+            acc += acc_ready(run)                         # 2026-12-12 (audit): after run_final.sh's scoring
             rc, out, err = self.call(*acc)
             self.assertEqual(rc, 0, err)
             rc, _, err = self.call("verify", "--run-dir", str(run), "--tag", "fix1", "--acc-n", "1 2 3",
-                                   "--accuracy-step")
+                                   "--accuracy-step", *acc_ready(run))
             self.assertEqual(rc, 1)
             self.assertIn("accuracy.acc_n", err)
             wj(X / "accuracy_margins.json", {"margins": {"aime": 0.01}})
@@ -479,9 +499,11 @@ class TestManifest(unittest.TestCase):
             d = Path(d)
             run, mr = fake_run(d)
             X = run / "extra"
-            self.assertEqual(self.call("freeze", *self.args(run, mr))[0], 0)
-            wj(X / "configs/final_fix1/b4c_best.json", W4)
-            acc = ["verify", "--run-dir", str(run), "--tag", "fix1", "--acc-n", "1", "--accuracy-step"]
+            # 2026-12-12: ACC_BASELINES=none here (no baseline config evaluated; 'all' is tested below)
+            self.assertEqual(self.call("freeze", *self.args(run, mr, "--acc-baselines", "none"))[0], 0)
+            acc_ready(run)
+            acc = ["verify", "--run-dir", str(run), "--tag", "fix1", "--acc-n", "1", "--accuracy-step",
+                   "--acc-baselines", "none", "--no-b5a"]
             rc, _, err = self.call(*acc, "--acc-runs", f"n1={d / 'N1'}", "--acc-configs",
                                    f"b4c_best={X / 'configs/final_fix1/b4c_best.json'}")
             self.assertEqual(rc, 0, err)
@@ -509,6 +531,116 @@ class TestManifest(unittest.TestCase):
             rc, _, err = self.call(*acc)
             self.assertEqual(rc, 1)
             self.assertIn("margins_sha256 missing", err)
+
+    def test_best_mode_ignores_kl_rows_of_unranked_kinds(self):
+        """(2026-12-12, audit 2, MAJOR 5) ACC_BASELINES=best ranks only b6_ (NO_B5A frozen): a tpe2_ seed without a
+        heldout_math KL row does not block the step; a b6_ seed without one still does; top:K needs every kind."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            run, mr = fake_run(d)
+            X = run / "extra"
+            self.assertEqual(self.call("freeze", *self.args(run, mr, "--acc-baselines", "best"))[0], 0)
+            acc_ready(run, kls={"b6_s0": 0.03, "b6_s1": 0.01, "b6_s2": 0.02, "tpe2_s0": None})
+            C = lambda n: f"{n}={X / 'configs/final_fix1' / (n + '.json')}"           # noqa: E731
+            acc = ["verify", "--run-dir", str(run), "--tag", "fix1", "--acc-n", "1", "--accuracy-step", "--no-b5a",
+                   "--acc-baselines", "best", "--acc-configs", C("b4c_best")]
+            rc, _, err = self.call(*acc, C("b6_s1"))
+            self.assertEqual(rc, 0, err)
+            acc_ready(run, kls={"b6_s0": None, "b6_s1": 0.01, "b6_s2": 0.02, "tpe2_s0": 0.015})
+            rc, _, err = self.call(*acc, C("b6_s1"))
+            self.assertEqual(rc, 1)
+            self.assertIn("frozen baseline candidate b6_s0 lacks a heldout_math KL row", err)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            run, mr = fake_run(d)
+            X = run / "extra"
+            self.assertEqual(self.call("freeze", *self.args(run, mr, "--acc-baselines", "top:2"))[0], 0)
+            acc_ready(run, kls={"b6_s0": 0.03, "b6_s1": 0.01, "b6_s2": 0.02, "tpe2_s0": None})
+            C = lambda n: f"{n}={X / 'configs/final_fix1' / (n + '.json')}"           # noqa: E731
+            rc, _, err = self.call("verify", "--run-dir", str(run), "--tag", "fix1", "--acc-n", "1", "--accuracy-step",
+                                   "--no-b5a", "--acc-baselines", "top:2", "--acc-configs", C("b4c_best"),
+                                   C("b6_s1"), C("b6_s2"))
+            self.assertEqual(rc, 1)
+            self.assertIn("frozen baseline candidate tpe2_s0 lacks a heldout_math KL row", err)
+
+    def test_acc_baselines_pinned_and_evaluated_baselines_checked(self):
+        """(2026-12-12) ACC_BASELINES is pinned (another mode refused by verify, also by run_final.sh's verify), an
+        evaluated baseline config must be the frozen candidate's; (audit) verify recomputes the selection itself:
+        another NO_B5A, a missing / extra repeat, a deleted picked config, a missing KL row, an empty --acc-configs
+        or a set other than the mode's selection are refused; an invalid mode is refused."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            run, mr = fake_run(d)
+            X = run / "extra"
+            self.assertEqual(self.call("freeze", *self.args(run, mr, "--acc-baselines", "top:2"))[0], 0)
+            man = json.loads((X / "freeze_fix1.json").read_text())
+            self.assertEqual(man["accuracy"]["acc_baselines"], "top:2")
+            rc, _, err = self.call("verify", *self.args(run, mr))                     # default 'all'
+            self.assertEqual(rc, 1)
+            self.assertIn("accuracy.acc_baselines", err)
+            self.assertEqual(self.call("verify", *self.args(run, mr, "--acc-baselines", "top:2"))[0], 0)
+            acc_ready(run)                                     # KL: b6_s1 0.01 < tpe2_s0 0.015 < b6_s2 < b6_s0
+            C = lambda n: f"{n}={X / 'configs/final_fix1' / (n + '.json')}"           # noqa: E731
+            acc = ["verify", "--run-dir", str(run), "--tag", "fix1", "--acc-n", "1", "--accuracy-step", "--no-b5a",
+                   "--acc-baselines", "top:2", "--acc-configs", C("b4c_best")]
+            self.assertEqual(self.call(*acc, C("b6_s1"), C("tpe2_s0"))[0], 0)
+            rc, _, err = self.call(*acc, C("b6_s1"))                                  # a subset: refused now
+            self.assertEqual(rc, 1)
+            self.assertIn("ACC_BASELINES=top:2 selects ['b6_s1', 'tpe2_s0'], the step evaluates ['b6_s1']", err)
+            rc, _, err = self.call(*acc, C("b6_s1"), C("b6_s2"))                      # another set
+            self.assertEqual(rc, 1)
+            rc, _, err = self.call(*[x for x in acc if x != "--no-b5a"], C("b6_s1"), C("tpe2_s0"))
+            self.assertEqual(rc, 1)
+            self.assertIn("NO_B5A=unset now, frozen 1", err)
+            rc, _, err = self.call(*acc[:-2])                                         # no --acc-configs at all
+            self.assertEqual(rc, 1)
+            self.assertIn("no --acc-configs", err)
+            rc, _, err = self.call(*acc[:-2], "--acc-baselines", "best", "--acc-configs", C("b4c_best"), C("b6_s1"))
+            self.assertEqual(rc, 1)
+            self.assertIn("accuracy.acc_baselines", err)                              # mode changed after freeze
+            # a missing repeat; an extra (non-canonical) repeat directory
+            (X / "final_fix1_heldout_math_r3/scores.json").rename(X / "r3.json")
+            rc, _, err = self.call(*acc, C("b6_s1"), C("tpe2_s0"))
+            self.assertIn("final_fix1_heldout_math_r3/scores.json missing", err)
+            (X / "r3.json").rename(X / "final_fix1_heldout_math_r3/scores.json")
+            (X / "final_fix1_heldout_math_r01").mkdir()
+            rc, _, err = self.call(*acc, C("b6_s1"), C("tpe2_s0"))
+            self.assertIn("heldout_math scoring directories", err)
+            (X / "final_fix1_heldout_math_r01").rmdir()
+            # a KL row missing in one repeat (top:K ranks by it)
+            wj(X / "final_fix1_heldout_math_r2/scores.json", {"rows": [{"cid": "b6_s1", "kl": 0.01},
+                                                                       {"cid": "tpe2_s0", "kl": 0.015},
+                                                                       {"cid": "b6_s2", "kl": None}]})
+            rc, _, err = self.call(*acc, C("b6_s1"), C("tpe2_s0"))
+            self.assertIn("frozen baseline candidate b6_s0 lacks a heldout_math KL row", err)
+            acc_ready(run)
+            # a deleted picked config of a frozen candidate (would let another seed move up)
+            (X / "configs/final_fix1/b6_s1.json").unlink()
+            rc, _, err = self.call(*acc, C("tpe2_s0"), C("b6_s2"))
+            self.assertEqual(rc, 1)
+            self.assertIn("frozen baseline candidate b6_s1 has no picked config", err)
+            acc_ready(run)
+            wj(X / "configs/final_fix1/b6_s1.json", dict(W3, note="changed after the freeze"))
+            rc, _, err = self.call(*acc, C("b6_s1"), C("tpe2_s0"))
+            self.assertEqual(rc, 1)
+            self.assertIn("accuracy config b6_s1: config hash", err)
+            acc_ready(run)
+            # 'all': every frozen baseline candidate must be evaluated
+            for f in X.glob("final_fix1_heldout_math_r*"):
+                import shutil
+                shutil.rmtree(f)
+            self.assertEqual(self.call("freeze", *self.args(run, mr, "--force"))[0], 0)
+            allargs = acc_ready(run)
+            base = ["verify", "--run-dir", str(run), "--tag", "fix1", "--acc-n", "1", "--accuracy-step"]
+            self.assertEqual(self.call(*base, *allargs)[0], 0)
+            rc, _, err = self.call(*base, *allargs[:-1])
+            self.assertEqual(rc, 1)
+            self.assertIn("ACC_BASELINES=all selects", err)
+            rc, _, err = self.call("verify", *self.args(run, mr, "--acc-baselines", "top:0"))
+            self.assertNotEqual(rc, 0)
+            self.assertIn("--acc-baselines", err)
+            rc, _, err = self.call("verify", *self.args(run, mr, "--acc-baselines", "top:03"))
+            self.assertNotEqual(rc, 0)
 
     def test_report_paths_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -771,7 +903,7 @@ class TestW3Manifest(unittest.TestCase):
 FAKE_PY = r"""#!/usr/bin/env bash
 echo "$*" >> __LOG__
 if [ "$1" = "-I" ] && [ "$2" = "-c" ]; then exec __REAL__ "$@"; fi
-case "${2:-}" in *freeze_manifest.py) exec __REAL__ "$@" ;; esac
+case "${2:-}" in *freeze_manifest.py|*acc_queue.py) exec __REAL__ "$@" ;; esac
 exit 0
 """
 PFX = "A_math_s42_single_simple_"
@@ -805,14 +937,22 @@ class TestShellFreeze(unittest.TestCase):
         py.write_text(FAKE_PY.replace("__LOG__", str(log)).replace("__REAL__", sys.executable))
         py.chmod(0o755)
         env = dict(os.environ, PY=str(py), R=str(R), RSI_RUNS_DIR=str(runs), NO_GPU_CHECK="1", VER="fix1",
-                   NO_B5A="1")
-        env.pop("W3_VER", None)
-        env.pop("ACC_N", None)
+                   NO_B5A="1", ACC_STAGGER="0", ACC_POLL="0.05",
+                   ACC_EXPORT_MIN_GIB="0")
+        for k in ("W3_VER", "ACC_N", "ACC_BASELINES", "ACC_GPUS_PER_MODEL"):
+            env.pop(k, None)
         return runs, R, log, env
 
     def sh(self, name, env, *args):
         return subprocess.run(["bash", str(REPO / "edit_code/extra" / name), *args], env=env, capture_output=True,
                               text=True)
+
+    def scored(self, R: Path, reps=(1, 2, 3)):
+        """(2026-12-12, audit) run_final.sh's heldout_math scores of every frozen repeat (after the freeze)."""
+        for r in reps:
+            wj(R / f"extra/final_fix1_heldout_math_r{r}/scores.json",
+               {"rows": [{"cid": f"{k}_s{s}", "kl": 0.01 * (s + 1) + (0.001 if k == "b5b" else 0)}
+                         for k in ("b6", "b5b") for s in (0, 1, 2)]})
 
     def test_run_final_needs_manifest(self):
         with tempfile.TemporaryDirectory() as d:
@@ -863,8 +1003,12 @@ class TestShellFreeze(unittest.TestCase):
             r = self.sh("run_fix1_round.sh", dict(env, STEPS="freeze", FREEZE_ARGS="--allow-dirty"))
             self.assertEqual(r.returncode, 0, r.stderr)
             wj(R / "extra/configs/final_fix1/b4c_best.json", W4)               # what run_final.sh's picks wrote
+            for s in (0, 1, 2):                                                # 2026-12-12: the baseline picks too
+                wj(R / f"extra/configs/final_fix1/b6_s{s}.json", W3)
+                wj(R / f"extra/configs/final_fix1/b5b_s{s}.json", W3)
+            self.scored(R)
             r = subprocess.run(["bash", str(REPO / "edit_code/extra/run_accuracy.sh"), "final"],
-                               env=dict(env, ACC_N="1 2 3"), capture_output=True, text=True)
+                               env=dict(env, ACC_N="1"), capture_output=True, text=True)    # frozen: "1 2 3"
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("accuracy.acc_n", r.stderr)
             self.assertIn("must be the ones frozen before unblinding", r.stderr)
@@ -898,6 +1042,42 @@ class TestShellFreeze(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("accuracy config b4c_best: config hash", r.stderr)
             self.assertFalse((d / "eval.log").exists())
+
+    def test_run_accuracy_refuses_another_acc_baselines(self):
+        """(2026-12-12) the freeze step records ACC_BASELINES from the environment; run_accuracy.sh final with another
+        mode is refused before anything is evaluated; the frozen mode passes the check."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            runs, R, log, env = self.fake(d)
+            wj(R / "extra/final_summary_fix1.json", {})
+            ev = d / "eval_tasks.sh"
+            ev.write_text("#!/usr/bin/env bash\necho \"$2\" >> " + str(d / "eval.log") + "\nexit 1\n")
+            ev.chmod(0o755)
+            env = dict(env, EVAL_TASKS=str(ev), ACC_RESULTS=str(d / "results"), EXPORT=str(d / "export"))
+            r = self.sh("run_fix1_round.sh", dict(env, STEPS="freeze", FREEZE_ARGS="--allow-dirty",
+                                                  ACC_BASELINES="best-per-kind"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads((R / "extra/freeze_fix1.json").read_text())["accuracy"]["acc_baselines"],
+                             "best-per-kind")
+            wj(R / "extra/configs/final_fix1/b4c_best.json", W4)
+            for s in (0, 1, 2):
+                wj(R / f"extra/configs/final_fix1/b6_s{s}.json", W3)
+                wj(R / f"extra/configs/final_fix1/b5b_s{s}.json", W3)
+            self.scored(R)
+            r = self.sh("run_accuracy.sh", dict(env, ACC_BASELINES="all"), "final")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("accuracy.acc_baselines", r.stderr)
+            self.assertFalse((d / "eval.log").exists())
+            self.assertFalse((R / "extra/accuracy_baselines_fix1.tsv").exists())    # (audit) only after verify
+            r = self.sh("run_accuracy.sh", dict(env, ACC_BASELINES="best-per-kind", NO_B5A="0"), "final")
+            self.assertIn("NO_B5A=unset now, frozen 1", r.stderr)                 # (audit) NO_B5A checked
+            r = self.sh("run_accuracy.sh", dict(env, ACC_BASELINES="best-per-kind"), "final")
+            self.assertIn("[freeze] ok", r.stdout + r.stderr)
+            st = (R / "extra/accuracy_baselines_fix1.tsv").read_text()
+            self.assertIn("b6_s0\tb6\t", st)
+            r = self.sh("run_final.sh", dict(env, ACC_BASELINES="none"))      # run_final.sh checks it too
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("accuracy.acc_baselines", r.stderr)
 
     def test_run_search_arch_has_no_gpu_hour_cap_by_default(self):
         """(2026-12-12, review) run_search.sh arch compares at equal evaluations and rounds: no --gpu-hours unless
@@ -982,7 +1162,8 @@ class TestShellFreeze(unittest.TestCase):
             self.assertFalse((d / "eval.log").exists())
 
     def test_bash_n(self):
-        for s in ("run_final.sh", "run_fix1_round.sh", "run_accuracy.sh", "run_search.sh", "run_w3_final.sh"):
+        for s in ("run_final.sh", "run_fix1_round.sh", "run_accuracy.sh", "run_search.sh", "run_w3_final.sh",
+                  "eval_tasks.sh"):
             r = subprocess.run(["bash", "-n", str(REPO / "edit_code/extra" / s)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"{s}: {r.stderr}")
 
