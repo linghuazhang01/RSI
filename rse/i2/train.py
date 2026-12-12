@@ -226,13 +226,15 @@ class Hooks:
         return out
 
 
-def train_lora(model, store, examples: list, cfg: dict, modules: list, log=None, preflight: bool = False) -> tuple:
+def train_lora(model, store, examples: list, cfg: dict, modules: list, log=None, preflight: bool = False,
+               t1_gpus_env: str = "RSE_LCB_T1_GPUS") -> tuple:
     """T1 training (module doc). examples: [{ids, labels}] (lists). Returns (LoRA, info). preflight: before the
     first step, one forward + backward pass on the LONGEST example (gradients discarded, no optimizer step, the
     seed set again afterwards, so the trained LoRA is bit-identical with and without it; rse/tests/
     test_lcb_build_h800.py): an out-of-memory failure shows in minutes with the sequence length, not somewhere in
     the run; the peak memory per GPU is returned in info["preflight"]. A model split across GPUs gets
-    pin_split_devices for the whole run."""
+    pin_split_devices for the whole run. t1_gpus_env: the env var the calling pipeline reads for T1's GPU count
+    (RSE_LCB_T1_GPUS for rse.lcb, RSE_B32_T1_GPUS for rse.b32), named in the preflight's messages."""
     import torch
     torch.manual_seed(int(cfg["seed"]))
     for p in model.parameters():
@@ -261,7 +263,8 @@ def train_lora(model, store, examples: list, cfg: dict, modules: list, log=None,
     try:
         if preflight and examples:
             cur = torch.cuda.current_device() if pins else None
-            pre = _preflight(model, examples, norm_mod, head, int(cfg["loss_chunk_tokens"]), dev, hk, log)
+            pre = _preflight(model, examples, norm_mod, head, int(cfg["loss_chunk_tokens"]), dev, hk, log,
+                             t1_gpus_env=t1_gpus_env)
             if cur is not None:                 # the pins left the last GPU current; step 0 starts as without them
                 torch.cuda.set_device(cur)
             torch.manual_seed(int(cfg["seed"]))
@@ -305,12 +308,14 @@ def train_lora(model, store, examples: list, cfg: dict, modules: list, log=None,
                           "examples": len(examples), "epochs": int(cfg["epochs"]), "preflight": pre}
 
 
-def _preflight(model, examples: list, norm_mod, head, chunk: int, dev, hk, log=None) -> dict:
+def _preflight(model, examples: list, norm_mod, head, chunk: int, dev, hk, log=None,
+               t1_gpus_env: str = "RSE_LCB_T1_GPUS") -> dict:
     """One forward + backward pass on the longest example; gradients are discarded (the hook tensors' .grad set back
     to None; no optimizer step, so the optimizer state stays empty). Returns {tokens, seconds, peak_gib, total_gib}
     over the model's own GPUs only (a concurrent C1 on other GPUs is neither reset nor reported). A CUDA
     out-of-memory error becomes a BuildInfraError that names the length (logged at once: in the concurrent build the
-    error itself surfaces only after C1 has finished)."""
+    error itself surfaces only after C1 has finished). The messages name t1_gpus_env (the env var the calling
+    pipeline reads) and suggest the current GPU count + 1."""
     import gc
 
     import torch
@@ -327,7 +332,7 @@ def _preflight(model, examples: list, norm_mod, head, chunk: int, dev, hk, log=N
         tot, k = chunked_ce(h, head, torch.tensor(e["labels"], device=dev), chunk)
         if not bool(torch.isfinite(tot)):
             raise BuildInfraError(f"T1 preflight: non-finite loss on the longest training text ({n} tokens) before "
-                                  "any training step (with the model split across GPUs: try RSE_LCB_T1_GPUS=1)")
+                                  f"any training step (with the model split across GPUs: try {t1_gpus_env}=1)")
         if k:
             (tot / k).backward()
     except Exception as ex:  # noqa: BLE001 - only an out-of-memory error is converted, the rest re-raised
@@ -343,8 +348,8 @@ def _preflight(model, examples: list, norm_mod, head, chunk: int, dev, hk, log=N
         if cards:
             torch.cuda.empty_cache()
         msg = (f"T1 preflight: out of GPU memory on the longest training text ({n} tokens) before any training "
-               f"step, model on {len(cards) or 1} GPU(s): give T1 more GPUs (RSE_LCB_T1_GPUS=3 or 4; the model is "
-               f"then split evenly across them) and run the build again; a finished C1 is kept ({err})")
+               f"step, model on {len(cards) or 1} GPU(s): give T1 more GPUs ({t1_gpus_env}={(len(cards) or 1) + 1}; "
+               f"the model is then split evenly across them) and run the build again; a finished C1 is kept ({err})")
         if log:
             log(msg)
         raise BuildInfraError(msg)
@@ -356,7 +361,7 @@ def _preflight(model, examples: list, norm_mod, head, chunk: int, dev, hk, log=N
         tight = [d for d in peak if peak[d] > 0.92 * total[d]]
         if tight:
             log(f"T1 preflight WARNING: peak above 92% of the card on {tight}; fragmentation over the run may still "
-                "run out of memory (then RSE_LCB_T1_GPUS=3)")
+                f"run out of memory (then {t1_gpus_env}={(len(cards) or 1) + 1})")
     return out
 
 

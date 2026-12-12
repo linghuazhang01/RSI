@@ -22,6 +22,10 @@
 #                      says already passed
 # The math grader preflight of i2_common.sh is skipped (RSE_GRADER_CHECKED=1): the LCB grader self-check of
 # lcb_00_prepare.sh replaces it. i2_common.sh still verifies the (math) sets_v1 files, which costs nothing.
+# _lcb_code_checks (a plain shell variable, never exported): b32_common.sh sets it to 0 for a math run dir, which
+# then skips the RSE_LCB_GRADE_PROCS warning and the LCB split verification (math never grades LiveCodeBench). Unset
+# (every lcb_0*.sh script) = 1: unchanged behaviour.
+_lcb_code_checks="${_lcb_code_checks:-1}"
 _lcb_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 _lcb_root="$(cd "$_lcb_here/../.." && pwd -P)"
 _lcb_m="${RSE_MODEL:-qwen3.5-9b}"
@@ -35,7 +39,7 @@ if [ "${RSE_MOCK:-0}" != 1 ]; then
     echo "[lcb] $v is set but RSE_MOCK is not 1: laptop-only switch (unset it)" >&2; exit 3
   done
   if [ "${RSE_LCB_SANDBOX:-docker}" = fake ]; then echo "[lcb] RSE_LCB_SANDBOX=fake is mock-only" >&2; exit 3; fi
-  if [ -z "${RSE_LCB_GRADE_PROCS:-}" ]; then
+  if [ "$_lcb_code_checks" = 1 ] && [ -z "${RSE_LCB_GRADE_PROCS:-}" ]; then
     echo "[lcb] WARNING: RSE_LCB_GRADE_PROCS is not set: the grading pool size is derived from this node's usable" \
          "CPUs and locked in the run lock at prepare; a resume on another node / cpuset then fails. Pin it (e.g. 24)." >&2
   fi
@@ -44,8 +48,10 @@ source "$_lcb_here/i2_common.sh"
 cd "$_lcb_root"
 LCB_CLI=("$PY" -I rse/lcb/cli.py)
 LARGS=(--run-dir "$OUT" --gpus "$GPUS" ${MFLAG[@]+"${MFLAG[@]}"})
-"${LCB_CLI[@]}" split --verify > "$OUT/logs/lcb_split_verify.json" 2>&1 \
-  || { echo "[lcb] rse/data/sets_lcb.json does not verify: $OUT/logs/lcb_split_verify.json" >&2; exit 3; }
+if [ "$_lcb_code_checks" = 1 ]; then
+  "${LCB_CLI[@]}" split --verify > "$OUT/logs/lcb_split_verify.json" 2>&1 \
+    || { echo "[lcb] rse/data/sets_lcb.json does not verify: $OUT/logs/lcb_split_verify.json" >&2; exit 3; }
+fi
 # step_once NAME CMD ...: step, skipped when done/NAME.json exists (RSE_LCB_REVERIFY=1 forces it)
 step_once() {
   if [ -f "$OUT/done/$1.json" ] && [ "${RSE_LCB_REVERIFY:-0}" != 1 ]; then

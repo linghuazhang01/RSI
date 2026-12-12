@@ -1,0 +1,11 @@
+{
+ "repo": "likaixin/TACO-verified",
+ "revision": "9e68575e01938f016199eda6f07d1a7ce96b35e1",
+ "url": "https://huggingface.co/datasets/likaixin/TACO-verified/resolve/{revision}/{file}",
+ "license": "MIT (HF card); derived from BAAI/TACO train (Apache-2.0 + per-source terms)",
+ "n_rows": 12898,
+ "note": "One pretty-printed JSON array (CRLF, 4-space indent), not JSONL: parse as a stream. sha256 = the LFS object id served as X-Linked-ETag by the Hub (checked again against the downloaded bytes by fetch_taco.sh and normalize_taco.py). Role T_S (code construction set of the 32k experiment) only; LiveCodeBench release_v6 stays evaluation-only.",
+ "files": {
+  "taco_verified.json": {"bytes": 1925884524, "sha256": "d0593d49df5466f53bbe701a830ade4fda1b2c8b57d47a0b76399c783892287e"}
+ }
+}

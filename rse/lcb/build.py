@@ -67,6 +67,12 @@ from the current material is refused (no T1 and C1 from different material).
 evenly over the first 2 GPUs (t1_gpu_count, $RSE_LCB_T1_GPUS) and C1 shards over the other 6 (device_plan); both start
 with a preflight on their LONGEST text (rse.i2.train.train_lora preflight=True, c1_preflight) so an out-of-memory
 failure stops the build minutes in, with the fallback named ($RSE_LCB_T1_GPUS=3 / $RSE_LCB_C1_GPUS_PER_REPLICA=2).
+
+Build profiles (2026-12-12, rse/b32): the builders (_stamp, build_t1, build_c1, pre_encode, build_all) take an optional
+`prof` (BuildProfile) that supplies the construction config (T1 / C1 dicts, minimum mixed count, random seed namespace,
+digest), the C1 plan and text encoder, the mixed count, the T1 device count and the record tags. prof=None means
+lcb_profile(), which is built at call time from this module's globals, so the LiveCodeBench build is unchanged
+(byte-identical records). rse.b32.build supplies a profile whose C1 uses a thinking-prefix region.
 """
 from __future__ import annotations
 
@@ -75,7 +81,9 @@ import json
 import os
 import random
 import threading
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from rse import config as C
 from rse.i2 import build as B
@@ -114,12 +122,54 @@ def config_digest() -> str:
                                       "cap": CAP_MATERIAL}, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+@dataclass(frozen=True)
+class BuildProfile:
+    """What a construction run is parameterised by (rse.lcb: lcb_profile(); rse.b32.build.profile(domain)).
+    name: candidates.json 'stage' = f'{name}-build'; t1 / c1: the T1 / C1 config dicts (recorded, digested, used by
+    training and the C1 numbers); c1_plan(mat) -> (pairs, check items); c1_texts(mat, pairs, check, encoder) ->
+    (texts, where, chk) for rse.i2.build._c1_compute_encoded; mixed_count(mat) -> the mixed-item count of the
+    TooFewMixed rule; t1_gpus(n_devs, total_gib) -> T1's device count; too_few_msg(n) -> the TooFewMixed message;
+    meta_tag: the LoRA / mock adapter 'rse' meta prefix; material_cap: the outcome cap of the construction material;
+    t1_gpus_env: the env var t1_gpus reads (named in the T1 preflight's out-of-memory / tight-memory messages)."""
+    name: str
+    t1: dict
+    c1: dict
+    min_mixed: int
+    random_ns: str
+    digest: Callable[[], str]
+    c1_plan: Callable[[dict], tuple]
+    c1_texts: Callable[..., tuple]
+    mixed_count: Callable[[dict], int]
+    t1_gpus: Callable[[int, "float | None"], int]
+    too_few_msg: Callable[[int], str]
+    meta_tag: str
+    material_cap: int
+    t1_gpus_env: str = T1_GPUS_ENV
+
+
+def _lcb_too_few(n: int) -> str:
+    return (f"rse.lcb.build: only {n} mixed L_S items (>= 1 C and >= 1 W with an "
+            f"answer region) among the health samples, below the pre-stated minimum {MIN_MIXED}. "
+            "Run the optional extra sampling on L_S first (s-extra: zero adapter, 80k, more blocks; "
+            "scripts: RSE_LCB_S_EXTRA=1 bash scripts/rse/lcb_02_build.sh), then build again. Nothing "
+            "was built.")
+
+
+def lcb_profile() -> BuildProfile:
+    """The LiveCodeBench profile, built AT CALL TIME from the module globals (tests monkeypatch MIN_MIXED, mutate T1 /
+    C1 in place and patch t1_gpu_count / card_gib): prof=None in every builder means exactly this."""
+    return BuildProfile(name="lcb", t1=T1, c1=C1, min_mixed=MIN_MIXED, random_ns=RANDOM_NS, digest=config_digest,
+                        c1_plan=c1_plan, c1_texts=c1_texts, mixed_count=lambda mat: len(c1_pairs(mat)),
+                        t1_gpus=t1_gpu_count, too_few_msg=_lcb_too_few, meta_tag="lcb", material_cap=CAP_MATERIAL)
+
+
 def require_ids_in(ids, allowed, what: str) -> None:
     allowed = set(allowed)
     bad = sorted({str(i) for i in ids} - {str(a) for a in allowed})
     if bad:
-        raise LeakRefused(f"rse.lcb.build: {len(bad)} id(s) outside L_S reached {what} (e.g. {bad[0]}): candidate "
-                          "construction may only touch L_S; refused")
+        raise LeakRefused(f"rse.lcb.build: {len(bad)} id(s) outside the construction role (L_S) reached {what} (e.g. "
+                          f"{bad[0]}): candidate construction may only touch the construction role (rse.lcb: L_S; "
+                          "rse.b32: the domain's S, code T_S); refused")
 
 
 # ---------------------------------------------------------------- construction material (records only)
@@ -343,9 +393,10 @@ def _sha(obj) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _stamp(mat: dict) -> dict:
+def _stamp(mat: dict, prof: BuildProfile | None = None) -> dict:
     """The provenance every candidate build_record.json carries (checked when a kept record is reused)."""
-    return {"config_digest": config_digest(), "material_sha256": material_sha(mat)}
+    prof = prof or lcb_profile()
+    return {"config_digest": prof.digest(), "material_sha256": material_sha(mat)}
 
 
 def zero_modules(lo) -> list:
@@ -429,23 +480,29 @@ def c1_replica_groups(devices: list, per: int) -> list:
 
 def build_t1(out: Path, mat: dict, mock: bool, encoder_fn=None, model_path: str | None = None, log=None,
              device: str = "cuda:0", ready: threading.Event | None = None, encoded: list | None = None,
-             t1_loaded: threading.Event | None = None, devices: list | None = None) -> dict:
+             t1_loaded: threading.Event | None = None, devices: list | None = None,
+             prof: BuildProfile | None = None) -> dict:
     """encoded: the T1 texts already encoded in the main thread (build_all pre_encode; then no tokenizer is touched
     here); otherwise encoder_fn(tokenizer) encodes them (serial callers, tests). Concurrent build: t1_loaded is set
     once T1's model is loaded (or T1 stopped), and C1 starts computing only after it; T1 trains only after `ready`
-    (C1 loaded): every from_pretrained is finished before any forward / backward pass."""
+    (C1 loaded): every from_pretrained is finished before any forward / backward pass. prof: the build profile
+    (None = lcb_profile())."""
     try:
-        return _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encoded, t1_loaded, devices)
+        return _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encoded, t1_loaded, devices,
+                         prof)
     finally:
         if t1_loaded is not None:
             t1_loaded.set()
 
 
-def _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encoded, t1_loaded, devices=None) -> dict:
+def _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encoded, t1_loaded, devices=None,
+              prof: BuildProfile | None = None) -> dict:
+    prof = prof or lcb_profile()
+    t1cfg = prof.t1
     d = Path(out) / "T1"
     d.mkdir(parents=True, exist_ok=True)
-    data = t1_training_set(mat)
-    rec = {"name": "T1", "config": T1, **_stamp(mat), "t1_skipped": t1_skipped(mat)}
+    data = t1_training_set(mat, t1cfg["pick_seed"])
+    rec = {"name": "T1", "config": t1cfg, **_stamp(mat, prof), "t1_skipped": t1_skipped(mat)}
     if not data:
         raise B.ConstructionFailure("T1: no L_S item has a C sample with an answer region: no training data", rec)
     _mock_fail("T1", mock, rec)
@@ -457,7 +514,7 @@ def _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encode
     if mock:
         mods = {f"layers.{L}.{leaf}": {"rank": 16, "rel": 0.05} for L in range(32)
                 for leaf in ("mlp.down_proj", "mlp.up_proj", "self_attn.o_proj")}
-        p = B.mock_adapter(d / "adapter.json", mods, {"rse": "mock lcb T1"})
+        p = B.mock_adapter(d / "adapter.json", mods, {"rse": f"mock {prof.meta_tag} T1"})
         rec["mock"] = True
     else:
         import torch
@@ -491,15 +548,16 @@ def _build_t1(out, mat, mock, encoder_fn, model_path, log, device, ready, encode
                     t1_loaded.set()
                 if ready is not None:
                     ready.wait()
-                lo, info = TR.train_lora(model, store, enc, T1, mods, log=log, preflight=True)
+                lo, info = TR.train_lora(model, store, enc, t1cfg, mods, log=log, preflight=True,
+                                         t1_gpus_env=prof.t1_gpus_env)
                 rec["train"] = info
                 zm = zero_modules(lo)
                 if zm:
                     raise TR.BuildInfraError(f"T1: {len(zm)} of {len(lo.modules())} trained modules have ||dW|| = 0 "
                                              f"or non-finite after training (e.g. {zm[0]}): their hooks never ran or "
                                              "received no gradient; not saved as a silent zero edit")
-                rec["projection"] = TR.project_cap(lo, store, T1["rel_cap"])
-                lo.meta = {"rse": "lcb T1", "data_sha256": rec["data_sha256"]}
+                rec["projection"] = TR.project_cap(lo, store, t1cfg["rel_cap"])
+                lo.meta = {"rse": f"{prof.meta_tag} T1", "data_sha256": rec["data_sha256"]}
                 p = d / "adapter.safetensors"
                 lo.save_raw(p)
         finally:
@@ -533,19 +591,23 @@ def c1_plan(mat: dict) -> tuple:
 
 def build_c1(out: Path, mat: dict, mock: bool, encoder_fn=None, model_path: str | None = None, log=None,
              devices: list | None = None, ready: threading.Event | None = None, encoded: tuple | None = None,
-             t1_loaded: threading.Event | None = None, per_replica: int = 1) -> dict:
+             t1_loaded: threading.Event | None = None, per_replica: int = 1,
+             prof: BuildProfile | None = None) -> dict:
     """encoded: (texts, where, chk) already encoded in the main thread (build_all pre_encode); t1_loaded
     (concurrent build): C1 computes only after T1's model load finished. per_replica: GPUs per model replica
-    (c1_gpus_per_replica; 1 = one whole model per card)."""
+    (c1_gpus_per_replica; 1 = one whole model per card). prof: the build profile (None = lcb_profile())."""
     try:
+        prof = prof or lcb_profile()
+        c1cfg = prof.c1
         d = Path(out) / "C1"
         d.mkdir(parents=True, exist_ok=True)
-        pairs, check = c1_plan(mat)
-        rec = {"name": "C1", "config": C1, **_stamp(mat), "n_mixed": len(pairs), "min_mixed": MIN_MIXED,
-               "pairs": pairs, "check_items": check, "modules": [f"layers.{L}.{C1['leaf']}" for L in C1["layers"]]}
-        if len(pairs) < MIN_MIXED:
+        pairs, check = prof.c1_plan(mat)
+        rec = {"name": "C1", "config": c1cfg, **_stamp(mat, prof), "n_mixed": len(pairs),
+               "min_mixed": prof.min_mixed, "pairs": pairs, "check_items": check,
+               "modules": [f"layers.{L}.{c1cfg['leaf']}" for L in c1cfg["layers"]]}
+        if len(pairs) < prof.min_mixed:
             raise B.ConstructionFailure(f"C1: {len(pairs)} mixed L_S items after the extra sampling, below the "
-                                        f"pre-stated minimum {MIN_MIXED}", rec)
+                                        f"pre-stated minimum {prof.min_mixed}", rec)
         if not check:
             raise B.ConstructionFailure("C1: no check item (L_S item outside the mixed set with a C sample)", rec)
         _mock_fail("C1", mock, rec)
@@ -553,11 +615,11 @@ def build_c1(out: Path, mat: dict, mock: bool, encoder_fn=None, model_path: str 
             if ready is not None:
                 ready.set()
             mods = {m: {"rank": 1, "rel": 0.04} for m in rec["modules"]}
-            p = B.mock_adapter(d / "adapter.json", mods, {"rse": "mock lcb C1"})
+            p = B.mock_adapter(d / "adapter.json", mods, {"rse": f"mock {prof.meta_tag} C1"})
             rec["amplitude"] = {"chosen": 1.0, "mock": True}
         else:
             p, amp = _c1_real(d, mat, pairs, check, rec, encoder_fn, model_path, log, devices or ["cuda:0"], ready,
-                              encoded, t1_loaded, per_replica)
+                              encoded, t1_loaded, per_replica, prof)
             rec["amplitude"] = amp
         row = B.row_of("C1", "editor", p, "ok", mock, None if mock else B._store(model_path))
         rec["row"] = row
@@ -568,11 +630,12 @@ def build_c1(out: Path, mat: dict, mock: bool, encoder_fn=None, model_path: str 
             ready.set()
 
 
-def c1_preflight(workers, store, texts: list, chk: list, modules: list, log=None) -> dict:
+def c1_preflight(workers, store, texts: list, chk: list, modules: list, log=None, tag: str = "lcb") -> dict:
     """Before C1's numbers: on the first replica, the forward passes C1 makes (answer-region activations, then the
     answer-region NLL with LoRA hooks on the C1 modules, here an all-zero rank-1 LoRA) on the LONGEST text, results
     discarded (no-grad, no state: the C1 numbers are the same with and without it). A CUDA out-of-memory error becomes
-    a BuildInfraError that names the length and the fallback, minutes into the build instead of somewhere in it."""
+    a BuildInfraError that names the length and the fallback, minutes into the build instead of somewhere in it.
+    tag: the profile's meta tag (the all-zero LoRA's 'rse' meta)."""
     import gc
     import time
 
@@ -583,7 +646,7 @@ def c1_preflight(workers, store, texts: list, chk: list, modules: list, log=None
     e = max(list(texts) + list(chk), key=lambda x: len(x["ids"]))
     n = len(e["ids"])
     w = workers[0]
-    zero = LoRA(meta={"rse": "lcb C1 preflight (all zero)"})
+    zero = LoRA(meta={"rse": f"{tag} C1 preflight (all zero)"})
     for m in modules:
         out_f, in_f = store.shape(m)
         zero.factors[m] = (torch.zeros(1, in_f), torch.zeros(out_f, 1))
@@ -622,7 +685,8 @@ def c1_preflight(workers, store, texts: list, chk: list, modules: list, log=None
 
 
 def _c1_real(d, mat, pairs, check, rec, encoder_fn, model_path, log, devices, ready=None, encoded=None,
-             t1_loaded=None, per_replica=1):
+             t1_loaded=None, per_replica=1, prof: BuildProfile | None = None):
+    prof = prof or lcb_profile()
     import torch
 
     from lora_code.primitives.train import HFModel
@@ -635,7 +699,7 @@ def _c1_real(d, mat, pairs, check, rec, encoder_fn, model_path, log, devices, re
     try:
         if encoded is None:
             enc = encoder_fn(hfs[0].tokenizer)
-            texts, where, chk = c1_texts(mat, pairs, check, enc)  # before loading: an encoding error costs no GPU
+            texts, where, chk = prof.c1_texts(mat, pairs, check, enc)  # before loading: an encoding error costs no GPU
             psrc = dict(enc.prompt_source)
         else:
             texts, where, chk = encoded
@@ -649,8 +713,8 @@ def _c1_real(d, mat, pairs, check, rec, encoder_fn, model_path, log, devices, re
             ready.set()
         for h in hfs:                      # split replicas (fallback): each submodule runs on its GPU as current
             pins += TR.pin_split_devices(h.model)
-        pre = c1_preflight(hfs, store, texts, chk, rec["modules"], log)
-        best, amp = B._c1_compute_encoded(hfs, store, texts, where, chk, rec["modules"], log, cfg=C1)
+        pre = c1_preflight(hfs, store, texts, chk, rec["modules"], log, tag=prof.meta_tag)
+        best, amp = B._c1_compute_encoded(hfs, store, texts, where, chk, rec["modules"], log, cfg=prof.c1)
         amp["prompt_source"] = psrc
         amp["preflight"] = pre
         amp["replica_devices"] = groups
@@ -670,19 +734,21 @@ def _c1_real(d, mat, pairs, check, rec, encoder_fn, model_path, log, devices, re
     return p, amp
 
 
-def pre_encode(mat: dict, enc_obj, names) -> dict:
+def pre_encode(mat: dict, enc_obj, names, prof: BuildProfile | None = None) -> dict:
     """Encode every construction text of the builders in `names` (main thread, before any builder thread starts):
     {'T1': [encoding], 'C1': (texts, where, chk)}. A builder that will stop with its pre-defined construction failure
-    (no T1 data; too few mixed items / no check item) is skipped here, so it fails exactly as before."""
+    (no T1 data; too few mixed items / no check item) is skipped here, so it fails exactly as before.
+    prof: the build profile (None = lcb_profile())."""
+    prof = prof or lcb_profile()
     out = {}
     if "T1" in names:
-        data = t1_training_set(mat)
+        data = t1_training_set(mat, prof.t1["pick_seed"])
         if data:
             out["T1"] = [enc_obj.encode(x["id"], x["src"], x["j"], x["te"]) for x in data]
     if "C1" in names:
-        pairs, check = c1_plan(mat)
-        if len(pairs) >= MIN_MIXED and check:
-            out["C1"] = c1_texts(mat, pairs, check, enc_obj)
+        pairs, check = prof.c1_plan(mat)
+        if len(pairs) >= prof.min_mixed and check:
+            out["C1"] = prof.c1_texts(mat, pairs, check, enc_obj)
     return out
 
 
@@ -716,10 +782,13 @@ def _f1_descriptive(out: Path, mock: bool, iter1_run: str) -> dict:
 
 
 def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info: dict, encoder_fn=None,
-              iter1_run: str | None = None, gpus: list | None = None, log=None, tokenizer_fn=None) -> dict:
+              iter1_run: str | None = None, gpus: list | None = None, log=None, tokenizer_fn=None,
+              prof: BuildProfile | None = None) -> dict:
     """Resumable (a candidate whose build_record.json holds a row is kept, its digest re-checked; candidates.json, once
     written, is verified and returned). info: the material's provenance (stage hashes, L_S hash), written into
-    candidates.json. F1 (iter-1's math candidate) is built only when iter1_run is given, as a DESCRIPTIVE extra."""
+    candidates.json. F1 (iter-1's math candidate) is built only when iter1_run is given, as a DESCRIPTIVE extra.
+    prof: the build profile (None = lcb_profile(), the LiveCodeBench build)."""
+    prof = prof or lcb_profile()
     require_ids_in(mat.keys(), s_ids, "build_all")           # before anything is written
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -727,16 +796,12 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
     if cj_p.exists():
         cj = json.loads(cj_p.read_text())
         B.verify_built(out, cj, mock)
-        if cj.get("config_digest") != config_digest():
+        if cj.get("config_digest") != prof.digest():
             raise SystemExit("rse.lcb.build: candidates.json was built with another construction config")
         return cj
-    summ = material_summary(mat)
-    if summ["mixed_items"] < MIN_MIXED and not have_extra:
-        raise TooFewMixed(f"rse.lcb.build: only {summ['mixed_items']} mixed L_S items (>= 1 C and >= 1 W with an "
-                          f"answer region) among the health samples, below the pre-stated minimum {MIN_MIXED}. "
-                          "Run the optional extra sampling on L_S first (s-extra: zero adapter, 80k, more blocks; "
-                          "scripts: RSE_LCB_S_EXTRA=1 bash scripts/rse/lcb_02_build.sh), then build again. Nothing "
-                          "was built.")
+    summ = dict(material_summary(mat), mixed_items=prof.mixed_count(mat))
+    if summ["mixed_items"] < prof.min_mixed and not have_extra:
+        raise TooFewMixed(prof.too_few_msg(summ["mixed_items"]))
     if not mock and encoder_fn is None:
         raise SystemExit("rse.lcb.build: a real build needs the token-id encoder")
     mp = None if mock else B._model_path()
@@ -744,11 +809,11 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
     gib = None if mock else card_gib(devs)
     # CUDA cards of unknown size are treated as small (T1 split over 2, the safe side); the record keeps None
     size = 0.0 if gib is None and any(str(d).startswith("cuda:") for d in devs) else gib
-    t1_devs, c1_devs = device_plan(devs, 1 if mock else t1_gpu_count(len(devs), size))
+    t1_devs, c1_devs = device_plan(devs, 1 if mock else prof.t1_gpus(len(devs), size))
     t1_dev = t1_devs[0]
     per_replica = 1 if mock else c1_gpus_per_replica(len(devs))
     order = CANDIDATES + (("F1",) if iter1_run else ())
-    stamp = _stamp(mat)
+    stamp = _stamp(mat, prof)
     kept = {n: B._kept_row(out, n, mock) for n in order}
     for n in order:
         _check_kept(out, n, kept[n], stamp)
@@ -768,7 +833,7 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
         # encoder are not thread-safe); an encoding error stops the build before any GPU work
         tok = (tokenizer_fn or _load_tokenizer)(mp)
         enc_obj = encoder_fn(tok)
-        pre = pre_encode(mat, enc_obj, [n for n in todo if n in CANDIDATES])
+        pre = pre_encode(mat, enc_obj, [n for n in todo if n in CANDIDATES], prof)
         info = dict(info, encoding={"prompt_source": dict(enc_obj.prompt_source), "where": "main thread, before the "
                                     "builders", "texts": {k: (len(v) if k == "T1" else len(v[0]) + len(v[2]))
                                                           for k, v in pre.items()}})
@@ -776,14 +841,15 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
     def with_random(name, fn):
         """Build the candidate, then at once its matched random (CPU) while the partner job still runs."""
         row = fn()
-        randoms[name] = B.build_random(out, row, mock, seed_ns=RANDOM_NS)
+        randoms[name] = B.build_random(out, row, mock, seed_ns=prof.random_ns)
         return row
     jobs = {"T1": lambda: with_random("T1", lambda: build_t1(out, mat, mock, encoder_fn, mp, log, device=t1_dev,
                                                              ready=ready, encoded=pre.get("T1"),
-                                                             t1_loaded=t1_loaded, devices=t1_devs)),
+                                                             t1_loaded=t1_loaded, devices=t1_devs, prof=prof)),
             "C1": lambda: with_random("C1", lambda: build_c1(out, mat, mock, encoder_fn, mp, log, devices=c1_devs,
                                                              ready=ready, encoded=pre.get("C1"),
-                                                             t1_loaded=t1_loaded, per_replica=per_replica)),
+                                                             t1_loaded=t1_loaded, per_replica=per_replica,
+                                                             prof=prof)),
             "F1": lambda: _f1_descriptive(out, mock, iter1_run)}
     built = B.run_builders(out, {n: jobs[n] for n in todo}, concurrent)
     pre.clear()                                  # free the encodings before the randoms / records
@@ -791,7 +857,7 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
     for r in [r for r in rows if r["name"] in CANDIDATES]:
         rr = randoms.get(r["name"])
         if rr is None or rr.get("paired_with") != r["name"] or (r["status"] != "ok" and rr["status"] == "ok"):
-            rr = B.build_random(out, r, mock, seed_ns=RANDOM_NS)        # kept / failed candidates (no work)
+            rr = B.build_random(out, r, mock, seed_ns=prof.random_ns)   # kept / failed candidates (no work)
         rows.append(rr)
         if rr["status"] == "pair_unmatched":
             r.update(status="pair_unmatched", pair_unmatched=rr.get("deployed_match"),
@@ -803,9 +869,10 @@ def build_all(out: Path, mock: bool, mat: dict, s_ids, *, have_extra: bool, info
             r["descriptive"] = True
         if mock:
             r["mock_skill"] = 0.0
-    cj = {"stage": "lcb-build", "mock": bool(mock), "model": C.MODEL, "rows": rows, "config_digest": config_digest(),
+    cj = {"stage": f"{prof.name}-build", "mock": bool(mock), "model": C.MODEL, "rows": rows,
+          "config_digest": prof.digest(),
           "material": dict(info, summary=summ, material_sha256=stamp["material_sha256"], t1_skipped=t1_skipped(mat)),
-          "min_mixed": MIN_MIXED,
+          "min_mixed": prof.min_mixed,
           "schedule": {"concurrent": list(concurrent), "serial_switch": serial, "t1_device": t1_dev,
                        "t1_devices": list(t1_devs), "card_gib": gib, "c1_gpus_per_replica": per_replica,
                        "c1_devices": list(c1_devs), "built_now": list(todo), "kept": [n for n in order if kept[n]]},

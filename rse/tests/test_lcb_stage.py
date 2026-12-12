@@ -152,7 +152,7 @@ def _o(mat, x):
 
 def test_material_refuses_ids_outside_L_S():
     rec = _rec("health:x", "z0", {"s1": "CWCW", "e1": "CWCW"})
-    with pytest.raises(LB.LeakRefused, match="outside L_S"):
+    with pytest.raises(LB.LeakRefused, match="outside the construction role"):
         LB.material([("health", rec)], ["s1", "s2"])
     with pytest.raises(LB.LeakRefused):
         LB.build_all(Path("/nonexistent"), True, {"s1": [], "e1": []}, ["s1"], have_extra=False, info={})
@@ -201,7 +201,7 @@ def test_build_never_sees_L_E_outcomes(tmp_path, monkeypatch):
     assert seen[0] == seen[1] and not ({i for i in seen[0][0]} & {"e1", "e2", "e3"})
     f = tmp_path / "ids.json"
     f.write_text(json.dumps(["s00", "e1"]))
-    with pytest.raises(LB.LeakRefused, match="outside L_S"):
+    with pytest.raises(LB.LeakRefused, match="outside the construction role"):
         LS.build(tmp_path / "0", True, deps, ids_file=f)
     with pytest.raises(SystemExit, match="sealed"):
         deps.sets_load("L_T")

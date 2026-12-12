@@ -190,8 +190,18 @@ def export_items(items_dir: Path | None = None, pool_file: Path | None = None) -
 def load_items(role: str, items_dir: Path | None = None, hdev_path: Path | None = None) -> dict:
     """{id: row} of an iter-1 role (rse.items.load), of H_dev (the E_a and E_b role files, each verified by
     rse.items.load, restricted to the frozen H_dev ids; every H_dev id must be found exactly once) or of Hc_pool
-    (verified against i2_manifest.json)."""
+    (verified against i2_manifest.json). A union 'A+B' (e.g. 'E_a+E_b', rse.b32) = the union of the parts, each
+    loaded as above; an id in two parts is refused."""
     from rse import items as IT
+    if "+" in role:
+        out = {}
+        for part in role.split("+"):
+            rows = load_items(part, items_dir, hdev_path)
+            dup = set(out) & set(rows)
+            if dup:
+                raise SystemExit(f"rse.i2: {len(dup)} ids are in two parts of role {role} (e.g. {sorted(dup)[0]})")
+            out.update(rows)
+        return out
     if role == "H_dev":
         want = load_hdev(hdev_path or HDEV_FILE)["ids"]
         ea, eb = IT.load("E_a", items_dir), IT.load("E_b", items_dir)

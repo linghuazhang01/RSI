@@ -137,7 +137,7 @@ refusals() {
   copy_pass leak
   rm -rf "$RSE_LCB_OUT/build"
   (cd "$root" && "$PY" -I -c 'import json, sys; json.dump(["lcbm-s000", "lcbm-e000"], open(sys.argv[1], "w"))' "$base/leak_ids.json")
-  expect_fail L_E-id-to-build "outside L_S" "$base/leak.log" S build --ids-file "$base/leak_ids.json"
+  expect_fail L_E-id-to-build "outside the construction role" "$base/leak.log" S build --ids-file "$base/leak_ids.json"
   [ -e "$RSE_LCB_OUT/build/candidates.json" ] && { echo "[refusals] leak: something was built"; exit 1; }
 
   copy_pass seed

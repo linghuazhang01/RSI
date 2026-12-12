@@ -134,12 +134,14 @@ def health_cost(run_dir: Path | None, ids: list) -> dict:
     return {i: sum(float(s["n_tok"]) for _, s in ss) / len(ss) for i, ss in rec.samples.items() if i in want and ss}
 
 
-def stage_cost(ids: list, run_dir: Path | None, label: str, mock: bool) -> tuple[dict, str]:
+def stage_cost(ids: list, run_dir: Path | None, label: str, mock: bool, meta_fn=None) -> tuple[dict, str]:
     """Expected tokens per sample of every id: the health stage's measured mean for later stages, else (the health
-    stage itself, or ids it lacks) the difficulty x platform prior."""
+    stage itself, or ids it lacks) the difficulty x platform prior. meta_fn(ids): the metadata of an injected item
+    source (default rse.lcb.sets.problems_meta)."""
     meas = {} if label == "health" else health_cost(run_dir, ids)
-    pri = prior_cost([i for i in ids if i not in meas], _meta_or_none([i for i in ids if i not in meas], mock)
-                     if len(meas) < len(ids) else {})
+    rest = [i for i in ids if i not in meas]
+    pri = prior_cost(rest, ((meta_fn(rest) if meta_fn is not None else _meta_or_none(rest, mock))
+                            if len(meas) < len(ids) else {}))
     src = "health mean n_tok" if meas and not pri else ("difficulty x platform prior" if not meas else
                                                          "health mean n_tok + prior for the rest")
     return dict(pri, **meas), src
@@ -418,12 +420,19 @@ def job_grader(gid: dict) -> str:
 def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int, blocks_by_adapter: dict | None,
         mock: bool, keep_tokens: bool = False, gpus: list | None = None, selection: dict | None = None,
         run_dir: Path | None = None, guard_calib: Path | None = None, unseal=None, concurrency: int | None = None,
-        timeout: float = 6 * 3600) -> dict:
+        timeout: float = 6 * 3600, lock_fn=None, concurrency_fn=None, source=None) -> dict:
     """Score `adapters` on `ids` of `role` at `cap` (stage record = score_meta.json content; score_complete.json when
     complete). adapters: rse.i2.score.run's rows ({name, kind 'zero' | 'candidate', path, art_digest, edit, status,
     paired_with, mock_skill}); blocks_by_adapter {name: [blocks]} sets their seed blocks. selection: the seed scheme
     of the hard set's selection samples (rse.lcb.config.SELECTION) for comparison stages on L_E; the health stage
-    (label 'health') passes None. gpus default: $RSE_GPUS or 0..7."""
+    (label 'health') passes None. gpus default: $RSE_GPUS or 0..7. lock_fn(run_dir, mock): the run-lock check of the
+    calling pipeline (default rse.lcb.health.lock(run_dir, mock, require_gate=False)); concurrency_fn(lock, label):
+    the requests per replica the run lock gives this stage (default run_concurrency). Both are injected by rse.b32,
+    whose run lock is not an iter-2 v3 LCB lock; the defaults leave this pipeline unchanged. source: an item source
+    other than LiveCodeBench graded by the same LCB grader code (rse.b32: the TACO-Verified construction role T_S), an
+    object with .dataset (the stage's dataset tag), .load_items(role) -> {id: row}, .make_grader(out) -> LcbGrader
+    (its own tests index and tests dir) and .meta(ids, mock) -> {id: {difficulty, platform}}; None = LiveCodeBench
+    (load_items, rse.lcb.grade.make_grader with the LCB tests index). One stage has exactly one source."""
     from fw01 import gen as G
     from rse import degen as DEG
     from rse import grading as GR
@@ -436,11 +445,14 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
     guard_calib = Path(guard_calib) if guard_calib is not None else run_dir / "guard" / "calibration_v3.json"
     backend = C.gdn_backend()
     cal = DEG.load_calibration(guard_calib)
-    from rse.lcb import health as H
-    H.lock(run_dir, mock, require_gate=False)        # the stage steps calling this checked the health gate
+    if lock_fn is None:
+        from rse.lcb import health as H
+        H.lock(run_dir, mock, require_gate=False)    # the stage steps calling this checked the health gate
+    else:
+        lock_fn(run_dir, mock)
     lock = RL.verify(run_dir, mock=bool(mock), backend=backend, guard_calibration=cal["hash"])
     DEG.require_state(guard_calib.parent, run_dir)
-    want_c = run_concurrency(lock, label)
+    want_c = (concurrency_fn or run_concurrency)(lock, label)
     if concurrency is not None and int(concurrency) != want_c:
         raise SystemExit(f"rse.lcb.score: concurrency {concurrency} per replica, the run lock gives {want_c} for "
                          f"stage label {label!r} (lcb_concurrency / lcb_concurrency_eval)")
@@ -457,16 +469,23 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
     check_lcb_seed_rules(adapters, label, role, selection)
     bl = SC2.check_seed_plan(adapters, selection)
     adapters = [dict(a, blocks=bl[a["name"]]) for a in adapters]
+    dataset = L.DATASET if source is None else source.dataset
+    if source is not None and any(r in tuple(L.ROLES) + (L.TEST_ROLE,) for r in role.split("+")):
+        raise SystemExit(f"rse.lcb.score: role {role} is LiveCodeBench; an injected item source "
+                         f"({source.dataset}) never grades it")
+    src_items = None
+    if not mock and source is not None:
+        src_items = source.load_items(role)
     grader = None
     if not mock:
-        grader = LG.make_grader(False, out)
+        grader = LG.make_grader(False, out) if source is None else source.make_grader(out)
         grader.check_available()
     gid = grader.identity() if grader else {"backend": "mock (fw01.gen mock generation; nothing graded)"}
     if grader is not None and "lcb_grader_image_id" in lock["core"] \
             and gid.get("image_id") != lock["core"]["lcb_grader_image_id"]:
         raise SystemExit(f"rse.lcb.score: grader image {gid.get('image_id')} is not the run lock's "
                          f"{lock['core']['lcb_grader_image_id']} (the sandbox image changed since prepare)")
-    spec = {"label": label, "role": role, "dataset": L.DATASET, "ids_sha256": _sha(sorted(ids)), "n_items": len(ids),
+    spec = {"label": label, "role": role, "dataset": dataset, "ids_sha256": _sha(sorted(ids)), "n_items": len(ids),
             "cap": int(cap), "orig_caps": [], "bf_caps": [], "decoding": dict(C.DECODING), "seed": C.SEED,
             "block_n": K.BLOCK_N, "keep_tokens": bool(keep_tokens), "selection": selection,
             "concurrency_per_replica": concurrency, "adapters": [{k: a.get(k) for k in ("name", "kind", "samples", "art_digest", "blocks", "paired_with")}
@@ -481,11 +500,12 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
         SC2.verify_complete(out)
         print(json.dumps({"complete": True, "stage": str(out)}))
         return {"complete": True, "errors": 0, "skipped_complete": True}
-    cost, cost_src = stage_cost(ids, run_dir, label, mock)
+    cost, cost_src = stage_cost(ids, run_dir, label, mock,
+                                meta_fn=None if source is None else (lambda x: source.meta(x, mock)))
     sh = frozen_shards(out, ids, n_rep, gpu_ids, cost, cost_src)
     shard = sh["shard"]
     by_shard = {k: [i for i in ids if shard[i] == k] for k in range(n_rep)}
-    ctx = check_context(ids, role, cap, mock, unseal=unseal)
+    ctx = check_context(ids, role, cap, mock, unseal=unseal, items=src_items)
     n_served = SC2.served_count(adapters)
     if n_served > K.MAX_LORAS:
         raise SystemExit(f"rse.lcb.score: {n_served} served adapters per replica > --max-loras {K.MAX_LORAS}")
@@ -562,7 +582,7 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
             if r["status"] == "ok" and not ok:
                 r["status"] = "degenerate" if g.get("reject") else r.get("status")
         phase["guard"] = time.time() - t0 - phase["setup"]
-        base = {"dataset": L.DATASET, "cap": int(cap), "seed": C.SEED, "orig_caps": [], "bf": [],
+        base = {"dataset": dataset, "cap": int(cap), "seed": C.SEED, "orig_caps": [], "bf": [],
                 "decoding": dict(C.DECODING), "block_n": K.BLOCK_N, "runtime": rt, "keep_tokens": bool(keep_tokens),
                 # fw01.gen: the job lock carries the LCB grader (not the math grader), no answer-region readout of
                 # truncated samples at the cap (T is decided by finish / n_tok), longest expected items first
@@ -571,7 +591,7 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
         specs = SC2.job_specs(adapters, usable, by_shard, base, out, label, mock, dep, fp)
         if not mock:
             restore = LG.install(G, grader)
-        jobs = build_jobs(specs, role, mock, unseal=unseal)
+        jobs = build_jobs(specs, role, mock, unseal=unseal, items=src_items)
         eps = [G.Endpoint(s.endpoint, concurrency) for s in srvs]
         t_gen = time.time()
         try:
@@ -622,7 +642,7 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
                                 "concurrency_per_replica": concurrency,
                                 "probe": summarize_probe([r for r in load_probe(out) if r.get("ts", 0) >= t0],
                                                          concurrency)})
-    meta = {"label": label, "role": role, "dataset": L.DATASET, "cap": int(cap), "n_items": len(ids),
+    meta = {"label": label, "role": role, "dataset": dataset, "cap": int(cap), "n_items": len(ids),
             "errors": len(errs), "stalled": stalled, "mock": bool(mock), "context": ctx,
             "throughput": SC.ledger_state(out), "usable": usable, "status": {r["name"]: r["status"] for r in cand},
             "guard": {r["name"]: r.get("guard") for r in cand}, "guard_replica": guard_replica,

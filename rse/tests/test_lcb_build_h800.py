@@ -322,6 +322,28 @@ def test_t1_preflight_oom_becomes_build_infra_error(monkeypatch, kind):
 
 
 @needs_torch
+def test_t1_preflight_oom_names_the_callers_env_var(monkeypatch):
+    """Audit b32 #4: the b32 build reads RSE_B32_T1_GPUS, so its T1 preflight must name that variable (not the lcb
+    one) and suggest the current GPU count + 1; the b32 profile passes it, the lcb profile keeps RSE_LCB_T1_GPUS."""
+    import torch
+
+    from rse.b32 import build as BB
+    from rse.i2 import train as TR
+    assert BB.profile("code").t1_gpus_env == "RSE_B32_T1_GPUS" == BB.profile("math").t1_gpus_env
+    assert LB.lcb_profile().t1_gpus_env == "RSE_LCB_T1_GPUS"
+    assert "t1_gpus_env=prof.t1_gpus_env" in Path(LB.__file__).read_text()     # _build_t1 forwards the profile's
+    model = _drop_tiny(seed=2)
+
+    def boom(*a, **k):
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 9.00 GiB")
+    monkeypatch.setattr(TR, "_hidden", boom)
+    with pytest.raises(TR.BuildInfraError) as ei:
+        TR.train_lora(model, _Store(model), _examples(), _cfg(), MODS, preflight=True, t1_gpus_env=BB.T1_GPUS_ENV)
+    msg = str(ei.value)
+    assert "RSE_B32_T1_GPUS=2" in msg and "RSE_LCB_T1_GPUS" not in msg    # CPU model: 1 GPU now -> suggest 2
+
+
+@needs_torch
 def test_t1_preflight_other_errors_pass_through(monkeypatch):
     from rse.i2 import train as TR
     model = _drop_tiny(seed=2)
