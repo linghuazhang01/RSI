@@ -229,6 +229,12 @@ def adapter_digest(d: Path) -> str:
     return h.hexdigest()[:16]
 
 
+def row_tau(r: dict) -> float:
+    """The served-norm cap of a row: its 'tau_cap' when given (rse.rchain's stacked final adapters), else C.TAU."""
+    t = r.get("tau_cap")
+    return float(t) if t is not None else C.TAU
+
+
 def export(rows: list[dict], out: Path, model_path: Path, mock: bool, n_rep: int) -> dict:
     """PEFT dirs for every ok row, the zero adapter (zero_drift; zero_r<k> for a fresh reference) and the tiny guard
     control; returns {name: adapter dir}. A row whose served norm exceeds the cap becomes over_cap_deployed (the
@@ -244,7 +250,7 @@ def export(rows: list[dict], out: Path, model_path: Path, mock: bool, n_rep: int
                 d = out / "adapters" / r["name"]
                 d.mkdir(parents=True, exist_ok=True)
                 (d / "adapter.json").write_text(json.dumps({"name": r["name"], "digest": r.get("art_digest")}))
-                if float((r.get("edit") or {}).get("rel_max") or 0) > C.TAU * 1.01:
+                if float((r.get("edit") or {}).get("rel_max") or 0) > row_tau(r) * 1.01:
                     r.update(status="over_cap_deployed", export_error="served ||dW||/||W|| above the cap (mock)")
                     continue
                 ads[r["name"]] = str(d)
@@ -276,7 +282,7 @@ def export(rows: list[dict], out: Path, model_path: Path, mock: bool, n_rep: int
         stamp = d / "rse_digest.txt"
         try:
             if not stamp.exists() or stamp.read_text().strip() != dig:
-                save_peft(lo, d, store, base_model=str(model_path), dtype="bfloat16", tau=C.TAU)
+                save_peft(lo, d, store, base_model=str(model_path), dtype="bfloat16", tau=row_tau(r))
                 stamp.write_text(dig)
         except ValueError as e:                # served-dtype cap / finiteness: this candidate only
             r.update(status="over_cap_deployed", export_error=str(e)[:300])

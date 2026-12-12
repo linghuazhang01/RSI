@@ -205,16 +205,86 @@ def job_specs(adapters: list, usable: dict, by_shard: dict, base: dict, out: Pat
     return specs
 
 
+# ---------------------------------------------------------------- server reuse across adjacent stages (item 12b)
+REUSE_ENV = "RSE_RCHAIN_REUSE_SERVERS"
+_POOL: dict = {"depth": 0, "key": None, "srvs": None, "loaded": {}, "stage": None, "n_starts": 0}
+
+
+class server_pool:
+    """`with server_pool():` adjacent run() calls of the SAME checkpoint and server configuration keep one set of
+    servers (gate H -> V, the joint fork gate, the final's selection -> H -> V -> stacked screen check). Each stage
+    still writes its own record, verifies its deployed digests and runs its guard; any difference in checkpoint
+    fingerprint, tokenizer, max rank, max LoRAs, server flags or ordered GPU identity, or a LoRA name already loaded
+    with another deployed digest, restarts the servers. RSE_RCHAIN_REUSE_SERVERS=off: every stage starts its own."""
+
+    def __enter__(self):
+        self.on = os.environ.get(REUSE_ENV, "on") != "off"
+        if os.environ.get(REUSE_ENV, "on") not in ("on", "off"):
+            raise SystemExit(f"{REUSE_ENV} must be on or off")
+        if self.on:
+            _POOL["depth"] += 1
+        return _POOL
+
+    def __exit__(self, *exc):
+        if self.on:
+            _POOL["depth"] -= 1
+            if _POOL["depth"] <= 0:
+                _POOL["depth"] = 0
+                release_pool()
+        return False
+
+
+def pool_active() -> bool:
+    return _POOL["depth"] > 0
+
+
+def release_pool() -> None:
+    """Stop the pooled servers (also before anything else needs the GPUs, e.g. a guard calibration)."""
+    srvs = _POOL.get("srvs")
+    _POOL.update(key=None, srvs=None, loaded={}, stage=None)
+    if srvs:
+        from rsicore.servers import stop_servers
+        stop_servers(srvs)
+
+
+def pool_key(model_fp: str, gpu_ids: list, n_loras: int, max_rank: int, extra: list) -> dict:
+    return {"model_fingerprint": model_fp, "tokenizer": os.environ.get("RSE_TOKENIZER_SHA"),
+            "gpu_identity": [dict(g) for g in gpu_ids], "max_loras": int(n_loras), "max_lora_rank": int(max_rank),
+            "server_args": [str(x) for x in extra]}
+
+
+def reuse_decision(prev_key: dict | None, prev_loaded: dict, key: dict, want: dict) -> tuple[bool, str]:
+    """(reuse?, reason). want / prev_loaded: {served LoRA name: deployed digest}."""
+    if prev_key is None:
+        return False, "no pooled servers"
+    diff = sorted(k for k in key if key[k] != prev_key.get(k))
+    if diff:
+        return False, "differs in " + ", ".join(diff)
+    clash = sorted(n for n in want if n in prev_loaded and prev_loaded[n] != want[n])
+    if clash:
+        return False, f"LoRA name(s) loaded with another deployed digest: {clash}"
+    return True, "same checkpoint and server configuration"
+
+
 def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list, gpus: list, mock: bool,
         guard_calib: Path, run_dir: Path, orig_caps: list | None = None, bf_caps: list | None = None,
         selection: dict | None = None, keep_tokens: bool = True, concurrency: int = 32,
-        timeout: float = 6 * 3600) -> dict:
-    """adapters: [{name, kind: 'zero' | 'candidate', samples, blocks (seed blocks; rse.i2.stage1 lays them out), path
+        timeout: float = 6 * 3600, model_path: str | Path | None = None, max_lora_rank: int = 64,
+        max_loras: int | None = None, priority: dict | None = None) -> dict:
+    """priority: {item id: expected generated tokens} (item 12c): items are submitted longest-expected first within
+    the fixed (adapter, shard) endpoints (fw01.gen's job priority; order only: the samples, seeds and the item ->
+    shard map are unchanged); recorded as the stage's order policy.
+    adapters: [{name, kind: 'zero' | 'candidate', samples, blocks (seed blocks; rse.i2.stage1 lays them out), path
     (raw LoRA / mock json; candidates), art_digest, edit (facts), status ('ok' | ...), paired_with}]. Zero adapters
     are never guard-rejected (they are guard controls); they are ONE served adapter (the zero LoRA, loaded once per
     replica under the first zero adapter's name) and differ only by their seed blocks. selection: the seed scheme of
     the hard set's selection samples ({seed, blocks, block_n}); no adapter may use those blocks. Returns the stage
-    meta; writes score_complete.json when complete."""
+    meta; writes score_complete.json when complete.
+    model_path: the served base checkpoint (default None = resolve_model(C.MODEL), M_0; rse.rchain passes a merged
+    M_g; mock: only feeds the mock model fingerprint). max_lora_rank / max_loras: vLLM --max-lora-rank / --max-loras
+    (defaults 64 / K.MAX_LORAS). A row's optional 'tau_cap' replaces C.TAU in the PEFT export's served-norm check.
+    The stage spec gains base_model_fingerprint / max_lora_rank / max_loras keys only for non-default arguments, so
+    every existing stage.json (and its resume) is unchanged."""
     orig_caps = list(K.ORIG_CAPS if orig_caps is None else orig_caps)
     bf_caps = list(K.BF_CAPS if bf_caps is None else bf_caps)
     from fw01 import gen as G
@@ -235,12 +305,20 @@ def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list
         raise SystemExit("rse.i2.score: a BF pass needs the token ids (keep_tokens)")
     bl = check_seed_plan(adapters, selection)
     adapters = [dict(a, blocks=bl[a["name"]]) for a in adapters]
+    n_loras = int(max_loras) if max_loras is not None else K.MAX_LORAS
+    base_fp = None
+    if model_path is not None:
+        base_fp = G.model_fingerprint(Path(model_path), mock)
     spec = {"label": label, "role": role, "ids_sha256": _sha(sorted(ids)), "n_items": len(ids), "cap": int(cap),
             "orig_caps": list(orig_caps), "bf_caps": list(bf_caps), "decoding": dict(C.DECODING), "seed": C.SEED,
             "block_n": K.BLOCK_N, "keep_tokens": bool(keep_tokens), "selection": selection,
             "adapters": [{k: a.get(k) for k in ("name", "kind", "samples", "art_digest", "blocks", "paired_with")}
                          for a in adapters],
             "run_lock_core_sha": lock["core_sha"], "guard_calibration": cal["hash"], "mock": bool(mock)}
+    spec.update(nondefault_spec(base_fp, max_lora_rank, max_loras))
+    if priority:                         # item 12c: the order policy is part of the stage record (resume: same order)
+        spec["order_policy"] = {"policy": "longest_expected_first", "priority_sha256": _sha(
+            {i: round(float(priority.get(i, 0.0)), 1) for i in sorted(ids)})}
     srec = stage_record(out, spec)
     gpu_ids = SC.gpu_identity(gpus, mock)
     if (out / COMPLETE).exists():
@@ -252,14 +330,16 @@ def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list
     by_shard = {k: [i for i in ids if shard[i] == k] for k in range(n_rep)}
     ctx = check_context(ids, role, cap, mock)
     n_served = served_count(adapters)
-    if n_served > K.MAX_LORAS:
+    if n_served > n_loras:
         raise SystemExit(f"rse.i2.score: {n_served} served adapters (candidates + one zero + guard_tiny) per replica > "
-                         f"--max-loras {K.MAX_LORAS}")
+                         f"--max-loras {n_loras}")
     rows = [{"name": a["name"], "status": a.get("status", "ok"), "path": a.get("path"), "art_digest": a.get("art_digest"),
-             "edit": a.get("edit") or {}, "kind": a["kind"], "paired_with": a.get("paired_with")}
+             "edit": a.get("edit") or {}, "kind": a["kind"], "paired_with": a.get("paired_with"),
+             "tau_cap": a.get("tau_cap")}
             for a in adapters if a["kind"] != "zero"]
-    model_path = None
-    if not mock:
+    if model_path is not None:
+        model_path = Path(model_path)
+    elif not mock:
         from rsicore.config import resolve_model
         model_path = Path(resolve_model(C.MODEL))
     SC.settle_stale(out, False)
@@ -271,6 +351,9 @@ def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list
     srvs, errs, stalled, restore = [], [], None, None
     n_before = n_traj(out)
     phase = {}
+    pooled = pool_active()
+    srv_rec = {"pooled": pooled}
+    ok_exit = False
     prog = None if mock else SC.Progress()
     try:
         zname = next((a["name"] for a in adapters if a["kind"] == "zero"), None)
@@ -282,10 +365,46 @@ def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list
                     ads[a["name"]] = ads[SC.DRIFT]
             dep = SC.freeze_deployed(out, {n: DEG.deployed_digest(x, mock, None) for n, x in ads.items()})
             return ads, dep, G.model_fingerprint(model_path, mock)
+        extra = [] if mock else list(C.profile().server_args())
         if mock:
             ads, dep, fp = prepare()
             from rse.reference import mock_runtime
             rt = mock_runtime()
+            if pooled:                     # the decision is recorded in mock too (no servers exist)
+                key = pool_key(fp, gpu_ids, n_loras, int(max_lora_rank), extra)
+                want = {n: dep.get(n) for n in served_names(adapters, ads) + [SC.TINY]}
+                reuse, why = reuse_decision(_POOL["key"], _POOL["loaded"], key, want)
+                srv_rec.update(reused=reuse, reason=why, previous_stage=_POOL["stage"] if reuse else None)
+                _POOL.update(key=key, loaded=want, stage=str(out))
+                _POOL["n_starts"] += 0 if reuse else 1
+        elif pooled and _POOL["srvs"]:
+            ads, dep, fp = prepare()
+            key = pool_key(fp, gpu_ids, n_loras, int(max_lora_rank), extra)
+            load = served_names(adapters, ads) + [SC.TINY]
+            want = {n: dep.get(n) for n in load}
+            reuse, why = reuse_decision(_POOL["key"], _POOL["loaded"], key, want)
+            srv_rec.update(reused=reuse, reason=why, previous_stage=_POOL["stage"] if reuse else None)
+            if reuse:
+                srvs = _POOL["srvs"]
+                drop = [n for n in _POOL["loaded"] if n not in want]
+                new = [n for n in load if n not in _POOL["loaded"]]
+                for s in srvs:
+                    for n in drop:
+                        s.unload_lora(n)
+                    for n in new:
+                        s.load_lora(n, Path(ads[n]))
+                srv_rec.update(unloaded=drop, loaded=new, kept=[n for n in load if n in _POOL["loaded"]])
+            else:
+                release_pool()
+                from fw01.score import start_servers
+                srvs = start_servers(model_path, gpus, out, max_loras=n_loras, max_rank=int(max_lora_rank),
+                                     extra=extra)
+                for s in srvs:
+                    for n in load:
+                        s.load_lora(n, Path(ads[n]))
+                _POOL["n_starts"] += 1
+            _POOL.update(key=key, srvs=srvs, loaded=want, stage=str(out))
+            rt = G.runtime_identity(srvs, mock)
         else:
             # the CPU export (PEFT dirs, norm checks) runs in a worker thread while the servers start, as in
             # rse.score (the --max-loras value is fixed, so the servers need none of its results)
@@ -295,7 +414,8 @@ def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list
             ex = ThreadPoolExecutor(max_workers=1)
             fut = ex.submit(prepare)
             try:
-                srvs = start_servers(model_path, gpus, out, max_loras=K.MAX_LORAS, extra=C.profile().server_args())
+                srvs = start_servers(model_path, gpus, out, max_loras=n_loras, max_rank=int(max_lora_rank),
+                                     extra=C.profile().server_args())
             finally:
                 ex.shutdown(wait=True)
             ads, dep, fp = fut.result()
@@ -309,6 +429,11 @@ def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list
             for f in futs:
                 f.result()
             rt = G.runtime_identity(srvs, mock)
+            if pooled:
+                _POOL.update(key=pool_key(fp, gpu_ids, n_loras, int(max_lora_rank), extra), srvs=srvs,
+                             loaded={n: dep.get(n) for n in load}, stage=str(out))
+                _POOL["n_starts"] += 1
+                srv_rec.update(reused=False, reason="no pooled servers")
         RL.add(run_dir, "runtime", RL.runtime_key(rt, mock))
         phase["setup"] = time.time() - t0
         cand = [r for r in rows]
@@ -334,6 +459,8 @@ def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list
         base = {"dataset": "simple_math_pool", "cap": int(cap), "seed": C.SEED, "orig_caps": list(orig_caps),
                 "bf": list(bf_caps), "decoding": dict(C.DECODING), "block_n": K.BLOCK_N, "runtime": rt,
                 "keep_tokens": bool(keep_tokens)}
+        if priority:
+            base["priority"] = {i: round(float(priority.get(i, 0.0)), 1) for i in ids}
         specs = job_specs(adapters, usable, by_shard, base, out, label, mock, dep, fp)
         if not mock:
             _, restore = GR.install(G, out / GR.FAULTS)
@@ -348,24 +475,29 @@ def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list
             errs = [{"error": stalled}]
         finally:
             phase["generation"] = time.time() - t_gen
+        ok_exit = True
     finally:
         if restore is not None:
             restore()
-        if srvs:
+        if srvs and not (pooled and ok_exit and _POOL.get("srvs") is srvs):
             from rsicore.servers import stop_servers
             stop_servers(srvs)
+            if _POOL.get("srvs") is srvs:
+                _POOL.update(key=None, srvs=None, loaded={}, stage=None)
         secs = time.time() - t0
         SC._append_ledger(out, {"type": "close", "attempt": attempt, "finished": time.strftime("%F %T"),
                                 "seconds": round(secs, 1), "gpus": n_rep, "gpu_hours": round(secs * n_rep / 3600, 4),
                                 "new_trajectories": max(0, n_traj(out) - n_before), "mock": bool(mock),
-                                "errors": len(errs), "stalled": stalled,
+                                "errors": len(errs), "stalled": stalled, "servers": srv_rec,
                                 "descriptive": SC.phase_record(phase, prog, srvs)})
     meta = {"label": label, "role": role, "cap": int(cap), "n_items": len(ids), "errors": len(errs),
             "stalled": stalled, "mock": bool(mock), "context": ctx, "throughput": SC.ledger_state(out),
             "usable": usable, "status": {r["name"]: r["status"] for r in cand},
             "guard": {r["name"]: r.get("guard") for r in cand}, "guard_replica": guard_replica,
-            "gdn_prefill_backend": backend, "max_loras": K.MAX_LORAS, "served_per_replica": n_served,
-            "gpu_identity": gpu_ids, "blocks": bl,
+            "gdn_prefill_backend": backend, "max_loras": n_loras, "served_per_replica": n_served,
+            "gpu_identity": gpu_ids, "blocks": bl, "servers": srv_rec,
+            "order_policy": ("longest expected first (priority = expected generated tokens per item)" if priority
+                             else "seeded shuffle (fw01.gen)"),
             "stage_spec_sha256": srec["spec_sha256"]}
     if not mock:
         meta["grading"] = {"parser_exceptions": GR.parser_exceptions(out), "faults": GR.resolve(out)}
@@ -379,6 +511,20 @@ def run(out: Path, *, label: str, role: str, ids: list, cap: int, adapters: list
             (out / "score_meta.json").write_text(json.dumps(meta, indent=1, default=str))
     print(json.dumps({k: meta.get(k) for k in ("label", "n_items", "errors", "stalled")}))
     return meta
+
+
+def nondefault_spec(base_fp: str | None, max_lora_rank: int, max_loras: int | None) -> dict:
+    """The stage-spec keys of non-default serving arguments (rse.rchain): base_model_fingerprint when a model_path was
+    given, max_lora_rank when != 64, max_loras when given and != K.MAX_LORAS. {} for the defaults (existing stage
+    specs stay byte-identical)."""
+    out = {}
+    if base_fp is not None:
+        out["base_model_fingerprint"] = base_fp
+    if int(max_lora_rank) != 64:
+        out["max_lora_rank"] = int(max_lora_rank)
+    if max_loras is not None and int(max_loras) != K.MAX_LORAS:
+        out["max_loras"] = int(max_loras)
+    return out
 
 
 def _build_jobs(specs: list, role: str, mock: bool, items: dict | None = None) -> list:
@@ -436,11 +582,44 @@ def write_complete(out: Path, adapters: list, usable: dict, ids: list, n_rep: in
     return rec
 
 
+# item 12f: a complete stage is hashed once per read-only snapshot and process; its parsed records are reused.
+# The snapshot = (path, size, mtime_ns, inode) of every file of the stage's top level and of its job dirs: any write
+# (resume, a new grading fault, a replaced records file) changes it and forces a full re-verification.
+_VERIFIED: dict = {}
+_RECORDS: dict = {}
+
+
+def _snapshot(out: Path) -> tuple:
+    files = [p for p in Path(out).iterdir() if p.is_file()]
+    gen = Path(out) / "gen"
+    if gen.exists():
+        files += [p for d in gen.iterdir() if d.is_dir() for p in d.iterdir() if p.is_file()]
+    for sub in (Path(out) / "grading_faults",):
+        if sub.exists():
+            files += [p for p in sub.rglob("*") if p.is_file()]
+    out_ = []
+    for p in sorted(files):
+        st = p.stat()
+        out_.append((str(p), st.st_size, st.st_mtime_ns, st.st_ino))
+    return tuple(out_)
+
+
 def verify_complete(out: Path) -> dict:
     out = Path(out)
     p = out / COMPLETE
     if not p.exists():
         raise SystemExit(f"{out}: no {COMPLETE} (the stage is not complete; rerun its script to resume)")
+    key = str(out.resolve())
+    snap = _snapshot(out)
+    hit = _VERIFIED.get(key)
+    if hit is not None and hit[0] == snap:
+        return hit[1]
+    rec = _verify_complete(out, p)
+    _VERIFIED[key] = (snap, rec)
+    return rec
+
+
+def _verify_complete(out: Path, p: Path) -> dict:
     rec = json.loads(p.read_text())
     bad = []
     for name, f in (("stage_sha256", "stage.json"), ("shards_sha256", "shards.json"),
@@ -461,15 +640,28 @@ def verify_complete(out: Path) -> dict:
 
 def records(out: Path, adapter: str, stage_tag: str | None = None):
     """rse.i2.outcomes.Records of one adapter of a complete stage (all its shards)."""
+    import copy
+
     from rse.i2 import outcomes as O
     rec = verify_complete(out)
+    ck = (str(Path(out).resolve()), adapter, stage_tag)
+    snap = _VERIFIED[str(Path(out).resolve())][0]
+    hit = _RECORDS.get(ck)
+    if hit is not None and hit[0] == snap:
+        r = copy.copy(hit[1])
+        r.samples = {k: list(v) for k, v in hit[1].samples.items()}
+        return r
     st = json.loads((Path(out) / "stage.json").read_text())
     dirs = [Path(out) / "gen" / jn for jn in rec["records_sha256"] if jn.rsplit("__s", 1)[0] == adapter]
     if not dirs:
         raise SystemExit(f"rse.i2: {adapter} has no scored job in {out}")
-    return O.Records.from_job_dirs(stage_tag or f"{st['spec']['label']}:{st['spec_sha256'][:12]}", adapter, dirs,
-                                   source=adapter, seed=int(st["spec"]["seed"]),
-                                   block_n=int(st["spec"].get("block_n", K.BLOCK_N)))
+    r = O.Records.from_job_dirs(stage_tag or f"{st['spec']['label']}:{st['spec_sha256'][:12]}", adapter, dirs,
+                                source=adapter, seed=int(st["spec"]["seed"]),
+                                block_n=int(st["spec"].get("block_n", K.BLOCK_N)))
+    _RECORDS[ck] = (snap, r)
+    out_r = copy.copy(r)
+    out_r.samples = {k: list(v) for k, v in r.samples.items()}
+    return out_r
 
 
 def spec_adapter(out: Path, name: str) -> dict | None:

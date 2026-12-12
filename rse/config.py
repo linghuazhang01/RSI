@@ -64,6 +64,13 @@ RANDOM_ARM = {"H": "random-history", "sH": "random-history", "AT": "random-attr"
 BINDING_KEYS = {"smoke_history": ("run_lock",), "history": ("run_lock", "guard_calibration"),
                 "smoke_main": ("run_lock", "guard_calibration", "reference", "experience"),
                 "main": ("run_lock", "guard_calibration", "reference", "experience")}
+# rchain (recursive self-write chain on a fixed 32k budget, rse/rchain): additive entries only; a chain launch is
+# dispatched to rse.rchain.hooks by lora_code/rse_bridge.py (rse.stage == 'rchain'), every iter-1 stage is unchanged
+PREFIX.update({("rchain", "attr"): "CA", ("rchain", "raw-native"): "CR"})
+RANDOM_PREFIX.update({"CA": "CAR", "CR": "CRR"})
+RANDOM_ARM.update({"CA": "random-attr", "CR": "random-raw"})
+EDITOR_SEED_OFFSET["rchain"] = 600000
+BINDING_KEYS["rchain"] = ("run_lock", "guard_calibration")
 
 
 def cand_name(stage: str, arm: str, th: int) -> str:

@@ -185,7 +185,7 @@ class Evidence:
         for r in list(ledger.get("by_edit") or []) + list(ledger.get("by_process") or []):
             if r.get("id"):
                 gs[r["id"]] = {"cards": list(r["cards"]), "interval": (round(r["lo"], 2), round(r["hi"], 2)),
-                               "n": int(r["n"]),
+                               "n": int(r["n"]), "layer_ids": [int(x) for x in (r.get("layer_ids") or [])],
                                "triples": ({"Δacc@64k": (round(r["mean"], 2), round(r["lo"], 2), round(r["hi"], 2))}
                                            if "mean" in r else {})}
         return cls(cs, gs)
@@ -209,6 +209,10 @@ class Evidence:
         layers = set()
         for c in cards:
             layers |= set((self.cards.get(c) or {}).get("layers") or [])
+        for r in refs:
+            # a ledger group's own layer list (rse.rchain: its cards may be of earlier generations, '<name>@g<k>',
+            # absent from this generation's cards; impl audit finding 8)
+            layers |= set((self.groups.get(r) or {}).get("layer_ids") or [])
         return {"unknown": unknown, "support": len(cards), "layers": layers, "intervals": ivs}
 
 
@@ -441,15 +445,20 @@ def feedback(v: dict) -> str:
             + "\nRewrite the complete notes following every rule.")
 
 
-def write_notes(card_dir: Path, writer, mock: bool, retries: int = C.EXP_NOTES_RETRIES) -> dict:
+def write_notes(card_dir: Path, writer, mock: bool, retries: int = C.EXP_NOTES_RETRIES,
+                prompt_template: str | None = None, leak_items: dict | None = None) -> dict:
+    """prompt_template: a PROMPT-like template with the same fields ({n_ed}, {n_rnd}, {max_tok}, {cards}, {ledger});
+    leak_items: {id: {prompt, reference}} the leak scan uses. None (both) = PROMPT and problem_items(mock) (E_a, P,
+    S), exactly the iter-1 behaviour (rse.rchain passes its own prompt and its screen + gate-fold problems)."""
     cards_md = (card_dir / "cards.md").read_text()
     ledger_md = (card_dir / "ledger.md").read_text()
     ledger = json.loads((card_dir / "ledger.json").read_text())
     cards = json.loads((card_dir / "cards.json").read_text())
     allowed = allowed_numbers(cards_md, ledger_md)
-    leak = LeakIndex(problem_items(mock))
+    leak = LeakIndex(problem_items(mock) if leak_items is None else leak_items)
     ev = Evidence.from_files(cards, ledger)
-    prompt = PROMPT.format(n_ed=sum(c.get("kind") == "editor" for c in cards),
+    prompt = (PROMPT if prompt_template is None else prompt_template).format(
+                           n_ed=sum(c.get("kind") == "editor" for c in cards),
                            n_rnd=sum(c.get("kind") == "random" for c in cards),
                            max_tok=C.EXP_NOTES_MAX_TOKENS, cards=cards_md, ledger=ledger_md)
     first = [{"role": "user", "content": prompt}]
@@ -476,6 +485,11 @@ def write_notes(card_dir: Path, writer, mock: bool, retries: int = C.EXP_NOTES_R
     meta = {"attempts": len(log), "violation_rate_per_attempt": rate, "tokens": log[-1]["validation"]["tokens"],
             "rules": list(RULE_KEYS), "final_ok": True, "leak_roles_in_loop": ["E_a", "P", "S"],
             "tokenizer": "checkpoint" if __import__("os").environ.get(C.TOKENIZER_ENV) else "conservative estimate"}
+    if leak_items is not None:
+        meta["leak_roles_in_loop"] = "caller-supplied problems"
+        meta["leak_items_n"] = len(leak_items)
+    if prompt_template is not None:
+        meta["prompt_template_sha256"] = hashlib.sha256(prompt_template.encode()).hexdigest()
     if hasattr(writer, "generation_policy"):
         meta["generation_policy"] = writer.generation_policy
     (card_dir / "notes_meta.json").write_text(json.dumps(meta, indent=1))

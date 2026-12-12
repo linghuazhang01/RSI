@@ -202,6 +202,9 @@ def load_items(role: str, items_dir: Path | None = None, hdev_path: Path | None 
                 raise SystemExit(f"rse.i2: {len(dup)} ids are in two parts of role {role} (e.g. {sorted(dup)[0]})")
             out.update(rows)
         return out
+    if role.startswith("rchain_math:") or role.startswith("rchain_bench:"):
+        from rse.rchain import roles as RR
+        return RR.load_items(role)
     if role == "H_dev":
         want = load_hdev(hdev_path or HDEV_FILE)["ids"]
         ea, eb = IT.load("E_a", items_dir), IT.load("E_b", items_dir)

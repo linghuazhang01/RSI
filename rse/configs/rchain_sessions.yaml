@@ -1,0 +1,32 @@
+# rchain editor sessions (rse/rchain; recursive self-write chain on a fixed 32,768-token budget): one Paper B
+# sessions-only launch per generation with the RP interface (as iter-1: no train_loss / compare, a tool-free diagnosis
+# turn), --model = the generation's current model M_g, the screen = the chain's screen role (math: E_a minus defective,
+# 279 items; code: TACO T_S, 600), nothing gated inside the launch. rse.rchain.sessions passes the per-generation values
+# (rse.generation / chain_dir / arms / history_dir / experience / probe_dir / binding, fw01.screen_ids_file,
+# simple.screen_n, timeouts, H800 server arguments) as --set after this file. Candidates are probed during the session
+# (rse.rchain.probe), filtered and gated by rse.rchain after it.
+tools:
+  train_loss: false
+  compare: false
+  candidate: false
+editor:
+  history_tool: false        # the arm's history tools come from rse.rchain.hooks.chat_tools_for
+fw01:
+  interface: rp
+  sessions_only: true
+rse:
+  stage: rchain
+  arms: [attr]
+decoding:                    # the fixed budget (the scripts also pass these as --set after the profile's session sets)
+  screen:
+    max_tokens: 32768
+  gate:
+    max_tokens: 32768
+search:
+  threads: 8
+  steps: 1
+  max_candidates: 8
+mock_overrides:
+  search:
+    threads: 8
+    max_candidates: 8

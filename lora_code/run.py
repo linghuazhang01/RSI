@@ -981,6 +981,10 @@ class Run:
                 devs = [devs[(j // 2) % len(devs)] for j in range(2 * len(devs))]
             ws.set_devices(devs)
             ws.warm_devices()
+        if rse_on and hasattr(RH, "before_proposals"):
+            # rchain (review round 2, item 12a): the editor replicas and the tool copies are warm; the proposals (and
+            # their timers) start only when the generation's probe service is ready as well
+            RH.before_proposals(cfg)
         sc = cfg.get("search", {})
         ss = search_settings(cfg)
         # one step (8 sessions x 1 step): no session sees this generation's other candidates, so

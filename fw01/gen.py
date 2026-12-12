@@ -399,6 +399,9 @@ class Job:
         self.blocks = [int(b) for b in spec.get("blocks", [0])]
         self.block_n = job_block_n(spec)
         self.mock_skill = spec.get("mock_skill")          # mock only: accuracy offset of this model (rse)
+        # mock only (rse.rchain probe): length multiplier - 1; when set, the length stream is paired by (item, seed)
+        # across models (a neutral edit then has exactly the zero adapter's lengths)
+        self.mock_length = spec.get("mock_length")
         self.cap = int(spec["cap"])
         self.seed = int(spec.get("seed", 42))
         self.dec = dict(DEFAULT_DECODING, **(spec.get("decoding") or {}))
@@ -869,6 +872,10 @@ def mock_jobs(jobs: list[Job]) -> list:
                 rng = random.Random(h * 1000 + 7919 * sample_seed(job.seed, nb * b + k, nb))
                 loop = rng.random() < 0.01
                 n = int(rng.lognormvariate(0, 0.6) * scale)
+                if job.mock_length is not None:              # paired length stream (rse.rchain probe mock)
+                    lrng = random.Random(hi * 1000 + 7919 * sample_seed(job.seed, nb * b + k, nb))
+                    loop = lrng.random() < 0.01
+                    n = int(lrng.lognormvariate(0, 0.6) * scale * (1.0 + float(job.mock_length)))
                 fin = (not loop) and n <= job.cap
                 n_tok = n if fin else job.cap
                 te = None if loop else int(n * 0.85)

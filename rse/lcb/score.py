@@ -420,7 +420,8 @@ def job_grader(gid: dict) -> str:
 def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int, blocks_by_adapter: dict | None,
         mock: bool, keep_tokens: bool = False, gpus: list | None = None, selection: dict | None = None,
         run_dir: Path | None = None, guard_calib: Path | None = None, unseal=None, concurrency: int | None = None,
-        timeout: float = 6 * 3600, lock_fn=None, concurrency_fn=None, source=None) -> dict:
+        timeout: float = 6 * 3600, lock_fn=None, concurrency_fn=None, source=None,
+        model_path: str | Path | None = None, max_lora_rank: int = 64, max_loras: int | None = None) -> dict:
     """Score `adapters` on `ids` of `role` at `cap` (stage record = score_meta.json content; score_complete.json when
     complete). adapters: rse.i2.score.run's rows ({name, kind 'zero' | 'candidate', path, art_digest, edit, status,
     paired_with, mock_skill}); blocks_by_adapter {name: [blocks]} sets their seed blocks. selection: the seed scheme
@@ -432,7 +433,9 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
     other than LiveCodeBench graded by the same LCB grader code (rse.b32: the TACO-Verified construction role T_S), an
     object with .dataset (the stage's dataset tag), .load_items(role) -> {id: row}, .make_grader(out) -> LcbGrader
     (its own tests index and tests dir) and .meta(ids, mock) -> {id: {difficulty, platform}}; None = LiveCodeBench
-    (load_items, rse.lcb.grade.make_grader with the LCB tests index). One stage has exactly one source."""
+    (load_items, rse.lcb.grade.make_grader with the LCB tests index). One stage has exactly one source.
+    model_path / max_lora_rank / max_loras: as rse.i2.score.run (served base checkpoint, default M_0; vLLM LoRA
+    limits, defaults 64 / K.MAX_LORAS; spec keys added only for non-default arguments; rows carry 'tau_cap')."""
     from fw01 import gen as G
     from rse import degen as DEG
     from rse import grading as GR
@@ -494,6 +497,9 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
             "grader": {k: gid.get(k) for k in ("version", "backend", "timeout_s", "grade_py_sha256",
                                                 "testing_util_sha256", "image_id", "procs", "limits", "image")
                        if k in gid}}
+    n_loras = int(max_loras) if max_loras is not None else K.MAX_LORAS
+    spec.update(SC2.nondefault_spec(G.model_fingerprint(Path(model_path), mock) if model_path is not None else None,
+                                    max_lora_rank, max_loras))
     srec = SC2.stage_record(out, spec)
     gpu_ids = SC.gpu_identity(gpus, mock)
     if (out / COMPLETE).exists():
@@ -507,13 +513,15 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
     by_shard = {k: [i for i in ids if shard[i] == k] for k in range(n_rep)}
     ctx = check_context(ids, role, cap, mock, unseal=unseal, items=src_items)
     n_served = SC2.served_count(adapters)
-    if n_served > K.MAX_LORAS:
-        raise SystemExit(f"rse.lcb.score: {n_served} served adapters per replica > --max-loras {K.MAX_LORAS}")
+    if n_served > n_loras:
+        raise SystemExit(f"rse.lcb.score: {n_served} served adapters per replica > --max-loras {n_loras}")
     rows = [{"name": a["name"], "status": a.get("status", "ok"), "path": a.get("path"), "art_digest": a.get("art_digest"),
-             "edit": a.get("edit") or {}, "kind": a["kind"], "paired_with": a.get("paired_with")}
+             "edit": a.get("edit") or {}, "kind": a["kind"], "paired_with": a.get("paired_with"),
+             "tau_cap": a.get("tau_cap")}
             for a in adapters if a["kind"] != "zero"]
-    model_path = None
-    if not mock:
+    if model_path is not None:
+        model_path = Path(model_path)
+    elif not mock:
         from rsicore.config import resolve_model
         model_path = Path(resolve_model(C.MODEL))
     SC.settle_stale(out, False)
@@ -548,7 +556,8 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
             ex = ThreadPoolExecutor(max_workers=1)
             fut = ex.submit(prepare)
             try:
-                srvs = start_servers(model_path, gpus, out, max_loras=K.MAX_LORAS, extra=C.profile().server_args())
+                srvs = start_servers(model_path, gpus, out, max_loras=n_loras, max_rank=int(max_lora_rank),
+                                     extra=C.profile().server_args())
             finally:
                 ex.shutdown(wait=True)
             ads, dep, fp = fut.result()
@@ -646,7 +655,7 @@ def run(stage_dir, *, label: str, role: str, ids: list, adapters: list, cap: int
             "errors": len(errs), "stalled": stalled, "mock": bool(mock), "context": ctx,
             "throughput": SC.ledger_state(out), "usable": usable, "status": {r["name"]: r["status"] for r in cand},
             "guard": {r["name"]: r.get("guard") for r in cand}, "guard_replica": guard_replica,
-            "gdn_prefill_backend": backend, "max_loras": K.MAX_LORAS, "served_per_replica": n_served,
+            "gdn_prefill_backend": backend, "max_loras": n_loras, "served_per_replica": n_served,
             "gpu_identity": gpu_ids, "blocks": bl, "stage_spec_sha256": srec["spec_sha256"], "grader": gid}
     if not mock:
         meta["grading"] = {"faults": GR.resolve(out), "this_pass": gstats}
